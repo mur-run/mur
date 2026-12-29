@@ -103,11 +103,16 @@ pub(super) struct TurnPlan {
     pub note: Option<String>,
 }
 
+/// Full-width punctuation that ends a URL written inside a sentence. Without
+/// a space after it, `https://example.com，確認` is one argument.
+const URL_END: [char; 10] = ['，', '。', '、', '；', '：', '！', '？', '）', '」', '』'];
+
 /// Hosts of every `http(s)://` URL in `args`. Bare words are never read as
 /// hosts here: a turn's text is a request, not a host list.
 pub(super) fn url_hosts(args: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for a in args.iter().filter(|a| a.contains("://")) {
+        let a = a.split(URL_END).next().unwrap_or(a);
         if strip_url(a).is_err() {
             continue;
         }

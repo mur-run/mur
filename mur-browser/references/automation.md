@@ -38,6 +38,18 @@ reported, never silently treated as a pass.
    mur browser replay <name>
    ```
 
+## Recordings that cannot be replayed
+
+`mur browser replay` refuses a run, also with `--dry-run`, when:
+
+- **An action is missing.** If the recorder answers an action with "This
+  recording is now incomplete and cannot be replayed", the action worked but
+  is not in the steps, and the run lists it under `missing:`. Do not repeat
+  the action. Record the run again; use a target that is unique on the page
+  without counting (`.nth(1)`, `:nth-child(3)`).
+- **It contains a password.** Passwords are never written down. Log in once
+  through **auth mode** and record with that `--profile`.
+
 ## Mode is always `automation`
 
 `--mode automation` is what this mode is for — it skips the healed-step

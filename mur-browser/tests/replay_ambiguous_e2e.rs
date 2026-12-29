@@ -87,6 +87,7 @@ async fn ambiguous_click_hits_the_first_match_and_warns() {
             step(2, Action::Click, None, &["role:button[name=\"Save\"]"]),
             step(3, Action::AssertText, Some("clicked first"), &[]),
         ],
+        missing: Vec::new(),
     };
     let report = replay_live(&run, &[], ReplayOptions::default(), None, None)
         .await

@@ -147,6 +147,7 @@ pub async fn record(
         args.extend(mur_browser::chromium::system_extra_args());
         // Replay's assert tools must exist while recording; live is never replayed.
         args.extend(mur_browser::caps::system_record_args(&args));
+        args.extend(mur_browser::live_proxy::record_snapshot_args(&args));
     }
     // `@playwright/mcp` 0.0.82 dropped `--save-trace` and refuses to start
     // when handed it ("unknown option"), so `--trace` must not forward it.
@@ -170,6 +171,7 @@ pub async fn record(
         replayed_at: None,
         replay_count: 0,
         steps: Vec::new(),
+        missing: Vec::new(),
     };
     let mur_home = mur_home()?;
     let socket = paths::broker_socket(&mur_home);
@@ -679,6 +681,7 @@ fn write_test_run(mur_home: &std::path::Path, name: &str, offset_minutes: i64) {
         replayed_at: None,
         replay_count: 0,
         steps: Vec::new(),
+        missing: Vec::new(),
     };
     let path = paths::run_actions(mur_home, name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();

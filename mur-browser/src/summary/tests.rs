@@ -31,6 +31,7 @@ fn run(steps: Vec<Step>) -> Run {
         replayed_at: None,
         replay_count: 0,
         steps,
+        missing: Vec::new(),
     }
 }
 

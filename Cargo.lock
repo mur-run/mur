@@ -6793,6 +6793,7 @@ dependencies = [
  "fs2",
  "keyring",
  "libc",
+ "mur-common",
  "schemars 1.2.1",
  "serde",
  "serde_json",
@@ -7227,11 +7228,16 @@ dependencies = [
 name = "mur-research-gateway"
 version = "2.116.5"
 dependencies = [
+ "base64 0.22.1",
+ "encoding_rs",
+ "mur-agent-runtime",
  "mur-common",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

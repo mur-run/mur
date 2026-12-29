@@ -23,6 +23,9 @@ pub(super) struct PullReport {
     pub conflicts: Vec<(String, PathBuf)>,
     /// Server content that does not parse, with the reason.
     pub rejected: Vec<String>,
+    /// Could not be read, saved or written here: name and reason. The push
+    /// must skip these, or it could replace a newer version on the server.
+    pub failed: Vec<(String, String)>,
 }
 
 pub(super) fn content_hash(content: &str) -> String {
@@ -80,7 +83,10 @@ pub(super) fn apply_pulled(
             report.rejected.push(format!("{name} ({e})"));
             continue;
         }
-        apply_one(mur_dir, &workflows_dir, name, content, &mut report)?;
+        // One bad file must not stop the others, nor hide their conflicts.
+        if let Err(e) = apply_one(mur_dir, &workflows_dir, &name, content, &mut report) {
+            report.failed.push((name, format!("{e:#}")));
+        }
     }
     Ok(report)
 }
@@ -88,12 +94,12 @@ pub(super) fn apply_pulled(
 fn apply_one(
     mur_dir: &Path,
     workflows_dir: &Path,
-    name: String,
+    name: &str,
     content: &str,
     report: &mut PullReport,
 ) -> Result<()> {
     let path = workflows_dir.join(format!("{name}.yaml"));
-    let marker = synced_path(workflows_dir, &name);
+    let marker = synced_path(workflows_dir, name);
     let server_hash = content_hash(content);
     let synced = std::fs::read_to_string(&marker).unwrap_or_default();
     let synced = synced.trim();
@@ -104,36 +110,134 @@ fn apply_one(
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
 
+    let touched = modified_after(&path, &marker);
+
     if local.as_deref() != Some(content) {
         if let Some(local) = &local {
             let local_hash = content_hash(local);
-            if local_hash != synced {
-                if server_hash == synced {
-                    report.kept.push(name);
-                    return Ok(());
-                }
-                let saved = save_conflict(mur_dir, &name, &local_hash, local)?;
-                report.conflicts.push((name, saved));
+            if server_hash == synced {
+                report.kept.push(name.to_string());
+                return Ok(());
+            }
+            // `touched` catches an edit that put the last synced content back.
+            if local_hash != synced || touched {
+                let saved = save_conflict(mur_dir, name, local.as_bytes())?;
+                report.conflicts.push((name.to_string(), saved));
             }
         }
-        crate::yaml_edit::write_atomic(&path, content.as_bytes())?;
+        if let Some(saved) = replace(mur_dir, name, &path, content, local.as_deref())? {
+            report.conflicts.push((name.to_string(), saved));
+        }
         report.pulled += 1;
     }
     // Identical content is not rewritten: a new mtime makes the index look
     // stale and every sync would reindex (#2326).
-    if synced != server_hash {
+    if synced != server_hash || touched {
         std::fs::write(&marker, &server_hash)
             .with_context(|| format!("write {}", marker.display()))?;
     }
     Ok(())
 }
 
+/// Whether the workflow was saved after its marker was written. A pull and a
+/// push both write the marker last.
+fn modified_after(path: &Path, marker: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    matches!((modified(path), modified(marker)), (Some(p), Some(m)) if p > m)
+}
+
+/// Put `content` at `path`, where `seen` was read earlier. An edit saved since
+/// then is moved to the conflicts directory, and its path there returned.
+fn replace(
+    mur_dir: &Path,
+    name: &str,
+    path: &Path,
+    content: &str,
+    seen: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    // Another `mur` process may have pulled the same content meanwhile.
+    let is_new_edit =
+        |found: &[u8]| Some(found) != seen.map(str::as_bytes) && found != content.as_bytes();
+
+    let tmp = path.with_extension(format!("yaml.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, content).with_context(|| format!("write {}", tmp.display()))?;
+
+    match swap_in(&tmp, path) {
+        Swap::Created => Ok(None),
+        // `tmp` now holds whatever was at `path` at the moment of the swap.
+        Swap::Exchanged => {
+            let saved = std::fs::read(&tmp)
+                .map_err(anyhow::Error::from)
+                .and_then(|found| {
+                    is_new_edit(&found)
+                        .then(|| save_conflict(mur_dir, name, &found))
+                        .transpose()
+                })
+                // Not removed: it is the only copy of that edit.
+                .with_context(|| format!("your edit is left at {}", tmp.display()))?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok(saved)
+        }
+        // The filesystem cannot swap: look once more, then rename.
+        Swap::Unsupported => {
+            let result = (|| {
+                let saved = match std::fs::read(path) {
+                    Ok(found) if is_new_edit(&found) => Some(save_conflict(mur_dir, name, &found)?),
+                    Ok(_) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+                };
+                std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
+                Ok(saved)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            result
+        }
+    }
+}
+
+enum Swap {
+    /// Nothing was at the target.
+    Created,
+    /// The two files changed places.
+    Exchanged,
+    Unsupported,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn swap_in(tmp: &Path, path: &Path) -> Swap {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let rename = |flags| renameat_with(CWD, tmp, CWD, path, flags);
+    // Twice: the file can appear between the two calls.
+    for _ in 0..2 {
+        match rename(RenameFlags::EXCHANGE) {
+            Ok(()) => return Swap::Exchanged,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(_) => return Swap::Unsupported,
+        }
+        match rename(RenameFlags::NOREPLACE) {
+            Ok(()) => return Swap::Created,
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(_) => return Swap::Unsupported,
+        }
+    }
+    Swap::Unsupported
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn swap_in(_tmp: &Path, _path: &Path) -> Swap {
+    Swap::Unsupported
+}
+
 /// Named by content, so a later conflict never replaces an earlier copy.
-fn save_conflict(mur_dir: &Path, name: &str, hash: &str, content: &str) -> Result<PathBuf> {
+fn save_conflict(mur_dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
+    let hash = content_hash(&String::from_utf8_lossy(content));
     let dir = mur_dir.join(CONFLICTS_DIR);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!("{name}.{hash}.yaml"));
-    crate::yaml_edit::write_atomic(&path, content.as_bytes())?;
+    crate::yaml_edit::write_atomic(&path, content)?;
     Ok(path)
 }
 

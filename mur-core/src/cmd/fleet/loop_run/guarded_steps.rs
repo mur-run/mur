@@ -1,6 +1,7 @@
-//! Two self-contained phases of the guarded loop, split out of `guarded.rs`
-//! to keep it under the size limit: the per-iteration commander governance
-//! check and the terminal bookkeeping after the loop stops.
+//! Self-contained phases of the guarded loop, split out of `guarded.rs` to
+//! keep it under the size limit: the per-iteration commander governance check,
+//! the synthesis turn, the convergence check, and the terminal bookkeeping
+//! after the loop stops.
 
 use std::ops::ControlFlow;
 
@@ -233,5 +234,78 @@ pub(super) fn halted_iteration(
             })
         }
         _ => None,
+    }
+}
+
+/// The `done_when` criterion of `fleet`, empty when it sets none.
+fn done_when(fleet: &Fleet) -> &str {
+    fleet
+        .loop_cfg
+        .as_ref()
+        .map(|l| l.done_when.as_str())
+        .unwrap_or("")
+}
+
+/// The router's synthesis turn, for the policies that need one. Returns what
+/// it used, already recorded on `meter`.
+///
+/// Marker policies need an explicit router synthesis turn. Planning is
+/// JSON-only, and delegated workers cannot speak for the router, so
+/// without this phase no one can legitimately emit the convergence
+/// sentinel and the same paid plan repeats until a guard fires.
+pub(super) fn synthesis_turn(
+    mur_home: &Path,
+    name: &str,
+    fleet: &Fleet,
+    goal: &str,
+    evidence: &str,
+    meter: &crate::cmd::fleet::oneshot_budget::OneShotBudget,
+) -> crate::executor::dag::TokenUsage {
+    match done_policy(done_when(fleet)) {
+        DonePolicy::Marker(marker) => synthesize_via_router(
+            mur_home,
+            fleet,
+            goal,
+            marker,
+            evidence,
+            &|| !meter.tripped() && !super::super::control::is_stopped(mur_home, name),
+            &|usage| _ = meter.record_router(usage),
+        )
+        .unwrap_or_else(|error| {
+            // No reply came back, so there is no usage to bill.
+            tracing::warn!(fleet = %name, %error, "fleet loop: the synthesis turn failed");
+            Default::default()
+        }),
+        _ => Default::default(),
+    }
+}
+
+/// Has the run met its `done_when`?
+///
+/// Convergence: three policies, dispatched from the same `done_when`
+/// string `done_policy()` classified. `Marker` is checked
+/// deterministically against this run's channel events (no LLM, no
+/// trusting the router's self-assessment). `QueueEmpty` has nothing to
+/// check here — the loop's drained-queue break is its only stop, so
+/// falling through to the router would both cost a call this policy
+/// promises not to make and risk a wrong DONE (the router sees the
+/// channel, not the queue, and a member reporting its own completion
+/// reads a lot like the fleet's). `Router` is the fallback: a failed ask
+/// (e.g. router down) is treated as "continue", and the cap/deadline/
+/// stuck guards still bound the loop either way.
+pub(super) fn goal_reached(
+    mur_home: &Path,
+    fleet: &Fleet,
+    events: &[ChannelEvent],
+    start_seq: u64,
+    own_goal: bool,
+) -> bool {
+    match done_policy(done_when(fleet)) {
+        DonePolicy::Marker(m) => channel_has_marker(events, m, start_seq),
+        DonePolicy::QueueEmpty => false, // the drained-queue break is the only stop for this policy
+        DonePolicy::Router => {
+            let seen = run_events(events, start_seq, own_goal);
+            ask_router_done(mur_home, fleet, seen).unwrap_or(false)
+        }
     }
 }
