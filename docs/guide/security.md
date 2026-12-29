@@ -126,6 +126,17 @@
   a run that contains a placeholder; save the login with `mur browser auth` and
   use `--profile` instead. Recordings made before 2.116.6 are not rewritten, so
   delete any that captured a password.
+- **A recording with a gap is not replayed** — since 2.116.6, a test or
+  automation recording is marked incomplete, and replay and export refuse it,
+  when a step worked but cannot be saved (a drag, a file upload, going back,
+  switching tabs, a dialog, a double or right click) or when a step failed and
+  may already have changed the page, such as a click that placed an order and
+  then timed out. Look at the page before trying again, then record the run
+  again. A wrong target or a disabled button does not mark the run; an address
+  that cannot be opened does, even if it was only mistyped. Waits and
+  `browser_evaluate` scripts are not replayed: the agent gets a note when one
+  succeeds, and the run stays usable. Recordings made before 2.116.6 are not
+  checked and can still skip steps silently, so record important ones again.
 - **Edit an MCP server without restarting the agent** — changing an existing
   server's `args`, `timeout_secs`, or network `allow_hosts` / `deny_hosts` in
   `profile.yaml` (or rerunning `/browser live` with new hosts or a new
