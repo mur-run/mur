@@ -300,7 +300,7 @@ mod tests {
         let mut run = run_with_steps(Mode::Test, vec![]);
         run.missing.push(crate::recorder::MissingStep {
             after_step: 0,
-            action: Action::Click,
+            action: Action::Click.tool_name().into(),
             reason: "no locator".into(),
         });
         let err = to_spec_ts(&run).unwrap_err().to_string();

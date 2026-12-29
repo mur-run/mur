@@ -12,13 +12,20 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use coverage::Coverage;
+
 use crate::{
     locator::{Locator, SnapshotNode, candidates_for_ref, match_count, parse_snapshot},
     proxy::{Decision, Downstream, Hook, Request},
 };
 
+mod coverage;
 mod echo;
 mod password;
+mod reject;
+
+pub use reject::Reject;
+use reject::add_note;
 
 /// What a recorded step does. Mirrors the Playwright MCP tool it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -199,7 +206,8 @@ pub struct Run {
 pub struct MissingStep {
     /// The recorded step it came after; 0 when it came first.
     pub after_step: u32,
-    pub action: Action,
+    /// The Playwright tool. Older recordings hold the action (`press`).
+    pub action: String,
     pub reason: String,
 }
 
@@ -211,7 +219,7 @@ impl Run {
             return Ok(());
         };
         anyhow::bail!(
-            "run {:?} is incomplete: a {:?} after step {} was not recorded ({}); record it again",
+            "run {:?} is incomplete: {} after step {} was not recorded ({}); record it again",
             self.name,
             gap.action,
             gap.after_step,
@@ -244,23 +252,6 @@ impl std::str::FromStr for Mode {
             other => anyhow::bail!("mode must be test|automation|live, got {other:?}"),
         }
     }
-}
-
-/// Why a step was not recorded. The action itself already worked, so the agent
-/// sees this as a note on the result, never as an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reject {
-    NoLocator,
-    /// `assert_visible` without a `role:` locator. @playwright/mcp 0.0.82's
-    /// `browser_verify_element_visible` takes `{ role, accessibleName }`, so
-    /// replay cannot verify a step that only has testid/label/text locators.
-    NoRoleLocator,
-    IntentTooShort,
-    RawSecret,
-    /// A character typed into a password field with `browser_press_key`.
-    PasswordKey,
-    /// `actions.yaml` could not be written; the I/O error is in the log.
-    NotSaved,
 }
 
 /// Placeholder shape produced by `mur_secret`.
@@ -403,22 +394,16 @@ impl RecordHook {
         Ok(())
     }
 
-    /// Write down that `action` worked but is not in the steps. Returns whether
-    /// the run now has a gap. A check changes nothing on the page, and a step
-    /// that failed to save is still in `steps`, so neither leaves one.
-    fn mark_missing(&mut self, action: Action, why: &Reject) -> bool {
-        if action.is_assert() || *why == Reject::NotSaved {
-            return false;
-        }
+    /// Write down that `tool` worked but is not in the steps.
+    fn mark_missing(&mut self, tool: &str, why: &Reject) {
         self.run.missing.push(MissingStep {
             after_step: self.run.steps.len() as u32,
-            action,
+            action: tool.to_owned(),
             reason: why.to_string(),
         });
         if let Err(error) = self.persist() {
             tracing::error!(error = %error, path = ?self.actions_path, "persist actions.yaml failed");
         }
-        true
     }
 
     fn action_for(req: &Request) -> Option<Action> {
@@ -583,6 +568,9 @@ impl RecordHook {
             Action::AssertValue => "確認欄位值",
         };
         let (intent, intent_auto) = self.intent_for_next_step(fallback);
+        if self.is_replayable() && coverage::loses_arguments(action, req) {
+            return Err(Reject::UnsupportedArgs);
+        }
         let args = req.tool_args();
         let mut value = Self::value_for(action, args);
         if sensitive && value.as_deref().is_some_and(|v| !is_secret_placeholder(v)) {
@@ -614,6 +602,9 @@ impl RecordHook {
             step.locators.first().cloned().unwrap_or_default(),
         );
         self.run.steps.push(step);
+        if self.is_replayable() && coverage::submits(action, req) {
+            self.run.steps.push(enter_after(number));
+        }
         // Losing the recording silently would be worse than a note.
         if let Err(error) = self.persist() {
             tracing::error!(step = number, error = %error, path = ?self.actions_path, "persist actions.yaml failed");
@@ -651,6 +642,12 @@ impl Hook for RecordHook {
                 message: "Playwright recording is disabled; MUR records actions safely".into(),
             },
             _ => {
+                if let Some(message) = self.refuse_up_front(&req) {
+                    return Decision::Reject {
+                        code: -32000,
+                        message,
+                    };
+                }
                 if let (Some(action), Some(id)) = (Self::action_for(&req), &req.id)
                     && password::is_sensitive(action, &req, down).await
                 {
@@ -679,6 +676,33 @@ impl Hook for RecordHook {
 }
 
 impl RecordHook {
+    /// A live session is never replayed, so a gap in it does not matter.
+    fn is_replayable(&self) -> bool {
+        self.run.mode != Mode::Live
+    }
+
+    fn refuse_up_front(&self, req: &Request) -> Option<String> {
+        self.is_replayable().then(|| coverage::refusal(req))?
+    }
+
+    /// Account for a tool that worked but has no [`Action`].
+    fn note_unrecorded(&mut self, req: &Request, resp: &mut Value) {
+        let (why, gap) = match coverage::of_unrecorded(req) {
+            _ if !self.is_replayable() => return,
+            Coverage::Whole => return,
+            Coverage::Note(why) => (why, false),
+            Coverage::Gap(why) => (why, true),
+        };
+        let tool = req.tool_name().unwrap_or("");
+        tracing::warn!(tool, reason = %why, gap, "step not recorded");
+        if gap {
+            // The intent described this action, not the next one.
+            self.pending_intent = None;
+            self.mark_missing(tool, &why);
+        }
+        add_note(resp, &why, gap);
+    }
+
     /// Record `req` if its response says it worked, and return the response
     /// the agent gets.
     fn note_result(&mut self, req: &Request, mut resp: Value) -> Value {
@@ -704,6 +728,7 @@ impl RecordHook {
         }
         self.cache_snapshot_response(req, &resp);
         let Some(action) = Self::action_for(req) else {
+            self.note_unrecorded(req, &mut resp);
             return resp;
         };
         if let Err(error) = self.record_success(req, &reply_text(&resp), sensitive) {
@@ -712,10 +737,31 @@ impl RecordHook {
                 reason = %error,
                 "step not recorded"
             );
-            let gap = self.mark_missing(action, &error);
+            // A check changes nothing on the page, and a step that failed to
+            // save is still in `steps`, so neither leaves a gap.
+            let gap = !action.is_assert() && error != Reject::NotSaved;
+            if gap {
+                self.mark_missing(req.tool_name().unwrap_or(""), &error);
+            }
             add_note(&mut resp, &error, gap);
         }
         resp
+    }
+}
+
+/// The Enter key that `browser_type` with `submit` presses after the text of
+/// step `typed`.
+fn enter_after(typed: u32) -> Step {
+    Step {
+        step: typed + 1,
+        intent: "按 Enter 送出".into(),
+        intent_auto: true,
+        action: Action::Press,
+        value: Some("Enter".into()),
+        locators: Vec::new(),
+        healed: false,
+        last_hit: 0,
+        ref_at_record: None,
     }
 }
 
@@ -730,48 +776,6 @@ fn reply_text(resp: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-
-/// Tell the agent the step is missing from the recording. The action worked,
-/// so this must not be an error: the agent would do it again, and a second
-/// click can place a second order.
-fn add_note(resp: &mut Value, why: &Reject, gap: bool) {
-    let effect = if gap {
-        ". This recording is now incomplete and cannot be replayed"
-    } else {
-        ""
-    };
-    if let Some(content) = resp
-        .get_mut("result")
-        .and_then(|result| result.get_mut("content"))
-        .and_then(Value::as_array_mut)
-    {
-        content.push(serde_json::json!({
-            "type": "text",
-            "text": format!("Note: the action worked; do not repeat it. MUR did not record it as a step: {why}{effect}")
-        }));
-    }
-}
-
-impl std::fmt::Display for Reject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Reject::NoLocator => "no locator names this element alone",
-            Reject::NotSaved => "actions.yaml could not be written (details in the MUR log)",
-            Reject::NoRoleLocator => {
-                "assert_visible needs the element's role and accessibleName from browser_snapshot"
-            }
-            Reject::IntentTooShort => "intent too short (need ≥ 4 chars)",
-            Reject::PasswordKey => {
-                "a password is not recorded key by key; type the whole password with browser_type"
-            }
-            Reject::RawSecret => {
-                "value looks like a raw secret in a password field; use mur_secret to get a {{secret:…}} placeholder"
-            }
-        };
-        f.write_str(s)
-    }
-}
-impl std::error::Error for Reject {}
 
 #[cfg(test)]
 mod tests;

@@ -46,9 +46,20 @@ reported, never silently treated as a pass.
   recording is now incomplete and cannot be replayed", the action worked but
   is not in the steps, and the run lists it under `missing:`. Do not repeat
   the action. Record the run again; use a target that is unique on the page
-  without counting (`.nth(1)`, `:nth-child(3)`).
+  without counting (`.nth(1)`, `:nth-child(3)`). A recording has no step for
+  a drag, a file upload, going back, switching tabs, a dialog, a double or
+  right click, or selecting several options, so a flow that needs one cannot
+  be replayed. Use `browser_navigate` instead of going back.
 - **It contains a password.** Passwords are never written down. Log in once
   through **auth mode** and record with that `--profile`.
+
+`browser_fill_form` is refused while recording and fills in nothing. Fill the
+fields one at a time with `browser_type`, `browser_click` and
+`browser_select_option`.
+
+A note without "cannot be replayed" keeps the run usable. After
+`browser_evaluate` it means replay will not run that script: use it to read
+the page, not to change it.
 
 ## Mode is always `automation`
 

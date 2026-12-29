@@ -81,6 +81,9 @@ it.
 `browser_verify_*` tools that assert steps are recorded from are available
 without passing `-- --caps=testing`. Capabilities you pass yourself are kept.
 
+Some actions cannot be recorded, and `browser_fill_form` is refused. See
+"Recordings that cannot be replayed" in `references/automation.md`.
+
 ### `warning:` lines are not a verdict
 
 Below the summary line, replay may print one line per suspect step:

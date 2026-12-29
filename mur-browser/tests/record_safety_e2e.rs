@@ -28,6 +28,7 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>shop</title>\
     <div><span>Apple</span> <button onclick=\"buy('apple')\">Buy</button></div>\
     <div><span>Pear</span> <button onclick=\"buy('pear')\">Buy</button></div>\
     <button id=go onclick=\"document.getElementById('out').textContent+='went '\">Checkout</button>\
+    <form onsubmit=\"event.preventDefault();buy('search')\"><input id=q aria-label=Search></form>\
     <p id=out>idle </p>\
     <script>function buy(x){fetch('/order/'+x,{method:'POST'})}\
     document.getElementById('closed').attachShadow({mode:'closed'})\
@@ -362,4 +363,55 @@ async fn a_verified_value_replays_on_the_same_element() {
         (4, 0),
         "{run:#?}{report:#?}"
     );
+}
+
+/// `submit` presses Enter after the text; without that step replay would only
+/// fill the field in.
+#[tokio::test]
+async fn text_typed_with_submit_is_submitted_again_on_replay() {
+    if !gated() {
+        return;
+    }
+    let (url, orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    let typed = json!({"element": "Search", "target": "#q", "text": "pears", "submit": true});
+    s.ok("browser_type", typed).await;
+    assert_eq!(orders_after(&orders, 1).await, ["search"]);
+
+    let run = s.recorded();
+    let report = replay_live(&run, &[], ReplayOptions::default(), None, None)
+        .await
+        .expect("replay ran");
+    assert_eq!((report.passed, report.failed), (3, 0), "{report:#?}");
+    assert_eq!(orders_after(&orders, 2).await, ["search", "search"]);
+}
+
+#[tokio::test]
+async fn what_replay_cannot_do_is_refused_or_marked() {
+    if !gated() {
+        return;
+    }
+    let (url, _orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    let fields = json!([{"element": "Plain", "target": "#plain", "name": "Plain",
+        "type": "textbox", "value": "filled"}]);
+    let form = json!({"name": "browser_fill_form", "arguments": {"fields": fields}});
+    let reply = s.request("tools/call", form).await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    let read = json!({"function": "() => document.getElementById('plain').value"});
+    let value = s.ok("browser_evaluate", read).await;
+    assert!(
+        !value.contains("filled"),
+        "the form was not touched: {value}"
+    );
+    assert!(s.recorded().ensure_complete().is_ok());
+
+    let drag = json!({"startElement": "Plain", "startTarget": "#plain",
+        "endElement": "Checkout", "endTarget": "#go"});
+    let reply = s.ok("browser_drag", drag).await;
+    assert!(reply.contains("cannot be replayed"), "{reply}");
+    let err = s.recorded().ensure_complete().unwrap_err().to_string();
+    assert!(err.contains("browser_drag after step 1"), "{err}");
 }
