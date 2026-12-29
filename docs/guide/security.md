@@ -512,6 +512,15 @@
   protected paths inside it, which leaves the grant covering less than it reads
   as. `doctor` says which of the two you are looking at rather than asserting
   one everywhere.
+- **A profile that another device replaced** — `mur sync fleet` used to copy an
+  agent's id, key and grants between devices, after which the agent could refuse
+  to start. A sync now leaves those alone. `mur agent doctor <name> --fix`
+  repairs an agent that was already hit: it restores the id, key and
+  entitlements from this device's own records and removes filesystem grants
+  whose path does not exist, after writing a backup next to `profile.yaml`.
+  Connect external drives first, because a grant on a missing drive is removed
+  too. If you changed the entitlements by hand, approve them with
+  `mur agent perm reseal <name>` before you run it.
   `mur agent perm list-paths <name>` shows the other half of that picture —
   every filesystem grant against what the sandbox actually installed, so a
   grant the kernel discarded is visible as `✗ dropped` rather than as an

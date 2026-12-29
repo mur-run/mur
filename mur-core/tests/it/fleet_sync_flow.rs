@@ -305,3 +305,78 @@ async fn an_upload_an_older_build_lost_is_sent_again() {
 
     assert_eq!(store.payload("id-z"), profile("z", "never sent"));
 }
+
+/// The hash builds up to 2.116.4 used: of the whole uploaded profile.
+fn old_hash(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+/// Make the server and the devices look as an older build left them.
+fn as_an_older_build_left_it(store: &Store, devices: [&Device; 2]) {
+    let mut ents = store.0.lock().unwrap();
+    for e in ents.iter_mut() {
+        e.content_hash = old_hash(e.payload.as_deref().unwrap());
+    }
+    for device in devices {
+        let path = device.home().join(".fleet_manifest_agent_profile.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for e in ents.iter() {
+            manifest[&e.logical_id]["content_hash"] = e.content_hash.clone().into();
+            // An older build wrote the pulled profile as it was.
+            let name = e.logical_id.trim_start_matches("id-");
+            let profile = device.home().join("agents").join(name).join("profile.yaml");
+            std::fs::write(profile, e.payload.as_deref().unwrap()).unwrap();
+        }
+        std::fs::write(&path, manifest.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_uploads_nothing_and_keeps_unpushed_edits() {
+    let (_server, store, a, b) = two_devices().await;
+    as_an_older_build_left_it(&store, [&a, &b]);
+    b.edit("x", "from b");
+
+    a.pull().await;
+    assert_eq!(a.push().await, None, "nothing was edited on this device");
+    b.pull().await;
+    assert_eq!(b.read("x"), profile("x", "from b"));
+
+    assert_eq!(b.push().await, Some(2));
+    assert_eq!(store.payload("id-x"), profile("x", "from b"));
+    assert_eq!(store.payload("id-y"), profile("y", "old"));
+}
+
+#[tokio::test]
+async fn a_full_pull_after_an_upgrade_keeps_unpushed_edits() {
+    let (_server, store, a, b) = two_devices().await;
+    as_an_older_build_left_it(&store, [&a, &b]);
+    b.edit("x", "from b");
+    // Higher than the server's, which makes the pull start over from 0.
+    std::fs::write(b.home().join(".fleet_version_agent_profile"), "9").unwrap();
+
+    b.pull().await;
+
+    assert_eq!(b.read("x"), profile("x", "from b"));
+}
+
+#[tokio::test]
+async fn an_older_build_sending_the_same_settings_overwrites_no_edit() {
+    let (_server, store, _a, b) = two_devices().await;
+    b.edit("x", "from b");
+    {
+        let mut ents = store.0.lock().unwrap();
+        let x = ents.iter_mut().find(|e| e.logical_id == "id-x").unwrap();
+        // Only a setting of the other device changed.
+        let body = profile("x", "old") + "updated_at: later\n";
+        x.content_hash = old_hash(&body);
+        x.payload = Some(body);
+        x.version = 2;
+    }
+
+    b.pull().await;
+
+    assert_eq!(b.read("x"), profile("x", "from b"));
+}

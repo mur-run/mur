@@ -119,3 +119,27 @@ fn absolute_paths_are_recognised_from_every_os() {
         assert!(!device_local::is_absolute_on_any_os(path), "{path}");
     }
 }
+
+#[test]
+fn pull_keeps_this_devices_transport_and_mcp_servers() {
+    let mur = tempdir().unwrap();
+    let with = |persona: &str, device: &str| {
+        profile("a", "zLocal", 1, "/x", persona)
+            + &format!(
+                "transport:\n  socket:\n    bind: unix:///{device}/agent.sock\n\
+                 mcp_servers:\n- name: tools\n  command: /{device}/bin/tools\n"
+            )
+    };
+    let path = seed(mur.path(), &with("old", "here"));
+
+    pull(mur.path(), "a", with("new", "there"));
+
+    let got: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(got["persona"], "new");
+    assert_eq!(
+        got["transport"]["socket"]["bind"],
+        "unix:///here/agent.sock"
+    );
+    assert_eq!(got["mcp_servers"][0]["command"], "/here/bin/tools");
+}
