@@ -605,23 +605,26 @@ fn a_declined_mobile_reply_is_marked_in_the_channel() {
     assert_eq!(marked, [false, true, false, false]);
 }
 
-/// A phone turn names its channel, so a refusal there counts for the next one.
+/// A phone message names its channel, so a refusal there counts for the next.
 #[test]
-fn a_phone_turn_names_its_conversation_once() {
+fn a_phone_message_names_its_conversation() {
     let tmp = tempfile::TempDir::new().unwrap();
     let named = |channel: Option<&str>, mut params: serde_json::Value| {
         name_conversation(tmp.path(), "mur", channel, &mut params);
         params["context"]["task_id"].as_str().map(str::to_owned)
     };
-    let none = || serde_json::json!({ "message": {} });
-    assert_eq!(named(None, none()), None, "no channel yet");
-    assert_eq!(named(Some("ch"), none()).as_deref(), Some("ch"));
-    let earlier = serde_json::json!({ "context": { "task_id": "t1" } });
-    assert_eq!(named(Some("ch"), earlier).as_deref(), Some("t1"));
+    let message = || serde_json::json!({ "message": {} });
+    assert_eq!(named(None, serde_json::json!({ "id": "t1" })), None);
 
-    let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
-    let latest = svc
-        .create_for_agent("mur", mur_channel::service::ChannelOwner::Legacy)
-        .unwrap();
-    assert_eq!(named(None, none()), Some(latest.id));
+    let first = named(None, message()).expect("a channel made for it");
+    assert_eq!(named(None, message()), Some(first), "the next one finds it");
+    assert_eq!(named(Some("ch"), message()).as_deref(), Some("ch"));
+    for (context, want) in [
+        (serde_json::json!({ "task_id": "t1" }), "t1"),
+        (serde_json::json!({ "task_id": null }), "ch"),
+        (serde_json::json!(null), "ch"),
+    ] {
+        let params = serde_json::json!({ "message": {}, "context": context });
+        assert_eq!(named(Some("ch"), params).as_deref(), Some(want));
+    }
 }

@@ -594,29 +594,35 @@ pub fn check_turn_channel(home: &std::path::Path, channel_id: Option<&str>) -> R
     }
 }
 
-/// Name the conversation of a phone turn that names no earlier one: its
-/// channel, else the agent's latest. Without it every message starts a new
-/// conversation, and what a person refused before would not count.
+/// Name the conversation of a phone message that names no earlier turn: its
+/// channel, else the agent's latest, else one made now, as the Hub does.
+/// Without it every message starts a new conversation, and what a person
+/// refused before would not count.
 pub fn name_conversation(
     home: &std::path::Path,
     agent: &str,
     channel_id: Option<&str>,
     params: &mut serde_json::Value,
 ) {
-    let latest = || {
-        ChannelService::open(home)
-            .ok()?
-            .latest_for_agent(agent)
-            .ok()?
-    };
-    let Some(channel) = channel_id.map(str::to_owned).or_else(latest) else {
+    let named = params["context"]["task_id"].as_str().is_some();
+    if named || params.get("message").is_none() {
         return;
+    }
+    let latest_or_new = || -> Result<String> {
+        let svc = ChannelService::open(home)?;
+        match svc.latest_for_agent(agent)? {
+            Some(id) => Ok(id),
+            None => Ok(svc
+                .create_for_agent(agent, mur_channel::service::ChannelOwner::Legacy)?
+                .id),
+        }
     };
-    let context = params
-        .as_object_mut()
-        .map(|p| p.entry("context").or_insert_with(|| serde_json::json!({})));
-    if let Some(context) = context.and_then(serde_json::Value::as_object_mut) {
-        context.entry("task_id").or_insert(channel.into());
+    match channel_id.map_or_else(latest_or_new, |id| Ok(id.to_owned())) {
+        Ok(channel) if params["context"].is_object() => {
+            params["context"]["task_id"] = channel.into();
+        }
+        Ok(channel) => params["context"] = serde_json::json!({ "task_id": channel }),
+        Err(e) => tracing::warn!(error = %e, "phone message sent without its channel"),
     }
 }
 

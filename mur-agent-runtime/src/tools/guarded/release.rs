@@ -78,6 +78,10 @@ impl GuardedToolCall {
         call: &ToolCallResult,
         r: ReviewerRelease,
     ) -> Result<(), String> {
+        // Another call of this response may have been refused since.
+        if self.denial_ledger.reviewer_held(task_id) {
+            return Err("a person refused a call in this conversation".into());
+        }
         let root = self
             .track_roots
             .lock()

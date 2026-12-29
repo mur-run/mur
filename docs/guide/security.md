@@ -473,9 +473,12 @@
   which may type something else the second time. For a destructive command, a yes
   MUR still remembers counts too. Stopping the turn while MUR asks counts as a
   refusal. An input the agent sent together with the refused one is not typed
-  either, unless you allowed that input itself. After a refused destructive
-  command the same goes for a call that runs a script or an interpreter. MUR
-  forgets a refusal when the agent restarts, which also closes its terminals.
+  either, unless you allowed that input itself in the same question. After a
+  refused destructive command the same goes for a call that starts a shell,
+  Python, Node, Perl or Ruby in a way MUR recognises, but not for a script run
+  directly, such as `./x.sh`. MUR forgets a refusal when the agent restarts,
+  which also closes its terminals, and in a conversation left idle while more
+  than a thousand others hold a newer one.
   These questions stop mistakes and commands MUR can read. They do not hold an
   agent that hides what it types.
   Allowing further input means trusting the

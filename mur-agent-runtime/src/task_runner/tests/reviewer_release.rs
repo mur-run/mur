@@ -219,6 +219,17 @@ async fn over_the_cap_goes_to_the_human() {
     assert!(open.iter().any(|r| r.lifts_others), "that no counts");
 }
 
+/// A no to another call of the response came after the reviewer's yes.
+#[tokio::test]
+async fn a_no_to_another_call_goes_to_the_human() {
+    let mut r = rig(CAP).await;
+    let (id, d) = r.released().await;
+    r.w.runner.denial_ledger.hold_reviewer("t1");
+    r.run(d).await.expect_err("the human denied it");
+    assert!(r.w.rx.try_recv().is_ok(), "asked again");
+    assert!(r.w.runner.releases().get(&id).is_none());
+}
+
 /// Stopping the turn while it asks again is a no as well.
 #[tokio::test]
 async fn stopping_a_turn_that_asks_again_counts_as_a_no() {
