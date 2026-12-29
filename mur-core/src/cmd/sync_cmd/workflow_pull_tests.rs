@@ -227,10 +227,20 @@ fn a_name_several_people_use_is_left_alone_when_the_account_is_unknown() {
     assert_eq!(r.not_applied().collect::<Vec<_>>(), ["demo"]);
 }
 
+/// Uploading over content this version cannot read could lose a newer one.
 #[test]
-fn local_names_lists_workflows_only() {
-    let d = Device::synced(&wf("v1"));
-    assert_eq!(local_names(d.0.path()).unwrap(), ["demo"]);
-    let empty = tempfile::tempdir().unwrap();
-    assert!(local_names(empty.path()).unwrap().is_empty());
+fn only_an_unparseable_entry_of_the_user_holds_back_the_local_one() {
+    let entry = |owner: &str| serde_json::json!({"name": "demo", "user_id": owner, "yaml_content": "steps: ["});
+    for (owner, user, held) in [
+        ("me", Some("me"), true),
+        ("you", None, true),
+        ("you", Some("me"), false),
+    ] {
+        let d = Device::synced(&wf("v1"));
+        d.edit(&wf("mine"));
+        let r = apply_pulled(d.0.path(), &[entry(owner)], user).unwrap();
+        assert_eq!(d.local(), wf("mine"));
+        assert_eq!(r.rejected.len(), 1);
+        assert_eq!(r.not_applied().any(|n| n == "demo"), held);
+    }
 }

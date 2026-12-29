@@ -6,11 +6,23 @@
 
 use super::transport::md5_simple;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Holds the local versions a pull had to replace. Outside `workflows/`, so
 /// they are neither loaded nor uploaded as workflows.
 const CONFLICTS_DIR: &str = "workflow-conflicts";
+
+/// The workflows a push must not upload after a pull, because that could
+/// replace a newer version on the server.
+#[derive(Debug, Default)]
+pub(super) enum HeldBack {
+    #[default]
+    Nothing,
+    Names(HashSet<String>),
+    /// The server's list could not be read, so any of them could be older.
+    All,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct PullReport {
@@ -21,8 +33,11 @@ pub(super) struct PullReport {
     /// Edited on both sides: the server's version is in place and the local
     /// one is saved at this path.
     pub conflicts: Vec<(String, PathBuf)>,
-    /// Server content that does not parse, with the reason.
-    pub rejected: Vec<String>,
+    /// Server content that does not parse: name and reason.
+    pub rejected: Vec<(String, String)>,
+    /// The rejected ones that an upload from here would replace. The push must
+    /// skip these: the content may come from a newer MUR.
+    pub rejected_own: Vec<String>,
     /// Could not be read, saved or written here: name and reason. The push
     /// must skip these, or it could replace a newer version on the server.
     pub failed: Vec<(String, String)>,
@@ -35,7 +50,10 @@ impl PullReport {
     /// Names the push must not upload.
     pub fn not_applied(&self) -> impl Iterator<Item = String> + '_ {
         let failed = self.failed.iter().map(|(name, _)| name);
-        failed.chain(&self.ambiguous).cloned()
+        failed
+            .chain(&self.ambiguous)
+            .chain(&self.rejected_own)
+            .cloned()
     }
 
     /// `quiet` hides what needs no action now.
@@ -76,8 +94,8 @@ impl PullReport {
                 "  ⚠ Skipped {} workflow(s) from the server that do not parse:",
                 self.rejected.len(),
             );
-            for r in &self.rejected {
-                eprintln!("      {r}");
+            for (name, reason) in &self.rejected {
+                eprintln!("      {name} ({reason})");
             }
             eprintln!(
                 "    They were not written locally. Fix or remove them server-side \
@@ -85,24 +103,6 @@ impl PullReport {
             );
         }
     }
-}
-
-/// Every workflow on this device, by name.
-pub(super) fn local_names(mur_dir: &Path) -> Result<Vec<String>> {
-    let dir = mur_dir.join("workflows");
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "yaml")
-            && let Some(stem) = path.file_stem()
-        {
-            names.push(stem.to_string_lossy().into_owned());
-        }
-    }
-    Ok(names)
 }
 
 pub(super) fn content_hash(content: &str) -> String {
@@ -131,12 +131,12 @@ pub(super) fn apply_pulled(
         user_id.is_some() && item.get("user_id").and_then(|v| v.as_str()) == user_id
     };
     let (own, shared): (Vec<_>, Vec<_>) = data.iter().partition(is_own);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let owners = |name: &str| {
         data.iter()
             .filter(|i| i.get("name").and_then(|v| v.as_str()) == Some(name))
             .map(|i| i.get("user_id").and_then(|v| v.as_str()))
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<HashSet<_>>()
             .len()
     };
     for item in own.into_iter().chain(shared) {
@@ -170,7 +170,12 @@ pub(super) fn apply_pulled(
         // warns forever from the store, naming a file the user cannot fix and
         // did not create (#803).
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
-            report.rejected.push(format!("{name} ({e})"));
+            // A teammate's entry is a separate one on the server, so it does
+            // not hold back the user's own workflow of the same name.
+            if user_id.is_none() || is_own(&item) {
+                report.rejected_own.push(name.clone());
+            }
+            report.rejected.push((name, e.to_string()));
             continue;
         }
         // One bad file must not stop the others, nor hide their conflicts.

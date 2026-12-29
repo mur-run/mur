@@ -1,6 +1,5 @@
-use super::workflow_pull::{apply_pulled, local_names};
+use super::workflow_pull::{HeldBack, apply_pulled};
 use super::*;
-use std::collections::HashSet;
 
 /// Run device sync (cloud API or git pull/commit/push) based on config.
 /// Returns Ok(()) on success, warns on failure but doesn't block.
@@ -19,16 +18,16 @@ pub(crate) async fn device_sync(
     direction: DeviceSyncDirection,
     team: Option<&str>,
 ) -> Result<()> {
-    device_sync_inner(quiet, direction, team, &mut HashSet::new()).await
+    device_sync_inner(quiet, direction, team, &mut HeldBack::default()).await
 }
 
 /// `held_back` carries the workflows a pull could not apply to the push that
-/// follows it. Uploading those could replace a newer version on the server.
+/// follows it.
 async fn device_sync_inner(
     quiet: bool,
     direction: DeviceSyncDirection,
     team: Option<&str>,
-    held_back: &mut HashSet<String>,
+    held_back: &mut HeldBack,
 ) -> Result<()> {
     let config = crate::store::config::load_config()?;
 
@@ -251,12 +250,10 @@ async fn device_sync_inner(
                         Ok(data) => {
                             let report = apply_pulled(&mur_dir, &data, user_id.as_deref())?;
                             report.print(quiet);
-                            held_back.extend(report.not_applied());
+                            *held_back = HeldBack::Names(report.not_applied().collect());
                         }
-                        // Without the whole list, any local workflow could be
-                        // older than the server's.
                         Err(e) => {
-                            held_back.extend(local_names(&mur_dir)?);
+                            *held_back = HeldBack::All;
                             if !quiet {
                                 eprintln!(
                                     "  ⚠ Workflow pull failed, so no workflow is uploaded: {e:#}"

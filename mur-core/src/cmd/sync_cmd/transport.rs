@@ -286,8 +286,12 @@ pub(super) async fn push_unsynced_workflows(
     server_url: &str,
     token: &str,
     quiet: bool,
-    held_back: &std::collections::HashSet<String>,
+    held_back: &super::workflow_pull::HeldBack,
 ) -> Result<()> {
+    use super::workflow_pull::HeldBack;
+    if matches!(held_back, HeldBack::All) {
+        return Ok(());
+    }
     let mur_dir = mur_common::home::mur_home_or_err()?;
     let workflows_dir = mur_dir.join("workflows");
     if !workflows_dir.exists() {
@@ -312,7 +316,7 @@ pub(super) async fn push_unsynced_workflows(
             .to_string_lossy()
             .to_string();
 
-        if held_back.contains(&name) {
+        if matches!(held_back, HeldBack::Names(names) if names.contains(&name)) {
             continue;
         }
 
