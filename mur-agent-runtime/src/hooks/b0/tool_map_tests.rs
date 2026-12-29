@@ -3,7 +3,7 @@ use crate::tools::{
     ask::ASK, bash::BASH, bash_control, browser_request::BROWSER_REQUEST, edit_file::EDIT_FILE,
     fleet_propose::FLEET_PROPOSE, fleet_run::FLEET_RUN, git_push, open_item::OPEN_ITEM,
     parallel_jobs::PARALLEL_JOBS, read_file::READ_FILE, recall::RECALL, remember::REMEMBER,
-    remind::REMIND, ssh_request::SSH_REQUEST, suggest::SUGGEST_REPLIES, watch,
+    remind::REMIND, retrieve::RETRIEVE, ssh_request::SSH_REQUEST, suggest::SUGGEST_REPLIES, watch,
     write_file::WRITE_FILE,
 };
 use mur_common::agent::FilesystemEntitlement;
@@ -23,6 +23,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("EDIT_FILE", EDIT_FILE),
     ("REMEMBER", REMEMBER),
     ("RECALL", RECALL),
+    ("RETRIEVE", RETRIEVE),
     ("REMIND", REMIND),
     ("OPEN_ITEM", OPEN_ITEM),
     ("SSH_REQUEST", SSH_REQUEST),

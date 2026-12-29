@@ -6,10 +6,13 @@
 //! agentic loop (same path as B0 rule 8), so the end-to-end offload is now effective.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use mur_common::agent::AgentProfile;
 
 use tokio_util::sync::CancellationToken;
 
-use mur_compress::{CompressConfig, CompressEngine};
+use mur_compress::{CompressConfig, CompressEngine, RetrievalRoute};
 
 use crate::hooks::builder::RetrieveRoutes;
 use crate::hooks::{Hook, HookCtx, HookError, PostToolUsePatch, ToolCall, ToolResult};
@@ -40,6 +43,10 @@ fn is_exempt(tool_name: &str) -> bool {
     AUTO_COMPRESS_SKIP.contains(&tool_name) || AUTO_COMPRESS_SKIP.contains(&bare)
 }
 
+/// The profile as of this call. In production this is `LiveProfile::current`,
+/// so a hot-reloaded `compress_exempt_tools` edit applies on the next call.
+pub type ProfileSource = Arc<dyn Fn() -> Arc<AgentProfile> + Send + Sync>;
+
 /// Auto-compresses oversized tool outputs for MUR's own spawned agents.
 pub struct CompressHook {
     /// CCR store dir: the agent's own `<agent_home>/compress`.
@@ -50,14 +57,16 @@ pub struct CompressHook {
     /// caller: [`super::builder::build_chain`] only wires the hook for an
     /// agent with a route.
     routes: Option<RetrieveRoutes>,
+    profile: ProfileSource,
 }
 
 impl CompressHook {
-    pub fn new(dir: PathBuf, cfg: CompressConfig) -> Self {
+    pub fn new(dir: PathBuf, cfg: CompressConfig, profile: ProfileSource) -> Self {
         Self {
             dir,
             cfg,
             routes: None,
+            profile,
         }
     }
 
@@ -81,6 +90,27 @@ impl CompressHook {
             routes.reachable_from(ctx.cwd.as_deref(), ctx.bash_path.as_deref())
         })
     }
+
+    /// What the stub should name. With a retrieval tool, only the tool; an
+    /// agent left with just `bash` still needs the `mur retrieve` command.
+    fn note_route(&self) -> RetrievalRoute {
+        match &self.routes {
+            Some(r) if !r.has_mcp() => RetrievalRoute::ToolAndCli,
+            _ => RetrievalRoute::ToolOnly,
+        }
+    }
+
+    /// Built-in skip list, `compress.yaml` `auto.exempt_tools`, or a
+    /// `compress_exempt_tools` entry on the server that owns this wire name.
+    fn exempt(&self, tool: &str) -> bool {
+        is_exempt(tool)
+            || self.cfg.auto.is_exempt(tool)
+            || (self.profile)().mcp_servers.iter().any(|e| {
+                e.compress_exempt_tools
+                    .iter()
+                    .any(|t| mur_common::mcp_naming::is_wire_name_of(&e.name, t, tool))
+            })
+    }
 }
 
 #[async_trait::async_trait]
@@ -94,7 +124,7 @@ impl Hook for CompressHook {
     ) -> Result<PostToolUsePatch, HookError> {
         if !self.cfg.auto.enabled
             || !self.cfg.auto.agent_runtime
-            || is_exempt(&call.tool_name)
+            || self.exempt(&call.tool_name)
             || !self.turn_can_retrieve(ctx)
         {
             return Ok(PostToolUsePatch::default());
@@ -110,12 +140,13 @@ impl Hook for CompressHook {
         // retrieval hop and lets it be mistaken for success. Pass the error
         // signal to the guarded compressor, which passes such results through
         // unchanged and annotates any residual bulk offload with an error count.
-        match mur_compress::auto_compress_value_guarded(
+        match mur_compress::auto_compress_value_guarded_routed(
             &engine,
             &result.output,
             None,
             self.cfg.auto.min_tokens,
             !result.ok,
+            self.note_route(),
         ) {
             Some(replacement) => Ok(PostToolUsePatch {
                 replace_output: Some(replacement),
@@ -144,8 +175,105 @@ mod tests {
         let mut cfg = CompressConfig::default();
         cfg.auto.enabled = true;
         cfg.auto.agent_runtime = true;
-        let h = CompressHook::new(dir.path().to_path_buf(), cfg);
+        let h = CompressHook::new(dir.path().to_path_buf(), cfg, fixed(profile(vec![])));
         (dir, h)
+    }
+
+    fn profile(servers: Vec<mur_common::agent::McpServerEntry>) -> AgentProfile {
+        let mut p: AgentProfile =
+            serde_yaml_ng::from_str(include_str!("../../tests/fixtures/profile_minimal.yaml"))
+                .unwrap();
+        p.mcp_servers = servers;
+        p
+    }
+
+    fn fixed(p: AgentProfile) -> ProfileSource {
+        let p = Arc::new(p);
+        Arc::new(move || p.clone())
+    }
+
+    fn server(name: &str, exempt: &[&str]) -> mur_common::agent::McpServerEntry {
+        mur_common::agent::McpServerEntry {
+            name: name.into(),
+            command: "gw".into(),
+            compress_exempt_tools: exempt.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn fires(h: &CompressHook, tool: &str) -> Option<serde_json::Value> {
+        let ctx = HookCtx::for_test_with_home(PathBuf::new(), 0);
+        h.post_tool_use(&ctx, &call(tool), &result(), &CancellationToken::new())
+            .await
+            .unwrap()
+            .replace_output
+    }
+
+    fn with(
+        cfg_edit: impl FnOnce(&mut CompressConfig),
+        src: ProfileSource,
+    ) -> (tempfile::TempDir, CompressHook) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = CompressConfig::default();
+        cfg.auto.enabled = true;
+        cfg.auto.agent_runtime = true;
+        cfg_edit(&mut cfg);
+        let h = CompressHook::new(dir.path().to_path_buf(), cfg, src);
+        (dir, h)
+    }
+
+    #[tokio::test]
+    async fn per_server_exempt_tool_is_not_compressed() {
+        let (_d, h) = with(|_| {}, fixed(profile(vec![server("research", &["fetch"])])));
+        assert!(fires(&h, "mcp__research__fetch").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn same_tool_on_other_server_is_still_compressed() {
+        let (_d, h) = with(|_| {}, fixed(profile(vec![server("research", &["fetch"])])));
+        assert!(fires(&h, "mcp__other__fetch").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn global_exempt_matches_exact_wire_name() {
+        let (_d, h) = with(
+            |c| c.auto.exempt_tools = vec!["mcp__research__fetch".into()],
+            fixed(profile(vec![])),
+        );
+        assert!(fires(&h, "mcp__research__fetch").await.is_none());
+        assert!(fires(&h, "mcp__research__search").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_profile_edit_applies_on_next_call() {
+        let slot = Arc::new(std::sync::Mutex::new(Arc::new(profile(vec![server(
+            "research",
+            &[],
+        )]))));
+        let s2 = slot.clone();
+        let src: ProfileSource = Arc::new(move || s2.lock().unwrap().clone());
+        let (_d, h) = with(|_| {}, src);
+        assert!(fires(&h, "mcp__research__fetch").await.is_some());
+        *slot.lock().unwrap() = Arc::new(profile(vec![server("research", &["fetch"])]));
+        assert!(fires(&h, "mcp__research__fetch").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_retrieve_means_no_hash() {
+        let (_d, h) = with(|_| {}, fixed(profile(vec![])));
+        let h = h.with_routes(RetrieveRoutes {
+            mcp_tools: Vec::new(),
+            bash: None,
+        });
+        assert!(fires(&h, "bash").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_note_names_only_the_tool() {
+        let (_d, h) = with(|_| {}, fixed(profile(vec![])));
+        let v = fires(&h, "bash").await.expect("fires").to_string();
+        assert!(v.contains("mur_retrieve"), "{v}");
+        assert!(!v.contains("`mur retrieve"), "{v}");
     }
 
     fn call(name: &str) -> ToolCall {

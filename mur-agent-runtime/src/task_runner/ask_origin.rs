@@ -36,6 +36,7 @@ pub(crate) fn ask_origin(
         }
         None if crate::tools::recall::recall_needs_no_approval(tool_name) => ToolPolicy::Allow,
         None if crate::tools::watch::needs_no_approval(tool_name) => ToolPolicy::Allow,
+        None if crate::tools::retrieve::retrieve_needs_no_approval(tool_name) => ToolPolicy::Allow,
         None => {
             let d = ToolPolicy::default();
             origin.default = d == ToolPolicy::Ask;

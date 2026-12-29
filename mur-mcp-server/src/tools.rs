@@ -93,7 +93,7 @@ fn apply_auto_compress(
     arguments: &Value,
     out: Value,
 ) -> Value {
-    if !auto.enabled || !auto.mcp || AUTO_COMPRESS_SKIP.contains(&name) {
+    if !auto.enabled || !auto.mcp || AUTO_COMPRESS_SKIP.contains(&name) || auto.is_exempt(name) {
         return out;
     }
     // args["query"] (when present) makes search-style tools query-aware (BM25-retrievable).

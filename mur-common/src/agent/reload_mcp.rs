@@ -29,6 +29,7 @@ const HOT_ENTRY_FIELDS: &[&str] = &[
     "args",
     "command",
     "timeout_secs",
+    "compress_exempt_tools",
     "binary_sha256",
     "description_hash",
     "publisher",

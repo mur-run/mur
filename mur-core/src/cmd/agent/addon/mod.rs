@@ -332,6 +332,7 @@ mod tests {
         for m in mcp_names {
             profile.mcp_servers.push(mur_common::agent::McpServerEntry {
                 name: m.to_string(),
+                compress_exempt_tools: Vec::new(),
                 command: "/bin/echo".to_string(),
                 args: Vec::new(),
                 binary_sha256: None,

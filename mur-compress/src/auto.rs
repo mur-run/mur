@@ -47,6 +47,10 @@ pub struct AutoCfg {
     pub agent_runtime: bool,
     /// Surface 3: compress Claude Code PostToolUse hook stdout-replacement output.
     pub claude_hook: bool,
+    /// Tool names (exact wire names, e.g. `mcp__research__fetch`) never
+    /// auto-compressed on any surface. See [`AutoCfg::is_exempt`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exempt_tools: Vec<String>,
 }
 
 impl Default for AutoCfg {
@@ -57,6 +61,7 @@ impl Default for AutoCfg {
             mcp: true,
             agent_runtime: true,
             claude_hook: true,
+            exempt_tools: Vec::new(),
         }
     }
 }
@@ -211,10 +216,12 @@ pub fn retrieval_note(hash: Option<&str>, query: Option<&str>) -> String {
     match hash {
         Some(h) => match query {
             Some(q) => format!(
-                "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\" (optionally query=\"{q}\"), or run `mur retrieve {h}`, for the full result."
+                "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\" (optionally query=\"{q}\"){}, for the full result.",
+                crate::route::cli_clause(h)
             ),
             None => format!(
-                "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\", or run `mur retrieve {h}`, for the full result."
+                "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\"{}, for the full result.",
+                crate::route::cli_clause(h)
             ),
         },
         None => "Output densified in place; nothing offloaded.".to_string(),

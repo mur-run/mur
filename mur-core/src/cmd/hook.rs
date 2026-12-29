@@ -107,6 +107,14 @@ fn compress_tool_response(
     if is_own_compress_tool(raw) {
         return None;
     }
+    // compress.yaml `auto.exempt_tools`: exact wire-name match.
+    if raw
+        .get("tool_name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| cfg.is_exempt(n))
+    {
+        return None;
+    }
     let tool_response = raw.get("tool_response")?;
     if tool_response.is_null() || is_compressed_envelope(tool_response) {
         return None;

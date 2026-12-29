@@ -7,10 +7,12 @@ pub mod ccr;
 pub mod compressors;
 pub mod config;
 pub mod detect;
+mod exempt;
 mod hunk;
 pub mod memory_block;
 pub mod memory_budget;
 pub mod memory_ux;
+pub mod route;
 pub mod skeleton;
 pub mod stats;
 pub mod store_path;
@@ -36,6 +38,7 @@ pub use memory_budget::{
     required_count_warning,
 };
 pub use memory_ux::{RequiredUsageSummary, usage_summary};
+pub use route::{RetrievalRoute, auto_compress_value_guarded_routed};
 pub use stats::{StatsSnapshot, StatsTracker};
 pub use tokenizer::{TokenCounter, default_counter};
 pub use types::{
