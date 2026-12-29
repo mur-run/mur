@@ -34,8 +34,18 @@ pub(crate) struct Refusal {
     pub lifts_others: bool,
     /// The call as a later question names it: masked, on one line and short.
     pub what: String,
-    /// A safety hook refused it, so nobody was asked.
-    pub by_hook: bool,
+    pub by: RefusedBy,
+}
+
+/// Who or what refused a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusedBy {
+    /// A person's no, a remembered one, or nobody there to answer.
+    Approval,
+    /// A safety hook's rule, so nobody was asked.
+    Rule,
+    /// A safety hook that failed, so nobody was asked and no rule decided.
+    FailedCheck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +214,7 @@ mod tests {
             key: key.into(),
             lifts_others: true,
             what: "rm -rf /srv/x".into(),
-            by_hook: false,
+            by: RefusedBy::Approval,
         }
     }
 

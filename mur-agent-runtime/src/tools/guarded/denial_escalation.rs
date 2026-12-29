@@ -40,8 +40,8 @@ use crate::hitl::HitlDecision;
 use crate::hitl::store::{Settled, chat_action_hash};
 use crate::llm::{ToolCallResult, ToolResultEntry};
 use crate::task_runner::approval_risk;
-use crate::task_runner::denial_ledger::Refusal;
-use crate::tools::guarded::hook_gate::refused_by_hook;
+use crate::task_runner::denial_ledger::{Refusal, RefusedBy};
+use crate::tools::guarded::hook_gate::refused_by;
 use crate::tools::guarded::lock_terminals;
 use crate::tools::{DenialScope, ToolStatus};
 
@@ -136,7 +136,7 @@ impl GuardedToolCall {
                     key: self.refusal_key(c),
                     lifts_others: arms,
                     what: self.quoted(c),
-                    by_hook: refused_by_hook(d),
+                    by: refused_by(d),
                 },
             );
         }
@@ -221,19 +221,23 @@ impl GuardedToolCall {
         let newest = open.iter().rev();
         let shown = newest
             .clone()
-            .find(|r| r.by_hook)
+            .find(|r| r.by != RefusedBy::Approval)
             .or(newest.clone().next())?;
-        let (why, end) = if shown.by_hook {
-            (
+        let (why, end) = match shown.by {
+            RefusedBy::Rule => (
                 "A safety rule stopped an earlier request",
                 "you start a new conversation, or the rule lets that request through and you \
                  allow it",
-            )
-        } else {
-            (
+            ),
+            RefusedBy::FailedCheck => (
+                "MUR could not run its safety check on an earlier request",
+                "you start a new conversation, or the check works again and you allow that \
+                 request",
+            ),
+            RefusedBy::Approval => (
                 "An earlier request was not allowed",
                 "you allow that request or start a new conversation",
-            )
+            ),
         };
         let count = match open.len() {
             1 => String::new(),

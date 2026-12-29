@@ -37,7 +37,11 @@ impl DecisionStore for Store {
 /// What [`HookRefuses`] stops.
 const HOOKED: &str = "'make forbidden' Enter";
 
-/// A safety hook that refuses one command every time, before anyone is asked.
+/// What makes [`HookRefuses`] fail.
+const HOOK_FAILS: &str = "'make unchecked' Enter";
+
+/// A safety hook that refuses one command every time, before anyone is asked,
+/// and fails on another.
 struct HookRefuses;
 
 #[async_trait::async_trait]
@@ -51,7 +55,11 @@ impl crate::hooks::Hook for HookRefuses {
         call: &crate::hooks::ToolCall,
         _tok: &CancellationToken,
     ) -> Result<crate::hooks::Decision, crate::hooks::HookError> {
-        Ok(if call.input.to_string().contains("make forbidden") {
+        let input = call.input.to_string();
+        if input.contains("make unchecked") {
+            return Err(crate::hooks::HookError::Runtime("no ledger".into()));
+        }
+        Ok(if input.contains("make forbidden") {
             crate::hooks::Decision::Deny {
                 reason: "not here".into(),
             }
@@ -341,6 +349,22 @@ async fn a_hook_refusal_counts_and_says_how_it_ends() {
         assert!(g.why.contains("A safety rule stopped"), "{}", g.why);
         assert!(g.why.contains("make forbidden"), "{}", g.why);
     }
+}
+
+/// No rule decided anything here, so the question must not say one did.
+#[tokio::test]
+async fn a_failed_safety_check_is_not_called_a_rule() {
+    let mut g = Gate::new(false, None);
+    assert_eq!(g.call(&send(PROD, HOOK_FAILS), true).await, None);
+    let ls = g.call(&send(PROD, "ls Enter"), true).await;
+    assert_eq!(ls.as_deref(), Some("destructive"));
+    assert!(
+        g.why.contains("could not run its safety check"),
+        "{}",
+        g.why
+    );
+    assert!(!g.why.contains("safety rule"), "{}", g.why);
+    assert!(g.why.contains("make unchecked"), "{}", g.why);
 }
 
 #[tokio::test]
