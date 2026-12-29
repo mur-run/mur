@@ -32,10 +32,15 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>shop</title>\
     <input id=blurs aria-label=Blurs oninput='this.blur()' \
     onkeydown=\"if(event.key=='Enter')buy('blurred')\">\
     <input id=gone aria-label=Gone oninput='this.remove()'>\
+    <button id=slow onclick=\"hang('click')\">Slow</button><button id=off disabled>Off</button>\
+    <select id=pick onchange=\"hang('pick')\"><option>a<option>b</select>\
+    <input id=stuck oninput=\"hang('typed')\">\
     <p id=out>idle </p>\
     <script>setTimeout(()=>{const b=document.createElement('button');b.id='late';\
     b.textContent='Late';b.onclick=()=>buy('late');document.body.append(b)},1500);\
     function buy(x){fetch('/order/'+x,{method:'POST'})}\
+    function hang(x){navigator.sendBeacon('/order/'+x);\
+    const t=Date.now();while(Date.now()-t<7000);}\
     document.getElementById('closed').attachShadow({mode:'closed'})\
     .innerHTML='<input type=password>'</script>";
 
@@ -483,5 +488,44 @@ async fn typing_that_failed_after_the_text_went_in_is_marked() {
         assert_eq!(reply["result"]["isError"], true, "{target}: {reply}");
         let complete = s.recorded().ensure_complete().is_ok();
         assert_eq!(complete, whole, "{target}: {reply}");
+    }
+}
+
+/// The order went out and then the page hung until Playwright gave up.
+#[tokio::test]
+async fn an_action_that_timed_out_after_it_worked_is_marked() {
+    if !gated() {
+        return;
+    }
+    let (url, orders) = serve().await;
+    for (tool, args, order) in [
+        ("browser_click", json!({"target": "#off"}), None),
+        ("browser_click", json!({"target": "#slow"}), Some("click")),
+        (
+            "browser_select_option",
+            json!({"target": "#pick", "values": ["none"]}),
+            None,
+        ),
+        (
+            "browser_select_option",
+            json!({"target": "#pick", "values": ["b"]}),
+            Some("pick"),
+        ),
+        (
+            "browser_type",
+            json!({"target": "#stuck", "text": "x"}),
+            Some("typed"),
+        ),
+    ] {
+        orders.lock().unwrap().clear();
+        let mut s = Session::start().await;
+        s.ok("browser_navigate", json!({"url": url})).await;
+        let call = json!({"name": tool, "arguments": args});
+        let reply = s.request("tools/call", call).await;
+        assert_eq!(reply["result"]["isError"], true, "{args}: {reply}");
+        let seen = orders_after(&orders, order.iter().count()).await;
+        assert_eq!(seen, Vec::from_iter(order), "{args}");
+        let complete = s.recorded().ensure_complete().is_ok();
+        assert_eq!(complete, order.is_none(), "{args}: {reply}");
     }
 }

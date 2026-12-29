@@ -285,6 +285,118 @@ fn typed_text_in_the_call_log_proves_nothing() {
     assert_eq!(hook.run().missing.len(), 1);
 }
 
+/// A reply of @playwright/mcp 0.0.82 that ends in a call log.
+fn with_log(message: &str, log: &[&str]) -> String {
+    let dim = |line: &&str| format!("\u{1b}[2m  {line}\u{1b}[22m\n");
+    let log: String = log.iter().map(dim).collect();
+    format!("### Error\n{message}\nCall log:\n{log}")
+}
+
+const TIMED_OUT: &str = "TimeoutError: browserBackend.callTool: Timeout 5000ms exceeded.";
+const FOUND: &str = "- waiting for locator('#x')";
+const CHECKING: &str = "  - waiting for element to be visible and enabled";
+const PAUSED: &str = "    - waiting 500ms";
+
+/// The page got the action and then kept Playwright waiting. An agent goes on
+/// from there, and replay would not.
+#[test]
+fn a_step_that_timed_out_after_it_acted_marks_the_run() {
+    let click = with_log(TIMED_OUT, &[FOUND, "  - performing click action"]);
+    let hover = with_log(TIMED_OUT, &[FOUND, "  - performing hover action"]);
+    let in_page = with_log(TIMED_OUT, &[FOUND, CHECKING]);
+    let goto = with_log(TIMED_OUT, &["- navigating to \"https://a.test/\""]);
+    let closed = "### Error\nError: browserBackend.callTool: Target page has been closed";
+    for (tool, error) in [
+        ("browser_click", click.as_str()),
+        ("browser_hover", &hover),
+        ("browser_type", &in_page),
+        ("browser_select_option", &in_page),
+        ("browser_navigate", &goto),
+        ("browser_press_key", closed),
+    ] {
+        let mut hook = recording(Mode::Test);
+        let note = failed(&mut hook, tool, serde_json::json!({"target": "#x"}), error);
+        assert!(note.contains("cannot be replayed"), "{tool}: {note}");
+        assert_eq!(hook.run().missing[0].action, tool);
+        assert!(hook.run().steps.is_empty(), "{tool}");
+    }
+}
+
+/// Control is down by the time the second key turns out to be unknown.
+#[test]
+fn an_unknown_key_in_a_combination_marks_the_run() {
+    let error = "### Error\nError: browserBackend.callTool: Unknown key: \"Nonsense\"";
+    let mut hook = recording(Mode::Test);
+    let args = serde_json::json!({"key": "Control+Nonsense"});
+    failed(&mut hook, "browser_press_key", args, error);
+    assert_eq!(hook.run().missing.len(), 1);
+}
+
+/// Agents get targets wrong all the time; that must not cost the recording.
+#[test]
+fn a_step_that_never_acted_leaves_the_run_whole() {
+    let disabled = with_log(TIMED_OUT, &[FOUND, CHECKING, PAUSED]);
+    let page_text = with_log(TIMED_OUT, &["- resolved to <b>performing arts</b>", PAUSED]);
+    let two = with_log(
+        "Error: browserBackend.callTool: Error: strict mode violation: 2 elements",
+        &[FOUND],
+    );
+    let selector = "### Error\nError: browserBackend.callTool: Unexpected token \"#\" while parsing css selector \"#[[\".";
+    let no_select = with_log(
+        "Error: browserBackend.callTool: Error: Element is not a <select> element",
+        &[FOUND, CHECKING],
+    );
+    let checkbox = with_log(
+        "Error: browserBackend.callTool: Error: Input of type \"checkbox\" cannot be filled",
+        &[FOUND, CHECKING],
+    );
+    let no_host = with_log(
+        "Error: browserBackend.callTool: net::ERR_NAME_NOT_RESOLVED at https://a.test/",
+        &["- navigating to \"https://a.test/\""],
+    );
+    let key = "### Error\nError: browserBackend.callTool: Unknown key: \"Nonsense\"";
+    let mut cases = vec![
+        ("browser_select_option", no_select.as_str()),
+        ("browser_type", &checkbox),
+        ("browser_navigate", &no_host),
+        ("browser_press_key", key),
+        // A check changes nothing, however it fails.
+        ("browser_verify_text_visible", &disabled),
+    ];
+    for tool in ["browser_click", "browser_type", "browser_select_option"] {
+        for error in [&disabled, &page_text, &two, selector, NO_MATCH, OLD_REF] {
+            cases.push((tool, error));
+        }
+    }
+    for (tool, error) in cases {
+        let mut hook = recording(Mode::Test);
+        let args = serde_json::json!({"target": "#x", "key": "Nonsense"});
+        assert_eq!(failed(&mut hook, tool, args, error), error, "{tool}");
+        assert!(hook.run().missing.is_empty(), "{tool}: {error}");
+    }
+}
+
+/// A dialog in the way stops every tool before it runs; a script can throw
+/// something that only starts the same.
+#[test]
+fn only_the_servers_own_words_prove_that_a_tool_never_ran() {
+    let tool = "browser_run_code_unsafe";
+    for (error, marked) in [
+        ("Error: Tool \"cart\" is broken", true),
+        ("Error: Tool \"browser_run_code_unsafe\" is broken", true),
+        ("Error: The tool \"cart\" is broken", true),
+        (
+            "Error: Tool \"browser_run_code_unsafe\" does not handle the modal state.",
+            false,
+        ),
+    ] {
+        let mut hook = recording(Mode::Test);
+        let args = serde_json::json!({"code": "async page => {}"});
+        failed(&mut hook, tool, args, &format!("### Error\n{error}"));
+        assert_eq!(!hook.run().missing.is_empty(), marked, "{error}");
+    }
+}
+
 /// Such a reply has no content to add the note to.
 #[test]
 fn a_protocol_error_carries_the_note_too() {

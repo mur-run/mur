@@ -347,7 +347,7 @@ async fn proxy_does_not_record_mcp_tool_failures() {
                 "id": request["id"].clone(),
                 "result": {
                     "isError": true,
-                    "content": [{"type": "text", "text": "button not found"}]
+                    "content": [{"type": "text", "text": "### Error\nError: \"#missing\" does not match any elements."}]
                 }
             });
             output
@@ -390,7 +390,7 @@ async fn proxy_does_not_record_mcp_tool_failures() {
         hook,
     ));
 
-    agent_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_click\",\"arguments\":{\"element\":\"missing button\"}}}\n").await.unwrap();
+    agent_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_click\",\"arguments\":{\"element\":\"missing button\",\"target\":\"#missing\"}}}\n").await.unwrap();
     let mut lines = BufReader::new(&mut agent_read).lines();
     let response: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(response["result"]["isError"], true);

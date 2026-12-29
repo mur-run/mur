@@ -50,9 +50,11 @@ reported, never silently treated as a pass.
   a drag, a file upload, going back, switching tabs, a dialog, a double or
   right click, selecting several options, or `browser_type` with `slowly`, so
   a flow that needs one cannot be replayed. Use `browser_navigate` instead of going back.
-- **An action failed halfway.** `browser_type` with `submit` or `slowly` can
-  fail after the text went in, and a drag or a script can fail after it changed
-  the page. The run is then marked incomplete too.
+- **An action failed halfway.** A click can place an order and then time out
+  because the page hangs, and a drag or a script can fail after it changed the
+  page. The run is then marked incomplete too. Look at the page before you try
+  again: the action may have worked. A wrong target or a disabled button does
+  not mark the run.
 - **It contains a password.** Passwords are never written down. Log in once
   through **auth mode** and record with that `--profile`.
 
