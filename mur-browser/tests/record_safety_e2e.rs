@@ -34,7 +34,8 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>shop</title>\
     <input id=gone aria-label=Gone oninput='this.remove()'>\
     <button id=slow onclick=\"hang('click')\">Slow</button><button id=off disabled>Off</button>\
     <select id=pick onchange=\"hang('pick')\"><option>a<option>b</select>\
-    <input id=stuck oninput=\"hang('typed')\">\
+    <input id=stuck oninput=\"hang('typed')\"><input id=shut disabled>\
+    <input class=twin oninput=\"buy('twin');this.after(this.cloneNode())\">\
     <p id=out>idle </p>\
     <script>setTimeout(()=>{const b=document.createElement('button');b.id='late';\
     b.textContent='Late';b.onclick=()=>buy('late');document.body.append(b)},1500);\
@@ -54,6 +55,10 @@ fn gated() -> bool {
 
 type Orders = Arc<Mutex<Vec<String>>>;
 
+/// Takes an order and sends the browser on to a host that does not exist.
+const MOVED: &str = "HTTP/1.1 302 Found\r\nLocation: https://receipt.invalid/\r\n\
+    Content-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Serve `PAGE` and remember every order the page really posted.
 async fn serve() -> (String, Orders) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -70,6 +75,11 @@ async fn serve() -> (String, Orders) {
                 if let Some(rest) = head.strip_prefix("POST /order/") {
                     let item = rest.split(' ').next().unwrap_or_default();
                     seen.lock().unwrap().push(item.to_owned());
+                }
+                if head.starts_with("GET /confirm ") {
+                    seen.lock().unwrap().push("confirm".to_owned());
+                    let _ = sock.write_all(MOVED.as_bytes()).await;
+                    return;
                 }
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
@@ -499,6 +509,26 @@ async fn an_action_that_timed_out_after_it_worked_is_marked() {
     }
     let (url, orders) = serve().await;
     for (tool, args, order) in [
+        (
+            "browser_navigate",
+            json!({"url": format!("{url}confirm")}),
+            Some("confirm"),
+        ),
+        (
+            "browser_click",
+            json!({"target": "#slow", "doubleClick": true}),
+            Some("click"),
+        ),
+        (
+            "browser_type",
+            json!({"target": ".twin", "text": "x", "submit": true}),
+            Some("twin"),
+        ),
+        (
+            "browser_type",
+            json!({"target": "#shut", "text": "x", "submit": true}),
+            None,
+        ),
         ("browser_click", json!({"target": "#off"}), None),
         ("browser_click", json!({"target": "#slow"}), Some("click")),
         (

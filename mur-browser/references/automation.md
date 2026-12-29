@@ -54,7 +54,8 @@ reported, never silently treated as a pass.
   because the page hangs, and a drag or a script can fail after it changed the
   page. The run is then marked incomplete too. Look at the page before you try
   again: the action may have worked. A wrong target or a disabled button does
-  not mark the run.
+  not mark the run; an address that cannot be opened does, because a server may
+  have got the request and redirected to it.
 - **It contains a password.** Passwords are never written down. Log in once
   through **auth mode** and record with that `--profile`.
 

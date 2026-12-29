@@ -249,7 +249,7 @@ fn a_tool_that_failed_halfway_marks_the_run() {
     }
     for error in [BAD_ARGS, NO_TOOL, NO_MATCH, OLD_REF] {
         let mut hook = recording(Mode::Test);
-        let args = serde_json::json!({"startTarget": "#a", "endTarget": "#b"});
+        let args = serde_json::json!({"startTarget": "#missing", "endTarget": "e999"});
         let reply = failed(&mut hook, "browser_drag", args, error);
         assert_eq!(reply, error);
         assert!(hook.run().missing.is_empty(), "{error}");
@@ -305,9 +305,23 @@ fn a_step_that_timed_out_after_it_acted_marks_the_run() {
     let hover = with_log(TIMED_OUT, &[FOUND, "  - performing hover action"]);
     let in_page = with_log(TIMED_OUT, &[FOUND, CHECKING]);
     let goto = with_log(TIMED_OUT, &["- navigating to \"https://a.test/\""]);
+    let double = with_log(TIMED_OUT, &[FOUND, "  - performing dblclick action"]);
+    // Clicked, missed, and was about to try again.
+    let again = with_log(TIMED_OUT, &["  - performing click action", PAUSED]);
+    let renamed = with_log(TIMED_OUT, &[FOUND, "  - doing the click"]);
+    // The first address got the request and sent the browser on to this one.
+    let moved = with_log(
+        "Error: browserBackend.callTool: net::ERR_NAME_NOT_RESOLVED at https://a.test/",
+        &["- navigating to \"https://a.test/\""],
+    );
     let closed = "### Error\nError: browserBackend.callTool: Target page has been closed";
     for (tool, error) in [
         ("browser_click", click.as_str()),
+        ("browser_click", &double),
+        ("browser_click", &again),
+        ("browser_click", &renamed),
+        ("browser_type", &renamed),
+        ("browser_navigate", &moved),
         ("browser_hover", &hover),
         ("browser_type", &in_page),
         ("browser_select_option", &in_page),
@@ -320,6 +334,30 @@ fn a_step_that_timed_out_after_it_acted_marks_the_run() {
         assert_eq!(hook.run().missing[0].action, tool);
         assert!(hook.run().steps.is_empty(), "{tool}");
     }
+}
+
+/// The page drew a second field when the text went in, and its placeholder
+/// says what a missing target would.
+#[test]
+fn quoted_page_text_does_not_prove_that_nothing_was_typed() {
+    let two = with_log(
+        "Error: browserBackend.callTool: Error: strict mode violation: locator('#x') resolved to 2 elements:\n    2) <input placeholder=\"it does not match any elements. while parsing Error: Element is not an <input>\"/>\n",
+        &[FOUND],
+    );
+    let mut hook = recording(Mode::Test);
+    let args = serde_json::json!({"target": "#x", "text": "x", "submit": true});
+    failed(&mut hook, "browser_type", args, &two);
+    assert_eq!(hook.run().missing.len(), 1);
+}
+
+/// The log is that of the text, not of the Enter after it.
+#[test]
+fn submitting_to_a_disabled_field_leaves_the_run_whole() {
+    let log = [FOUND, "- attempting fill action", CHECKING, PAUSED];
+    let mut hook = recording(Mode::Test);
+    let args = serde_json::json!({"target": "#x", "text": "x", "submit": true});
+    failed(&mut hook, "browser_type", args, &with_log(TIMED_OUT, &log));
+    assert!(hook.run().missing.is_empty());
 }
 
 /// Control is down by the time the second key turns out to be unknown.
@@ -336,7 +374,14 @@ fn an_unknown_key_in_a_combination_marks_the_run() {
 #[test]
 fn a_step_that_never_acted_leaves_the_run_whole() {
     let disabled = with_log(TIMED_OUT, &[FOUND, CHECKING, PAUSED]);
-    let page_text = with_log(TIMED_OUT, &["- resolved to <b>performing arts</b>", PAUSED]);
+    let repeated = with_log(TIMED_OUT, &["    9 × waiting for element", PAUSED]);
+    let page_text = with_log(
+        TIMED_OUT,
+        &[
+            "  - locator resolved to <b>performing click action</b>",
+            PAUSED,
+        ],
+    );
     let two = with_log(
         "Error: browserBackend.callTool: Error: strict mode violation: 2 elements",
         &[FOUND],
@@ -350,21 +395,22 @@ fn a_step_that_never_acted_leaves_the_run_whole() {
         "Error: browserBackend.callTool: Error: Input of type \"checkbox\" cannot be filled",
         &[FOUND, CHECKING],
     );
-    let no_host = with_log(
-        "Error: browserBackend.callTool: net::ERR_NAME_NOT_RESOLVED at https://a.test/",
-        &["- navigating to \"https://a.test/\""],
-    );
     let key = "### Error\nError: browserBackend.callTool: Unknown key: \"Nonsense\"";
+    let blocked = "### Error\nError: Access to \"file:\" protocol is blocked.";
+    let no_match = NO_MATCH.replace("#missing", "#x");
+    let old_ref = OLD_REF.replace("e999", "#x");
     let mut cases = vec![
         ("browser_select_option", no_select.as_str()),
         ("browser_type", &checkbox),
-        ("browser_navigate", &no_host),
+        ("browser_navigate", blocked),
         ("browser_press_key", key),
         // A check changes nothing, however it fails.
         ("browser_verify_text_visible", &disabled),
     ];
     for tool in ["browser_click", "browser_type", "browser_select_option"] {
-        for error in [&disabled, &page_text, &two, selector, NO_MATCH, OLD_REF] {
+        for error in [
+            &disabled, &repeated, &page_text, &two, selector, &no_match, &old_ref,
+        ] {
             cases.push((tool, error));
         }
     }
@@ -386,7 +432,15 @@ fn only_the_servers_own_words_prove_that_a_tool_never_ran() {
         ("Error: Tool \"browser_run_code_unsafe\" is broken", true),
         ("Error: The tool \"cart\" is broken", true),
         (
+            "Error: Tool \"browser_run_code_unsafe\" does not handle the modal state. Oops",
+            true,
+        ),
+        (
             "Error: Tool \"browser_run_code_unsafe\" does not handle the modal state.",
+            false,
+        ),
+        (
+            "Error: Tool \"browser_run_code_unsafe\" does not handle the modal state.\n### Modal state\n- x",
             false,
         ),
     ] {
@@ -412,12 +466,13 @@ fn a_protocol_error_carries_the_note_too() {
 
 #[test]
 fn typing_that_never_started_leaves_the_run_whole() {
-    let submit = serde_json::json!({"element": "x", "text": "x", "submit": true});
-    let plain = serde_json::json!({"element": "x", "text": "x"});
+    let on = |target| serde_json::json!({"target": target, "text": "x", "submit": true});
+    let (submit, old) = (on("#missing"), on("e999"));
+    let plain = serde_json::json!({"target": "#q", "text": "x"});
     for (args, error) in [
         (&submit, FILL_FAILED),
         (&submit, NO_MATCH),
-        (&submit, OLD_REF),
+        (&old, OLD_REF),
         (&plain, ENTER_TIMED_OUT),
     ] {
         let mut hook = recording(Mode::Test);

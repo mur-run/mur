@@ -20,51 +20,60 @@ const WAIT_FOR: &str = "browser_wait_for";
 const SLOWLY_ARG: &str = "slowly";
 
 // What @playwright/mcp 0.0.82 answers when a tool stopped before it touched the
-// page. Anything else, such as a lost connection, proves nothing.
+// page. Everything else marks the run, so a text that a later version changes
+// costs a recording instead of hiding a gap. Replies also quote the page and
+// the typed text, so nothing is searched for in the middle of one.
 
-/// The tool looked for its target first and did not find it, or could not read
-/// the selector.
-const NO_TARGET: [&str; 3] = [
-    "does not match any elements.",
-    "not found in the current page snapshot.",
-    " while parsing ",
-];
+const ERROR_HEAD: &str = "### Error\n";
+/// Starts the next part of a reply, after the error.
+const NEXT_PART: &str = "\n### ";
 const TARGET_ARGS: [&str; 3] = ["target", "startTarget", "endTarget"];
-/// The target cannot hold text.
-const NOT_A_FIELD: [&str; 3] = [
-    "Error: Element is not an <input>",
-    "Error: Input of type ",
-    "Error: Cannot type text into ",
+const BAD_SELECTOR: &str = "Error: browserBackend.callTool: Unexpected token ";
+/// The target cannot hold text, or is not a list.
+const WRONG_ELEMENT: [&str; 4] = [
+    "Error: browserBackend.callTool: Error: Element is not an <input>",
+    "Error: browserBackend.callTool: Error: Element is not a <select> element",
+    "Error: browserBackend.callTool: Error: Input of type ",
+    "Error: browserBackend.callTool: Error: Cannot type text into ",
 ];
-const NOT_A_LIST: &str = "Error: Element is not a <select> element";
-/// A step acts once, so a target that is not unique stopped it before that.
-/// Typing with `submit` looks the field up again after the text is in.
-const NOT_UNIQUE: &str = "strict mode violation";
-/// The address was refused, or nothing was there to get the request. Only the
-/// start of the reply counts, because the rest quotes the address.
-const NOT_OPENED: [&str; 7] = [
-    "### Error\nError: Access to \"",
-    "### Error\nError: browserBackend.callTool: Protocol error (Page.navigate): Cannot navigate to invalid URL",
-    "### Error\nError: browserBackend.callTool: net::ERR_ADDRESS_UNREACHABLE",
-    "### Error\nError: browserBackend.callTool: net::ERR_CONNECTION_REFUSED",
-    "### Error\nError: browserBackend.callTool: net::ERR_INTERNET_DISCONNECTED",
-    "### Error\nError: browserBackend.callTool: net::ERR_NAME_NOT_RESOLVED",
-    "### Error\nError: browserBackend.callTool: net::ERR_UNSAFE_PORT",
-];
-const UNKNOWN_KEY: &str = "### Error\nError: browserBackend.callTool: Unknown key: ";
+/// The server refused the address. A network error is not here: the
+/// server may have got the request and sent the browser on to a dead address,
+/// and the reply is the same.
+const REFUSED_ADDRESS: &str = "Error: Access to \"";
+const UNKNOWN_KEY: &str = "Error: browserBackend.callTool: Unknown key: ";
 /// Joins the keys of a combination. The first ones are already down when a
 /// later one turns out to be unknown.
 const KEY_JOINER: char = '+';
 
-/// What follows can quote the typed text or the page.
-const CALL_LOG: &str = "Call log:";
-/// Starts each entry of the call log, and no other line of the reply.
-const LOG_ENTRY: &str = "\u{1b}[2m";
-/// Logged right before the mouse moves or clicks.
-const POINTER_ACTS: [&str; 2] = ["performing click action", "performing hover action"];
-/// As the last entry: the page was asked to check the element and, if it is
-/// ready, to change it in the same go. No answer came back, or it had changed.
-const PAGE_ACTS: [&str; 2] = ["waiting for element to be ", "selected specified option"];
+const CALL_LOG: &str = "\nCall log:\n";
+/// Around each entry of the call log. A second line of quoted text has none.
+const DIM: &str = "\u{1b}[2m";
+const DIM_END: &str = "\u{1b}[22m";
+const LOG_BULLET: &str = "- ";
+/// Follows the count of an entry that was logged several times in a row.
+const LOG_TIMES: &str = " × ";
+/// Logged right before the mouse moves or clicks. Playwright may try again
+/// afterwards, so this counts wherever it is in the log.
+const POINTER_ACTS: [&str; 3] = [
+    "performing click action",
+    "performing dblclick action",
+    "performing hover action",
+];
+/// Only the first part of typing logs this; Enter and `slowly` do not.
+const FILL_BEGAN: &str = "attempting fill action";
+/// How an entry starts that is logged while Playwright looks for the element
+/// or waits to try again.
+const IDLE: [&str; 6] = [
+    "waiting for locator(",
+    "locator resolved to ",
+    "retrying ",
+    "element is not ",
+    "did not find some options",
+    "option being selected is not enabled",
+];
+/// For a click this is only a check. Filling and selecting change the element
+/// in the same go, so there it proves nothing.
+const CHECKS_ELEMENT: &str = "waiting for element to be ";
 
 /// Tools that leave the page as it was, or that replay does not need:
 /// `browser_close`, because the next `goto` opens a page again.
@@ -172,60 +181,95 @@ pub(super) fn may_be_half_done(req: &Request, error: &str) -> bool {
     changes_page && !never_ran(req, error) && !did_nothing(req, error)
 }
 
+/// Whether `body` is `answer` and nothing more.
+fn is_just(body: &str, answer: &str) -> bool {
+    let rest = body.strip_prefix(answer);
+    rest.is_some_and(|r| r.trim_end().is_empty() || r.starts_with(NEXT_PART))
+}
+
 /// Whether the server answered for the tool: bad arguments, no such tool, a
-/// dialog in the way, or none to answer. A script can throw something close to
-/// it, so the whole sentence has to match.
+/// dialog in the way, or none to answer.
 fn never_ran(req: &Request, error: &str) -> bool {
     let tool = req.tool_name().unwrap_or_default();
-    [
-        format!("Invalid arguments for tool \"{tool}\":"),
-        format!("Tool \"{tool}\" not found"),
-        format!("Error: Tool \"{tool}\" does not handle the modal state."),
-        format!(
-            "Error: The tool \"{tool}\" can only be used when there is related modal state present."
-        ),
-    ]
-    .iter()
-    .any(|answer| {
-        error
-            .strip_prefix("### Error\n")
-            .is_some_and(|e| e.starts_with(answer))
+    let Some(body) = error.strip_prefix(ERROR_HEAD) else {
+        return false;
+    };
+    body.starts_with(&format!("Invalid arguments for tool \"{tool}\":"))
+        || [
+            format!("Tool \"{tool}\" not found"),
+            format!("Error: Tool \"{tool}\" does not handle the modal state."),
+            format!(
+                "Error: The tool \"{tool}\" can only be used when there is related modal state present."
+            ),
+        ]
+        .iter()
+        .any(|answer| is_just(body, answer))
+}
+
+/// Whether the target was not on the page. Every tool looks before it acts.
+fn has_no_target(req: &Request, body: &str) -> bool {
+    let arg = |name: &&str| req.tool_args()?.get(*name)?.as_str();
+    TARGET_ARGS.iter().filter_map(arg).any(|target| {
+        is_just(
+            body,
+            &format!("Error: \"{target}\" does not match any elements."),
+        ) || body.starts_with(&format!(
+            "Error: Ref {target} not found in the current page snapshot."
+        )) || body.starts_with(BAD_SELECTOR)
     })
 }
 
-/// Whether `error` proves that `req` left the page alone. A script can fail
-/// with any of these texts after it clicked something, so what is said about a
-/// target counts only for a tool that takes one.
-fn did_nothing(req: &Request, error: &str) -> bool {
-    let arg = |name: &str| req.tool_args().and_then(|a| a.get(name));
-    let (message, log) = error.split_once(CALL_LOG).unwrap_or((error, ""));
-    let says = |known: &[&str]| known.iter().any(|k| message.contains(k));
-    let starts = |known: &[&str]| known.iter().any(|k| error.starts_with(k));
-    let mut entries = log.lines().filter(|line| line.starts_with(LOG_ENTRY));
-    let has = |entry: &str, known: &[&str]| known.iter().any(|k| entry.contains(k));
+/// The entries of the call log, without colour, bullet and count.
+fn log_entries(body: &str) -> Vec<&str> {
+    fn entry(line: &str) -> Option<&str> {
+        let text = line.strip_prefix(DIM)?.trim_start();
+        let text = text.strip_suffix(DIM_END).unwrap_or(text);
+        match text.split_once(LOG_TIMES) {
+            Some((count, rest)) if count.parse::<u32>().is_ok() => Some(rest),
+            _ => text.strip_prefix(LOG_BULLET),
+        }
+    }
+    let log = body.split_once(CALL_LOG).map_or("", |(_, log)| log);
+    log.lines().filter_map(entry).collect()
+}
 
-    let action = RecordHook::action_for(req);
-    let has_target = TARGET_ARGS.iter().any(|name| arg(name).is_some());
-    if (action == Some(Action::Fill) || has_target) && says(&NO_TARGET) {
+/// Whether `entry` says how long Playwright pauses before it tries again.
+fn is_pause(entry: &str) -> bool {
+    let time = entry
+        .strip_prefix("waiting ")
+        .and_then(|e| e.strip_suffix("ms"));
+    time.is_some_and(|t| t.parse::<u32>().is_ok())
+}
+
+/// Whether `error` proves that `req` left the page alone.
+fn did_nothing(req: &Request, error: &str) -> bool {
+    let Some(body) = error.strip_prefix(ERROR_HEAD) else {
+        return false;
+    };
+    if has_no_target(req, body) {
         return true;
     }
-    match action {
+    let entries = log_entries(body);
+    let ends_idle = |also: &[&str]| {
+        entries.last().is_some_and(|last| {
+            is_pause(last) || IDLE.iter().chain(also).any(|known| last.starts_with(known))
+        })
+    };
+    let wrong_element = || WRONG_ELEMENT.iter().any(|known| body.starts_with(known));
+    match RecordHook::action_for(req) {
         Some(Action::Click | Action::Hover) => {
-            // Without a log there is no telling how far it got.
-            let mut entries = entries.peekable();
-            entries.peek().is_some() && !entries.any(|e| has(e, &POINTER_ACTS))
+            ends_idle(&[CHECKS_ELEMENT]) && !entries.iter().any(|e| POINTER_ACTS.contains(e))
         }
-        Some(Action::Fill) if says(&NOT_A_FIELD) => true,
-        // The log is only that of the last part, and the text went in before.
-        Some(Action::Fill) if is_true(req, SUBMIT_ARG) || is_true(req, SLOWLY_ARG) => false,
-        Some(Action::Select) if says(&[NOT_A_LIST]) => true,
-        Some(Action::Fill | Action::Select) => {
-            says(&[NOT_UNIQUE]) || entries.next_back().is_some_and(|e| !has(e, &PAGE_ACTS))
+        Some(Action::Fill) => {
+            // What comes after the text looks the field up again.
+            let one_part = !is_true(req, SUBMIT_ARG) && !is_true(req, SLOWLY_ARG);
+            wrong_element() || ends_idle(&[]) && (one_part || entries.contains(&FILL_BEGAN))
         }
-        Some(Action::Goto) => starts(&NOT_OPENED),
+        Some(Action::Select) => wrong_element() || ends_idle(&[]),
+        Some(Action::Goto) => body.starts_with(REFUSED_ADDRESS),
         Some(Action::Press) => {
-            let key = arg("key").and_then(Value::as_str);
-            starts(&[UNKNOWN_KEY]) && key.is_some_and(|k| !k.contains(KEY_JOINER))
+            let key = req.tool_args().and_then(|a| a.get("key")?.as_str());
+            body.starts_with(UNKNOWN_KEY) && key.is_some_and(|k| !k.contains(KEY_JOINER))
         }
         _ => false,
     }
