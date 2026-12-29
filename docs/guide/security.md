@@ -449,10 +449,15 @@
   commands MUR recognises as using the network. Every new `ssh` connection asks
   too. None of these answers is remembered after the window closes, and `/clear`
   or another conversation drops them. After you refuse an input or a destructive
-  command, or the question times out, nothing you allowed earlier covers any
-  terminal: in that conversation every `mur pty send` MUR can see asks until you
-  allow what was refused. For an input, that is the same input to the same
-  terminal.
+  command, or its question expires, what you allowed before no longer covers any
+  terminal: in that conversation every later `mur pty send` MUR can see asks until
+  you allow what was refused. For an input, that is the same input to the same
+  terminal. If the shell fills in part of it (`$(…)`), it is the same command,
+  which may type something else the second time. For a destructive command, a yes
+  MUR still remembers counts too. An input you had already allowed still goes in
+  if the agent sent it together with the refused one and ahead of it. MUR forgets
+  a refusal when the agent restarts, and can lose it if you stop the turn or the
+  connection fails before the turn ends.
   Allowing further input means trusting the
   agent on that host as that user: MUR does not recognise `DROP TABLE`,
   `find -delete`, a script that deletes files, or a command split over several
