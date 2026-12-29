@@ -62,7 +62,6 @@ impl TaskRunner {
             skills: None,
             skills_cfg: SkillsConfig::default(),
             memory_cfg: Default::default(),
-            recently_fired: Mutex::new(VecDeque::new()),
             turn_counter: AtomicU64::new(0),
             cumulative_input_tokens: AtomicU64::new(0),
             cumulative_output_tokens: AtomicU64::new(0),
