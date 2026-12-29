@@ -144,7 +144,8 @@ pub fn run_wizard(
         output,
         "\nRender browser: some pages return only a JS shell to a plain fetch.\n\
          Rendering them means the gateway EXECUTES `{render_browser}` inside the\n\
-         worker's sandbox. Skipping this leaves plain fetch working; those pages\n\
+         worker's sandbox, and the Chromium from `mur browser setup`, if installed,\n\
+         for pages the first one cannot read. Skipping this leaves plain fetch working; those pages\n\
          are simply reported as unrenderable."
     )?;
     write!(

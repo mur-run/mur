@@ -282,6 +282,28 @@ fn what_changes_later_typing_ends_the_approval() {
     }
 }
 
+#[test]
+fn what_runs_a_command_later_ends_the_approval() {
+    for text in [
+        "trap 'sh x.sh' DEBUG",
+        "trap ./x.sh EXIT",
+        "builtin trap 'sh x.sh' DEBUG",
+        "command trap 'sh x.sh' DEBUG",
+        "A=1 trap 'sh x.sh' DEBUG",
+        "tr'a'p 'sh x.sh' DEBUG",
+        "ls; trap 'sh x.sh' DEBUG",
+        "ls\ntrap 'sh x.sh' DEBUG",
+        "sched +0 sh x.sh",
+        "builtin sched +1:00 sh x.sh",
+        "add-zsh-hook precmd x",
+    ] {
+        assert_eq!(ends(&[text, "Enter"]), Some(true), "{text:?}");
+    }
+    for text in ["ls traps", "cat mousetrap.txt", "make scheduler"] {
+        assert_eq!(ends(&[text, "Enter"]), None, "{text:?}");
+    }
+}
+
 /// Every printable character that is not known to mean itself asks, also
 /// inside a word and as an argument of a program that only reads.
 #[test]
@@ -631,4 +653,32 @@ fn a_started_command_is_one_command() {
         assert!(marks_at_start(&cmd(path)).moved, "{path}");
     }
     assert!(!marks_at_start(&args(&["kubectl", "get", "pods"])).moved);
+}
+
+#[test]
+fn the_commands_of_a_text_are_found_in_a_longer_one() {
+    for (text, want) in [
+        ("make deploy\n", &["make deploy"][..]),
+        ("make  deploy ", &["make deploy"]),
+        ("cd /srv && make deploy\n", &["cd /srv", "make deploy"]),
+        ("ls\nmake deploy\n", &["ls", "make deploy"]),
+        ("ls\n\n", &["", "ls"]),
+        ("\n", &[""]),
+        ("ls;\n", &["ls"]),
+    ] {
+        assert_eq!(commands_of(text), want, "{text:?}");
+    }
+    for text in [
+        "make 'deploy'\n",
+        "make \\\ndeploy\n",
+        "if true; then make deploy; fi\n",
+        "x=$(make deploy)\n",
+        "echo 'unfinished; make deploy\n",
+    ] {
+        let found = commands_of(text);
+        assert!(
+            found.iter().any(|c| c == "make deploy"),
+            "{text:?} {found:?}"
+        );
+    }
 }

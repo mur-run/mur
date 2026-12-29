@@ -17,6 +17,7 @@ pub fn to_spec_ts(run: &Run) -> anyhow::Result<String> {
         "cannot export run {:?}: mode is automation, not test (no assertions to replay)",
         run.name
     );
+    run.ensure_complete()?;
 
     let mut out = String::new();
     out.push_str("import { test, expect } from '@playwright/test';\n\n");
@@ -79,7 +80,11 @@ fn render_step(step: &Step) -> anyhow::Result<String> {
         Action::Press => {
             let value = value
                 .ok_or_else(|| anyhow::anyhow!("step {} (press) has no key value", step.step))?;
-            format!("  await {}.press({value});\n", locator.unwrap())
+            // Recordings made before `press` dropped its locator still have one.
+            match step.locators.first() {
+                Some(l) => format!("  await {}.press({value});\n", locator_expr(l)),
+                None => format!("  await page.keyboard.press({value});\n"),
+            }
         }
         Action::Hover => format!("  await {}.hover();\n", locator.unwrap()),
         Action::AssertVisible => {
@@ -105,13 +110,49 @@ fn render_step(step: &Step) -> anyhow::Result<String> {
             let value = value.ok_or_else(|| {
                 anyhow::anyhow!("step {} (assert_value) has no expected value", step.step)
             })?;
-            format!(
-                "  await expect({}).toHaveValue({value});\n",
-                locator.unwrap()
-            )
+            render_assert_value(step, &locator.unwrap(), &value)
         }
     };
     Ok(line)
+}
+
+/// `assert_value` check for a field whose kind the recording does not tell,
+/// split around the locator and the value: asks the page, as replay does.
+const ASSERT_FIELD_OPEN: &str = "  await expect.poll(async () => {\n    const field = ";
+const ASSERT_FIELD_READ: &str = ";\n    \
+    const checkable = await field.evaluate((el) => el.matches(\n      \
+    'input[type=checkbox], input[type=radio], [role=checkbox], [role=radio]'));\n    \
+    return checkable ? String(await field.isChecked()) : await field.inputValue();\n  \
+    }, { message: 'field has the recorded value' }).toBe(";
+const ASSERT_FIELD_CLOSE: &str = ");\n";
+
+/// A checkbox or radio is recorded as `true`/`false`, meaning its checked
+/// state. `toHaveValue` would compare the `value` attribute (`on` by default).
+fn render_assert_value(step: &Step, locator: &str, value: &str) -> String {
+    let checked = match step.value.as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return format!("  await expect({locator}).toHaveValue({value});\n"),
+    };
+    let role = step
+        .locators
+        .first()
+        .and_then(|l| match crate::locator::Locator::parse(l) {
+            Ok(crate::locator::Locator::Role { role, .. }) => Some(role),
+            _ => None,
+        });
+    match role.as_deref() {
+        Some("checkbox" | "radio") => {
+            let not = if checked { "" } else { ".not" };
+            format!("  await expect({locator}){not}.toBeChecked();\n")
+        }
+        Some(_) => format!("  await expect({locator}).toHaveValue({value});\n"),
+        // A test id or selector does not say what it points at, and a text
+        // field can hold the word "true" too.
+        None => {
+            format!("{ASSERT_FIELD_OPEN}{locator}{ASSERT_FIELD_READ}{value}{ASSERT_FIELD_CLOSE}")
+        }
+    }
 }
 
 /// A step's `value`, rendered as a TS expression: a secret placeholder
@@ -165,6 +206,7 @@ fn locator_expr(locator: &str) -> String {
         Ok(crate::locator::Locator::Css(css)) => {
             format!("page.locator('{}')", escape_ts_string(&css))
         }
+        Ok(crate::locator::Locator::Playwright(expr)) => format!("page.{expr}"),
         // A locator that fails to parse still needs to appear in the spec
         // rather than aborting the whole export; fall back to `.locator()`
         // with the raw string escaped.
@@ -199,6 +241,7 @@ mod tests {
             replayed_at: None,
             replay_count: 0,
             steps,
+            missing: Vec::new(),
         }
     }
 
@@ -253,6 +296,34 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_a_missing_step_is_not_exported() {
+        let mut run = run_with_steps(Mode::Test, vec![]);
+        run.missing.push(crate::recorder::MissingStep {
+            after_step: 0,
+            action: Action::Click,
+            reason: "no locator".into(),
+        });
+        let err = to_spec_ts(&run).unwrap_err().to_string();
+        assert!(err.contains("no locator"), "{err}");
+    }
+
+    /// It is already code: quoted, it would name an element that does not exist.
+    #[test]
+    fn playwright_locator_is_exported_as_the_code_it_is() {
+        let expr = "locator('div').filter({ hasText: 'Pear' }).getByRole('button')";
+        let mut click = step(1, Action::Click);
+        click.locators = vec![format!("playwright:{expr}")];
+
+        let run = run_with_steps(Mode::Test, vec![click]);
+        let spec = to_spec_ts(&run).expect("test-mode run exports");
+
+        assert!(
+            spec.contains(&format!("  await page.{expr}.click();\n")),
+            "{spec}"
+        );
+    }
+
+    #[test]
     fn secret_placeholder_with_lowercase_site_and_key_roundtrips_env_var() {
         let mut fill = step(1, Action::Fill);
         fill.value = Some("{{secret:my-site/api_key}}".into());
@@ -287,6 +358,50 @@ mod tests {
             !spec.contains(".first()"),
             "a hidden first match must not decide: {spec}"
         );
+    }
+
+    fn assert_value_spec(locator: &str, value: &str) -> String {
+        let mut assert = step(1, Action::AssertValue);
+        assert.value = Some(value.into());
+        assert.locators = vec![locator.into()];
+        to_spec_ts(&run_with_steps(Mode::Test, vec![assert])).expect("test-mode run exports")
+    }
+
+    #[test]
+    fn assert_value_on_a_checkbox_or_radio_checks_its_state() {
+        for role in ["checkbox", "radio"] {
+            let locator = format!("role:{role}[name=\"Agree\"]");
+            let field = format!("expect(page.getByRole('{role}', {{ name: 'Agree' }}))");
+
+            let on = assert_value_spec(&locator, "true");
+            assert!(on.contains(&format!("{field}.toBeChecked();")), "{on}");
+            let off = assert_value_spec(&locator, "false");
+            assert!(
+                off.contains(&format!("{field}.not.toBeChecked();")),
+                "{off}"
+            );
+        }
+    }
+
+    #[test]
+    fn assert_value_on_a_text_field_holding_true_stays_a_value_check() {
+        let spec = assert_value_spec("role:textbox[name=\"Flag\"]", "true");
+        assert!(spec.contains(".toHaveValue('true');"), "{spec}");
+        assert!(!spec.contains("toBeChecked"), "{spec}");
+    }
+
+    #[test]
+    fn assert_value_by_selector_asks_the_page_what_the_field_is() {
+        for locator in ["css:#agree", "testid:agree"] {
+            let spec = assert_value_spec(locator, "true");
+            assert!(spec.contains("field.isChecked()"), "{spec}");
+            assert!(spec.contains("field.inputValue()"), "{spec}");
+            assert!(spec.contains(".toBe('true');"), "{spec}");
+            assert!(!spec.contains("toHaveValue"), "{spec}");
+        }
+        // Any other value cannot be a checked state.
+        let spec = assert_value_spec("testid:quantity", "2");
+        assert!(spec.contains(".toHaveValue('2');"), "{spec}");
     }
 
     #[test]

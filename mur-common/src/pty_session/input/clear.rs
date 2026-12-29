@@ -99,6 +99,11 @@ const CHANGES_TYPING: &[&str] = &[
     "zle",
 ];
 
+/// Words that leave a command behind for the shell to run by itself later,
+/// wherever they stand: after `trap 'sh x' DEBUG`, `sh x` runs before every
+/// later line, and `sched +1:00 sh x` runs it in an hour.
+const RUNS_LATER: &[&str] = &["add-zsh-hook", "sched", "trap"];
+
 /// Besides `ONLY_READS`, what may stand after a `|` unasked: programs that never
 /// run what they read. It is an allow-list because so much does: shells,
 /// interpreters, `awk -f -`, `jq -f /dev/stdin`, `source /dev/stdin`, `psql`.
@@ -167,6 +172,7 @@ impl Command {
             || KEYWORDS.contains(&first.as_str())
             || names(BUILDS_COMMANDS)
             || names(CHANGES_TYPING)
+            || names(RUNS_LATER)
             || self.renames_variable()
             || self
                 .words
@@ -225,6 +231,14 @@ pub(super) fn unclear(text: &str) -> Option<Reason> {
             (!clear).then_some(Reason::Unclear)
         }
     })
+}
+
+/// `command` with single spaces and without the keywords before it, so
+/// `then make x` is `make x`. A keyword on its own stays.
+pub(super) fn without_keywords(command: &str) -> String {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let start = words.iter().position(|w| !KEYWORDS.contains(w));
+    words[start.unwrap_or(0)..].join(" ")
 }
 
 /// The text of each command of `line`, `None` when it cannot be split.

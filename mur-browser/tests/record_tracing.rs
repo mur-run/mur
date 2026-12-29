@@ -74,6 +74,7 @@ async fn record_session_emits_tracing_for_steps_rejects_and_shutdown() {
             replayed_at: None,
             replay_count: 0,
             steps: vec![],
+            missing: Vec::new(),
         },
         actions,
     );
@@ -94,12 +95,13 @@ async fn record_session_emits_tracing_for_steps_rejects_and_shutdown() {
     // Recorded: navigation needs no locator.
     agent_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_navigate\",\"arguments\":{\"url\":\"https://example.test\"}}}\n").await.unwrap();
     lines.next_line().await.unwrap().unwrap();
-    // Rejected: a bare @ref click (no element text, no snapshot) has no stable locator.
+    // Not recorded: nothing names the element of a bare @ref click. The click
+    // itself worked, so the agent must not be told it failed.
     agent_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_click\",\"arguments\":{\"ref\":\"e9\"}}}\n").await.unwrap();
     let rejected: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert!(
-        rejected.get("error").is_some(),
-        "click must be rejected: {rejected}"
+        rejected.get("error").is_none() && rejected.to_string().contains("do not repeat it"),
+        "a click that worked must not be an error: {rejected}"
     );
     drop(agent_write);
     tokio::time::timeout(std::time::Duration::from_secs(2), session)
@@ -118,11 +120,11 @@ async fn record_session_emits_tracing_for_steps_rejects_and_shutdown() {
         "{text}"
     );
     assert!(
-        text.contains("step rejected"),
+        text.contains("step not recorded"),
         "missing reject event:\n{text}"
     );
     assert!(
-        text.contains("stable locator"),
+        text.contains("no locator names this element"),
         "reject reason not logged:\n{text}"
     );
     assert!(text.contains("tool=\"browser_click\""), "{text}");

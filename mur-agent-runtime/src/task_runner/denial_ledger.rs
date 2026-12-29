@@ -31,6 +31,28 @@ pub(crate) struct Refusal {
     /// Also lifts other calls. False for a refused `mur pty send` that was
     /// not `Destructive` itself: it only keeps asking about the same input.
     pub lifts_others: bool,
+    /// What a refused `mur pty send` would have run. A later `send` that runs
+    /// any of it asks again; it takes an approval of `key` to end that.
+    pub typed: Vec<TypedCommand>,
+}
+
+/// One command typed into a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TypedCommand {
+    /// The name the terminal was asked for, `None` when MUR cannot tell.
+    pub terminal: Option<String>,
+    /// Hashed, because what is typed may be a password.
+    pub hash: String,
+}
+
+impl TypedCommand {
+    /// May both be the same command in the same terminal?
+    pub(crate) fn may_be(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && (self.terminal == other.terminal
+                || self.terminal.is_none()
+                || other.terminal.is_none())
+    }
 }
 
 #[derive(Default)]
@@ -77,7 +99,14 @@ impl DenialLedger {
         let mut g = self.lock();
         let mut open = g.open.get(turn).cloned().unwrap_or_default();
         match open.iter_mut().find(|r| r.key == refusal.key) {
-            Some(r) => r.lifts_others |= refusal.lifts_others,
+            Some(r) => {
+                r.lifts_others |= refusal.lifts_others;
+                for t in refusal.typed {
+                    if !r.typed.contains(&t) {
+                        r.typed.push(t);
+                    }
+                }
+            }
             None => open.push(refusal),
         }
         put(&mut g, turn, open);
@@ -142,6 +171,7 @@ mod tests {
         Refusal {
             key,
             lifts_others: true,
+            typed: Vec::new(),
         }
     }
 

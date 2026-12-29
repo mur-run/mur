@@ -127,7 +127,8 @@ fn the_local_edit_stays_when_it_cannot_be_saved() {
     d.edit(&wf("mine"));
     fs::write(d.0.path().join(CONFLICTS_DIR), "not a directory").unwrap();
     let data = [serde_json::json!({"name": "demo", "yaml_content": wf("v2")})];
-    assert!(apply_pulled(d.0.path(), &data, None).is_err());
+    let r = apply_pulled(d.0.path(), &data, None).unwrap();
+    assert_eq!(r.failed[0].0, "demo");
     assert_eq!(d.local(), wf("mine"));
 }
 
@@ -157,4 +158,58 @@ fn a_teammates_workflow_of_the_same_name_does_not_replace_the_users_own() {
         assert_eq!(d.local(), wf("mine"));
         assert_eq!(r.pulled, 0);
     }
+}
+
+/// The hash alone cannot tell this edit from no edit.
+#[test]
+fn an_edit_that_restores_the_synced_content_is_saved() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("v1"));
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let f = fs::File::options().write(true).open(d.path()).unwrap();
+    f.set_modified(later).unwrap();
+    let r = d.pull(&wf("v2"));
+    assert_eq!(d.local(), wf("v2"));
+    assert_eq!(fs::read_to_string(&r.conflicts[0].1).unwrap(), wf("v1"));
+}
+
+fn replace_demo(d: &Device, seen: Option<&str>) -> Option<PathBuf> {
+    replace(d.0.path(), "demo", &d.path(), &wf("v2"), seen).unwrap()
+}
+
+#[test]
+fn an_edit_saved_while_the_pull_runs_is_kept_as_a_conflict() {
+    for seen in [Some(wf("v1")), None] {
+        let d = Device::synced(&wf("v1"));
+        d.edit(&wf("saved meanwhile"));
+        let saved = replace_demo(&d, seen.as_deref()).unwrap();
+        assert_eq!(fs::read_to_string(saved).unwrap(), wf("saved meanwhile"));
+        assert_eq!(d.local(), wf("v2"));
+    }
+}
+
+#[test]
+fn replacing_what_was_read_saves_nothing_and_leaves_no_temp_file() {
+    let d = Device::synced(&wf("v1"));
+    assert_eq!(replace_demo(&d, Some(&wf("v1"))), None);
+    // Another process already wrote the same server version.
+    assert_eq!(replace_demo(&d, Some(&wf("v1"))), None);
+    fs::remove_file(d.path()).unwrap();
+    assert_eq!(replace_demo(&d, None), None);
+    assert_eq!(d.local(), wf("v2"));
+    let left = fs::read_dir(d.0.path().join("workflows")).unwrap().count();
+    assert_eq!(left, 2, "only demo.yaml and demo.synced");
+}
+
+#[test]
+fn one_unreadable_workflow_does_not_stop_the_rest_or_hide_a_conflict() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("mine"));
+    fs::create_dir(d.0.path().join("workflows/broken.yaml")).unwrap();
+    let data = ["demo", "broken", "last"]
+        .map(|n| serde_json::json!({"name": n, "yaml_content": wf("v2")}));
+    let r = apply_pulled(d.0.path(), &data, None).unwrap();
+    assert_eq!((r.pulled, r.conflicts.len()), (2, 1));
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(r.failed[0].0, "broken");
 }
