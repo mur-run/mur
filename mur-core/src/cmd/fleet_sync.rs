@@ -92,7 +92,7 @@ pub fn build_fleet_profile_changes(
         // A held one counts as changed, so that --force-local can settle it.
         if manifest
             .get(&id)
-            .is_none_or(|m| m.held || m.content_hash != ch)
+            .is_none_or(|m| m.held || !device_local::is_hash_of(&m.content_hash, &ch, &body))
         {
             if !left_out.is_empty() {
                 eprintln!(
@@ -610,7 +610,9 @@ async fn pull_around(
         (stored, since) = (0, 0);
         resp = fetch_since(base, token, etype, since).await?;
     }
+    let any_pulled = !resp.entities.is_empty();
     if etype == FleetEntityType::AgentProfile {
+        device_local::use_shared_hashes(&mut resp.entities, &mut manifest);
         device_local::adopt_local_ids(mur_dir, &mut resp.entities, &mut manifest);
     }
     if since != stored {
@@ -629,7 +631,7 @@ async fn pull_around(
     // Before the version: once that advances, only the hold brings these back.
     update_held(&mut manifest, &resp.entities, &report.skipped);
     conflict::record_pulled(&mut manifest, &resp.entities, &report.skipped);
-    if !resp.entities.is_empty() {
+    if any_pulled {
         write_atomic(&mp, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
     }
     std::fs::write(version_path(mur_dir, etype), resp.version.to_string())?;

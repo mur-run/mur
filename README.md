@@ -262,6 +262,15 @@ Leave a chat open in the terminal and it keeps up: a reminder delivered to that
 conversation, or a message you send in it from the Hub or another window, shows
 up by itself.
 
+Working on two computers? `mur sync fleet` (Pro) shares an agent's settings
+between them, while its key, permissions and MCP servers stay each computer's
+own. If an older version mixed those up, put them back:
+
+```bash
+mur agent doctor coach --fix   # keeps a backup; connect external drives first,
+                               # it removes grants for paths it cannot find
+```
+
 → [Be everywhere you are](docs/guide/agents-and-sharing.md#-be-everywhere-you-are)
 
 ### 18:47 · The flock comes home.
