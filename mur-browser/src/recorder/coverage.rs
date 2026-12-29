@@ -25,8 +25,15 @@ const SLOWLY_ARG: &str = "slowly";
 // the typed text, so nothing is searched for in the middle of one.
 
 const ERROR_HEAD: &str = "### Error\n";
-/// Starts the next part of a reply, after the error.
-const NEXT_PART: &str = "\n### ";
+/// The parts of a reply that can follow the error. A script can throw a text
+/// with a heading of its own.
+const NEXT_PARTS: [&str; 5] = [
+    "\n### Page\n",
+    "\n### Open tabs\n",
+    "\n### Modal state\n",
+    "\n### Snapshot\n",
+    "\n### Events\n",
+];
 const TARGET_ARGS: [&str; 3] = ["target", "startTarget", "endTarget"];
 const BAD_SELECTOR: &str = "Error: browserBackend.callTool: Unexpected token ";
 /// The target cannot hold text, or is not a list.
@@ -184,7 +191,9 @@ pub(super) fn may_be_half_done(req: &Request, error: &str) -> bool {
 /// Whether `body` is `answer` and nothing more.
 fn is_just(body: &str, answer: &str) -> bool {
     let rest = body.strip_prefix(answer);
-    rest.is_some_and(|r| r.trim_end().is_empty() || r.starts_with(NEXT_PART))
+    rest.is_some_and(|r| {
+        r.trim_end().is_empty() || NEXT_PARTS.iter().any(|part| r.starts_with(part))
+    })
 }
 
 /// Whether the server answered for the tool: bad arguments, no such tool, a
@@ -219,7 +228,8 @@ fn has_no_target(req: &Request, body: &str) -> bool {
     })
 }
 
-/// The entries of the call log, without colour, bullet and count.
+/// The entries of the call log, without colour, bullet and count. One that is
+/// laid out differently is kept as it is, so that it matches nothing known.
 fn log_entries(body: &str) -> Vec<&str> {
     fn entry(line: &str) -> Option<&str> {
         let text = line.strip_prefix(DIM)?.trim_start();
@@ -230,7 +240,10 @@ fn log_entries(body: &str) -> Vec<&str> {
         }
     }
     let log = body.split_once(CALL_LOG).map_or("", |(_, log)| log);
-    log.lines().filter_map(entry).collect()
+    log.lines()
+        .filter(|line| line.starts_with(DIM))
+        .map(|line| entry(line).unwrap_or(line))
+        .collect()
 }
 
 /// Whether `entry` says how long Playwright pauses before it tries again.

@@ -308,6 +308,7 @@ fn a_step_that_timed_out_after_it_acted_marks_the_run() {
     let double = with_log(TIMED_OUT, &[FOUND, "  - performing dblclick action"]);
     // Clicked, missed, and was about to try again.
     let again = with_log(TIMED_OUT, &["  - performing click action", PAUSED]);
+    let new_layout = with_log(TIMED_OUT, &[FOUND, "  * clicked"]);
     let renamed = with_log(TIMED_OUT, &[FOUND, "  - doing the click"]);
     // The first address got the request and sent the browser on to this one.
     let moved = with_log(
@@ -320,6 +321,7 @@ fn a_step_that_timed_out_after_it_acted_marks_the_run() {
         ("browser_click", &double),
         ("browser_click", &again),
         ("browser_click", &renamed),
+        ("browser_click", &new_layout),
         ("browser_type", &renamed),
         ("browser_navigate", &moved),
         ("browser_hover", &hover),
@@ -433,6 +435,10 @@ fn only_the_servers_own_words_prove_that_a_tool_never_ran() {
         ("Error: The tool \"cart\" is broken", true),
         (
             "Error: Tool \"browser_run_code_unsafe\" does not handle the modal state. Oops",
+            true,
+        ),
+        (
+            "Error: Tool \"browser_run_code_unsafe\" does not handle the modal state.\n### Cleanup failed\nx",
             true,
         ),
         (
