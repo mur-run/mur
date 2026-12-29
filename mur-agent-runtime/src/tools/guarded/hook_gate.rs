@@ -25,6 +25,15 @@ pub(crate) const HOOK_DENY: &str = "hook_deny";
 pub(crate) const HOOK_REWRITE_UNSUPPORTED: &str = "hook_rewrite_unsupported";
 pub(crate) const HOOK_ERROR: &str = "hook_error";
 
+/// Did a gate hook refuse this call, before anyone was asked?
+pub(super) fn refused_by_hook(d: &HitlDecision) -> bool {
+    !d.allow
+        && matches!(
+            d.refusal_code,
+            Some(HOOK_DENY | HOOK_REWRITE_UNSUPPORTED | HOOK_ERROR)
+        )
+}
+
 /// The chain plus the context of the turn it gates. `ctx.turn_id` is the
 /// runner's current turn, stamped when the `GuardedToolCall` is built.
 #[derive(Clone)]

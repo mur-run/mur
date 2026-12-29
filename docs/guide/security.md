@@ -451,7 +451,9 @@
   or another conversation drops them. After you refuse an input or a destructive
   command, or its question expires, what you allowed before no longer covers any
   terminal: in that conversation every later `mur pty send` MUR can see asks until
-  you allow what was refused. For an input, that is the same input to the same
+  you allow what was refused, and the question names it. What a safety rule
+  stopped counts too; you are never asked about it while the rule stops it, so
+  start a new conversation to end those questions. For an input, that is the same input to the same
   terminal. If the shell fills in part of it (`$(…)`), it is the same command,
   which may type something else the second time. For a destructive command, a yes
   MUR still remembers counts too. Stopping the turn while MUR asks counts as a

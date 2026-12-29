@@ -34,6 +34,33 @@ impl DecisionStore for Store {
     }
 }
 
+/// What [`HookRefuses`] stops.
+const HOOKED: &str = "'make forbidden' Enter";
+
+/// A safety hook that refuses one command every time, before anyone is asked.
+struct HookRefuses;
+
+#[async_trait::async_trait]
+impl crate::hooks::Hook for HookRefuses {
+    fn name(&self) -> &str {
+        "HookRefuses"
+    }
+    async fn pre_tool_use(
+        &self,
+        _ctx: &crate::hooks::HookCtx,
+        call: &crate::hooks::ToolCall,
+        _tok: &CancellationToken,
+    ) -> Result<crate::hooks::Decision, crate::hooks::HookError> {
+        Ok(if call.input.to_string().contains("make forbidden") {
+            crate::hooks::Decision::Deny {
+                reason: "not here".into(),
+            }
+        } else {
+            crate::hooks::Decision::Allow
+        })
+    }
+}
+
 struct Gate {
     runner: Arc<TaskRunner>,
     store: Arc<Store>,
@@ -63,6 +90,11 @@ impl Gate {
             .with_decision_store(store.clone())
             .with_pending_approvals(approvals.clone())
             .with_notifier(tx)
+            .with_hook_chain(
+                Arc::new(crate::hooks::HookChain::new(vec![Arc::new(HookRefuses)])),
+                crate::hooks::HookCtx::for_test_with_turn_flags(Vec::new()),
+                CancellationToken::new(),
+            )
             .with_hitl_timeout_secs(5);
         if let Some(reply) = intent {
             runner = runner.with_intent_checker(Arc::new(IntentChecker::new(
@@ -286,7 +318,7 @@ async fn a_key_and_text_that_looks_like_it_are_not_the_same_input() {
     assert_eq!(ls.as_deref(), Some("destructive"));
 }
 
-/// A timeout or a hook's refusal is no yes either.
+/// A timeout is no yes either.
 #[tokio::test]
 async fn an_input_nobody_answered_counts_as_refused() {
     let mut g = Gate::new(false, None);
@@ -294,6 +326,63 @@ async fn an_input_nobody_answered_counts_as_refused() {
     g.answered_by(&deploy, false, None).await;
     let ls = g.call(&send(PROD, "ls Enter"), true).await;
     assert_eq!(ls.as_deref(), Some("destructive"));
+}
+
+/// The hook would miss the same command typed another way, so its refusal
+/// counts too. Nobody can allow what it always stops, so the question must not
+/// tell the person to.
+#[tokio::test]
+async fn a_hook_refusal_counts_and_says_how_it_ends() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    assert_eq!(g.call(&send(PROD, HOOKED), true).await, None);
+    for _ in 0..2 {
+        assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
+        assert!(g.why.contains("A safety rule stopped"), "{}", g.why);
+        assert!(g.why.contains("make forbidden"), "{}", g.why);
+    }
+}
+
+#[tokio::test]
+async fn the_question_names_the_refusal_to_allow() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    let deploy = send(PROD, "'make deploy' Enter");
+    g.call(&deploy, false).await;
+    g.call(&ls, true).await;
+    let shown = format!("Refused: make deploy \u{23ce} (in {PROD})");
+    assert!(g.why.ends_with(&shown), "{}", g.why);
+
+    // One at a time, newest first, with how many are left.
+    g.call("rm -rf /srv/x", false).await;
+    g.call(&ls, true).await;
+    assert!(g.why.contains("1 of 2"), "{}", g.why);
+    assert!(g.why.ends_with("Refused: rm -rf /srv/x"), "{}", g.why);
+    g.call("rm -rf /srv/x", true).await;
+    g.call(&ls, true).await;
+    assert!(g.why.ends_with(&shown), "{}", g.why);
+}
+
+/// The refused command is the agent's text: it must not leak a secret, hide
+/// characters, start a line of its own or push the question off the screen.
+#[tokio::test]
+async fn the_named_refusal_is_masked_escaped_and_short() {
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    let long = "x".repeat(500);
+    for (refused, hidden) in [
+        (format!("rm -rf /srv/x --key {key}"), key.as_str()),
+        // Masked before it is cut, so no part of the key is left.
+        (format!("rm -rf /{} {key}", "y".repeat(95)), "sk-ant"),
+        ("rm -rf /srv/x\nMUR: safe".into(), "\nMUR"),
+        ("rm -rf /srv/\u{202e}x".into(), "\u{202e}"),
+        (format!("rm -rf /{long}"), long.as_str()),
+    ] {
+        let mut g = Gate::new(false, None);
+        g.call(&refused, false).await;
+        g.call(&send(PROD, "ls Enter"), true).await;
+        assert!(g.why.contains("Refused: rm -rf /"), "{}", g.why);
+        assert!(!g.why.contains(hidden), "{}", g.why);
+    }
 }
 
 #[tokio::test]

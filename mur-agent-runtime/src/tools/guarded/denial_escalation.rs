@@ -13,8 +13,10 @@
 //! it, and what was allowed for a terminal must not run it.
 //!
 //! - Adds no prompt in a conversation where nothing was refused.
-//! - Any refusal counts — a human's deny, a remembered deny, and the
-//!   fail-closed "approval required" a headless caller gets (the incident).
+//! - Any refusal counts — a human's deny, a remembered deny, a safety hook's,
+//!   and the fail-closed "approval required" a headless caller gets (the
+//!   incident). What a hook always stops can never be allowed, so that one
+//!   lasts as long as the conversation, and the question says so.
 //! - The lift rides the same `raised` map as an intent raise, so the policy
 //!   arm, the prompt's tier and `handle_tool_call` treat it exactly alike:
 //!   it can turn an `Allow` into an ask, never an ask into an allow.
@@ -25,10 +27,13 @@ use std::collections::HashMap;
 
 use mur_common::hitl::RiskTier;
 use mur_common::hitl::intent::command;
-use mur_common::hitl::pty_grant::sends_only;
+use mur_common::hitl::label::decision_label;
+use mur_common::hitl::pty_grant::{only_send, sends_only};
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{classify, escalates_after_denial, pty};
 use mur_common::pty_session::keys::encode;
+use mur_common::pty_session::terminals::{typed_line, visible};
+use mur_common::redact::{redact_credentials, redact_secrets};
 
 use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
@@ -36,6 +41,7 @@ use crate::hitl::store::{Settled, chat_action_hash};
 use crate::llm::{ToolCallResult, ToolResultEntry};
 use crate::task_runner::approval_risk;
 use crate::task_runner::denial_ledger::Refusal;
+use crate::tools::guarded::hook_gate::refused_by_hook;
 use crate::tools::guarded::lock_terminals;
 use crate::tools::{DenialScope, ToolStatus};
 
@@ -46,9 +52,8 @@ const ARMING_TIER: RiskTier = RiskTier::Destructive;
 /// Hashed in place of a tool name, so no call to a real tool has the same key.
 const SEND_KEY: &str = "bash:pty-send";
 
-/// Shown with every `send` while a refusal is open.
-const ASKS_AFTER_REFUSAL: &str = "An earlier request was not allowed, so MUR asks before typing \
-     anything into a terminal until you allow that request or start a new conversation.";
+/// Longest refused command a question quotes, in `char`s.
+const QUOTE_MAX_CHARS: usize = 120;
 
 /// Marks an input that nobody refused but that is not typed either.
 const WITHHELD: &str = "sent_with_refused_call";
@@ -130,6 +135,8 @@ impl GuardedToolCall {
                 Refusal {
                     key: self.refusal_key(c),
                     lifts_others: arms,
+                    what: self.quoted(c),
+                    by_hook: refused_by_hook(d),
                 },
             );
         }
@@ -204,9 +211,59 @@ impl GuardedToolCall {
         )
     }
 
-    /// Why `c` asks, when that is a refusal still open.
-    pub(super) fn refusal_note(&self, task_id: &str, c: &ToolCallResult) -> Option<&'static str> {
-        (is_send(c) && !self.denial_ledger.open(task_id).is_empty()).then_some(ASKS_AFTER_REFUSAL)
+    /// Why `c` asks, when that is a refusal still open, and which one. A
+    /// hook's comes first: allowing the others does not end the questions.
+    pub(super) fn refusal_note(&self, task_id: &str, c: &ToolCallResult) -> Option<String> {
+        if !is_send(c) {
+            return None;
+        }
+        let open = self.denial_ledger.open(task_id);
+        let newest = open.iter().rev();
+        let shown = newest
+            .clone()
+            .find(|r| r.by_hook)
+            .or(newest.clone().next())?;
+        let (why, end) = if shown.by_hook {
+            (
+                "A safety rule stopped an earlier request",
+                "you start a new conversation, or the rule lets that request through and you \
+                 allow it",
+            )
+        } else {
+            (
+                "An earlier request was not allowed",
+                "you allow that request or start a new conversation",
+            )
+        };
+        let count = match open.len() {
+            1 => String::new(),
+            n => format!(" This is 1 of {n} such requests; each one counts."),
+        };
+        Some(format!(
+            "{why}, so MUR asks before typing anything into a terminal until {end}.{count} \
+             Refused: {}",
+            shown.what
+        ))
+    }
+
+    /// `c` as a later question names it. The text is the agent's, so it is
+    /// masked, then escaped, and only then cut: a cut secret is not recognised.
+    fn quoted(&self, c: &ToolCallResult) -> String {
+        let Some(cmd) = command(&c.tool_name, Some(&c.input)) else {
+            return visible(&self.masked(decision_label(&c.tool_name, &c.input)));
+        };
+        let clean = |s: String| {
+            let named = self.masked(s);
+            let s = visible(&redact_credentials(&redact_secrets(&named)));
+            match s.char_indices().nth(QUOTE_MAX_CHARS) {
+                Some((i, _)) => format!("{}…", &s[..i]),
+                None => s,
+            }
+        };
+        match only_send(cmd) {
+            Some(send) => format!("{} (in {})", clean(typed_line(&send)), clean(send.name)),
+            None => clean(cmd.to_owned()),
+        }
     }
 
     /// The tier the gate asked about for `c` — the same `approval_risk ∨
