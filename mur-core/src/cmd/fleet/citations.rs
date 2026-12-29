@@ -43,16 +43,34 @@ static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
 /// how a report numbers its own sections.
 static HEADING_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"^\s*#{{1,6}}\s+[*_]*\[({NUMBERS})\]")));
-/// Words that title a source list. Only the `1. …` form needs one, and only
-/// when more text follows the list, so an unlisted language still works.
-const SOURCES_TITLE: &str = r"(?:\b(?:sources|references|bibliography|citations|works cited|quellen|literatur|fuentes|referencias|références)\b|(?:資料|资料)?(?:來源|来源)|(?:參考|参考)(?:資料|资料|文獻|文献)?|出處|出处|出典|引用|출처|참고)";
-/// `## Sources`, `## 4. 參考資料`.
-static SOURCES_HEADING: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"(?i)^\s*#{{1,6}}\s.*{SOURCES_TITLE}")));
+/// Words for what a source list holds, and words for the list itself that can
+/// follow them: `參考` and `連結`, `sources` and `consulted`.
+const SOURCES_NOUN: &str = r"(?:\b(?:sources|references|(?:source|reference) (?:links?|list|urls?)|bibliography|citations|works (?:cited|consulted)|(?:quellen|literatur)(?:verzeichnis|angaben|nachweise?|liste)?|fuentes|fontes|referencias|referências|références)\b|(?:[資资]料)?[來来]源|[參参]考|文[獻献]|出[處处典]|引用元?|ソース|출처|참고)";
+const LIST_NOUN: &str = r"(?:\w+ed\b|list|links?|urls?|(?:以下|下列)?(?:[資资][料源]|文[獻献章]|[論论]文|[書书][目籍]|[連链][結接]|[網网][址站頁页]|[清列][單单表]|一[覽览覧]|[說说]明|[彙汇]整|整理|如下|リンク|サイト)|자료|문헌|목록|링크)";
+/// A title that names a source list: `## 4. 參考資料`, `**參考連結：**`. Only the
+/// `1. …` form needs one, and only when more text follows the list, so an
+/// unlisted language still works.
+///
+/// The words have to end the title or a part of it. Followed by anything else
+/// they belong to another subject: `Weak references in Rust`, `參考架構`. Words
+/// that mostly do, like `reference`, have to be the whole title.
+static SOURCES_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?i)(?:{SOURCES_NOUN}(?:\s*{LIST_NOUN})*\s*(?:$|[^\w\s]|(?:and|und|y|et|e)\b|以及|[與与和及と및])|^[\W_]*(?:\d+[.)]\s*)?(?:source|reference|links?)[\W_]*$)"
+    ))
+});
 /// The same as a line of its own: `Sources:`, `**來源**`.
-static SOURCES_LABEL: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"(?i)^[\s>*_]*{SOURCES_TITLE}[\s*_:：]*$")));
-static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*#{1,6}\s"));
+static SOURCES_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?i)^[\s>*_]*{SOURCES_NOUN}(?:\s*{LIST_NOUN})*[\s*_:：]*$"
+    ))
+});
+/// Any line that stands as a title without being a heading: bold throughout,
+/// or closed by its only colon.
+static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^[\s>*+-]*(?:(?:\*\*|__)[^*_]+(?:\*\*|__)[\s:：]*|[^\s:：][^:：]*[:：][\s*_]*)$")
+});
+static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(#{1,6})\s"));
 /// A line that is itself a location: `<url>`, `- URL: url`, `[title](url)`.
 static LOCATION_LINE: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
@@ -134,8 +152,22 @@ enum Sources {
     Untitled,
     /// Under a `Sources:` line, until the next paragraph.
     Label,
-    /// Under a `## Sources` heading, until the next heading.
-    Heading,
+    /// Under a `## Sources` heading of this level, until the next heading that
+    /// is not below it.
+    Heading(usize),
+}
+
+/// Is `line` the title of the source list `below` it? Right under an entry and
+/// above a location it is a field of that entry instead: `**來源網址：**`.
+fn titles_list(line: &str, after_blank: bool, below: &[&str]) -> bool {
+    let next = below.iter().find(|l| !l.trim().is_empty()).unwrap_or(&"");
+    if SOURCES_LABEL.is_match(line) {
+        return after_blank || !LOCATION_LINE.is_match(next);
+    }
+    LABEL.is_match(line)
+        && !ENTRY.is_match(line)
+        && SOURCES_NAME.is_match(line)
+        && ENTRY.captures(next).is_some_and(|c| c.get(2).is_some())
 }
 
 fn listed_sources(text: &str) -> BTreeSet<u32> {
@@ -153,7 +185,9 @@ fn listed_sources(text: &str) -> BTreeSet<u32> {
     let mut untitled: BTreeSet<u32> = BTreeSet::new();
     let mut entry_untitled = false;
     let mut sources = Sources::Untitled;
-    for line in text.lines() {
+    let mut cited = false;
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, &line) in lines.iter().enumerate() {
         if line.trim().is_empty() {
             after_blank = true;
             continue;
@@ -162,16 +196,25 @@ fn listed_sources(text: &str) -> BTreeSet<u32> {
             entry = expand(&c[1]);
             entry_untitled = false;
             under_heading = true;
-        } else if HEADING.is_match(line) {
+        } else if let Some(c) = HEADING.captures(line) {
             entry.clear();
             untitled.clear();
-            sources = if SOURCES_HEADING.is_match(line) {
-                Sources::Heading
-            } else {
-                Sources::Untitled
-            };
-        } else if SOURCES_LABEL.is_match(line) {
+            let level = c[1].len();
+            // Subheadings group a source list, they do not end it.
+            if !matches!(sources, Sources::Heading(top) if level > top) {
+                sources = if !SOURCES_NAME.is_match(line) {
+                    Sources::Untitled
+                } else if level == 1 && !cited {
+                    // A `#` above every citation titles the report, not its
+                    // sources, so it covers nothing past the next heading.
+                    Sources::Heading(usize::MAX)
+                } else {
+                    Sources::Heading(level)
+                };
+            }
+        } else if titles_list(line, after_blank, &lines[i + 1..]) {
             entry.clear();
+            untitled.clear();
             if sources == Sources::Untitled {
                 sources = Sources::Label;
             }
@@ -203,6 +246,7 @@ fn listed_sources(text: &str) -> BTreeSet<u32> {
             }
         }
         after_blank = false;
+        cited |= CITATION.is_match(line);
         if HAS_LOCATION.is_match(line) {
             if entry_untitled {
                 untitled.extend(&entry);
@@ -294,6 +338,8 @@ mod tests {
             "[1] A title\n\n  **URL:** <https://a.example>",
             "[1] 標題\n\n網址：`https://a.example`",
             "[1] A title\n\n[the page](https://a.example)",
+            "[1] 標題\n**來源網址：**\nhttps://a.example",
+            "[1] 標題\n來源：\nhttps://a.example",
         ] {
             let text = format!("A fact. [1]\n\nSources:\n\n{list}\n");
             assert!(missing_sources(&text).is_empty(), "{list}");
@@ -391,6 +437,89 @@ mod tests {
             "A. [1]\n\n1. T\n\n   https://a.example\n",
         ] {
             assert!(missing_sources(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn subheadings_group_a_source_list_without_ending_it() {
+        let grouped = "A. [1] B. [2]\n\n## 參考資料\n\n### 官方文件\n1. T, https://a.example\n\n### 社群\n2. U, https://b.example\n\n## 限制\n無。";
+        assert!(missing_sources(grouped).is_empty());
+        let first =
+            "# 報告\n\n## 資料來源\n\n### 官方文件\n1. T, https://a.example\n\n## 發現\n\nA. [1]";
+        assert!(missing_sources(first).is_empty());
+        for next in ["## 步驟", "# 附錄"] {
+            let ended = format!(
+                "A. [1] B. [2]\n\n## 參考資料\n\n1. T, https://a.example\n\n{next}\n\n2. 開 https://b.example\n\n完。"
+            );
+            assert_eq!(missing_sources(&ended), [2], "{next}");
+        }
+    }
+
+    #[test]
+    fn a_report_title_that_names_sources_does_not_cover_its_sections() {
+        let text = "# 台灣電力的主要來源\n\nA. [1]\n\n## 步驟\n\n1. 開 https://a.example\n\n完。";
+        assert_eq!(missing_sources(text), [1]);
+    }
+
+    #[test]
+    fn a_label_naming_sources_titles_the_numbered_list_below_it() {
+        let under = |label: &str| format!("A. [1]\n\n{label}\n\n1. T, https://a.example\n\n以上。");
+        for label in [
+            "**參考連結：**",
+            "**Source list**",
+            "Reference links:",
+            "詳見以下來源：",
+            "- **參考連結**",
+            "請參考以下連結：",
+            "**Links**",
+        ] {
+            assert!(missing_sources(&under(label)).is_empty(), "{label}");
+        }
+        for label in ["**安裝步驟：**", "請參考以下步驟：", "**參考架構：**"] {
+            assert_eq!(missing_sources(&under(label)), [1], "{label}");
+        }
+        // The list above the label stays numbered prose.
+        let prose = "A. [1] B. [2]\n\n1. 開 https://a.example\n2. 開 https://b.example\n\n**參考連結：**\n\n1. T, https://a.example";
+        assert_eq!(missing_sources(prose), [2]);
+    }
+
+    #[test]
+    fn a_heading_that_only_mentions_sources_does_not_title_a_list() {
+        let under =
+            |heading: &str| format!("A. [1]\n\n{heading}\n1. T, https://a.example\n\n以上。");
+        for heading in [
+            "## Weak references in Rust",
+            "## Configuring data sources in Grafana",
+            "## Sources of error",
+            "## Source code",
+            "## Reference architecture",
+            "## 引用計數的實作",
+            "## 流量來源分析",
+            "## 參考架構說明",
+            "## 3. 参考设计",
+        ] {
+            assert_eq!(missing_sources(&under(heading)), [1], "{heading}");
+        }
+        for heading in [
+            "## Reference",
+            "## Source list",
+            "## Sources and notes",
+            "## Appendix A: Primary sources consulted",
+            "## Fontes",
+            "## Quellenverzeichnis",
+            "## ソース",
+            "## 相關文獻",
+            "## 7. 引用來源",
+            "## 引用清單",
+            "## 參考書目",
+            "## Sources reviewed",
+            "## 參考資料如下",
+            "## 資料來源（依引用順序）",
+            "## 參考資料與延伸閱讀",
+            "## 參考架構與參考資料",
+            "## 參考方法論文獻",
+        ] {
+            assert!(missing_sources(&under(heading)).is_empty(), "{heading}");
         }
     }
 
