@@ -457,7 +457,8 @@
   MUR still remembers counts too. Stopping the turn while MUR asks counts as a
   refusal. An input the agent sent together with the refused one is not typed
   either, unless you allowed that input itself. MUR forgets a refusal when the
-  agent restarts, which also closes its terminals.
+  agent restarts, which also closes its terminals. It can also lose one if the
+  connection fails during the first message of a chat in the Hub or in plain mode.
   Allowing further input means trusting the
   agent on that host as that user: MUR does not recognise `DROP TABLE`,
   `find -delete`, a script that deletes files, or a command split over several
