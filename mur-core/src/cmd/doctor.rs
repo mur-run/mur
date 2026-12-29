@@ -521,6 +521,8 @@ pub fn agent_doctor(mur_home: &std::path::Path, name: &str) -> Result<Vec<Check>
         &profile.entitlements.filesystem,
     ));
 
+    out.extend(device_repair::check(mur_home, name, &profile));
+
     out.push(check_deny_list(&profile.entitlements.filesystem, name));
 
     out.push(check_tool_rule_case(&profile));
@@ -553,8 +555,14 @@ pub fn agent_doctor(mur_home: &std::path::Path, name: &str) -> Result<Vec<Check>
 /// Public entry point for `mur agent doctor <name>`. Prints a human table
 /// (or JSON with `--json`) and returns a non-zero exit (via `Err`) if any
 /// check failed — mirroring the export-prereq `run()` convention.
-pub fn run_agent(name: &str, json: bool) -> Result<()> {
+pub fn run_agent(name: &str, json: bool, fix: bool) -> Result<()> {
     let mur_home = crate::cmd::agent::resolve_mur_home()?;
+    if fix {
+        // On stderr, so `--json` output stays parseable.
+        for line in device_repair::fix(&mur_home, name)? {
+            eprintln!("{line}");
+        }
+    }
     let results = agent_doctor(&mur_home, name)?;
 
     if json {
@@ -588,6 +596,7 @@ pub fn run_agent(name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+mod device_repair;
 mod implicit_secret;
 mod mcp_spawn;
 mod spawn_grants;

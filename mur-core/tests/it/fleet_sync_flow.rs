@@ -81,9 +81,21 @@ impl Device {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("profile.yaml"), profile(name, text)).unwrap();
     }
+    /// The settings devices share. A profile that a pull created also names a
+    /// key, which must be the one of this device.
     fn read(&self, name: &str) -> String {
-        let path = self.home().join("agents").join(name).join("profile.yaml");
-        std::fs::read_to_string(path).unwrap()
+        let dir = self.home().join("agents").join(name);
+        let body = std::fs::read_to_string(dir.join("profile.yaml")).unwrap();
+        let Some((shared, identity)) = body.split_once("identity:\n") else {
+            return body;
+        };
+        let own = std::fs::read_to_string(dir.join("identity.pub")).unwrap();
+        let own = own.trim();
+        assert_eq!(
+            identity,
+            format!("  pubkey: {own}\n  algorithm: ed25519\n  key_version: 0\n")
+        );
+        shared.to_string()
     }
     fn write_skill(&self, yaml: &str, events: &str) {
         let dir = self.home().join("skills/s");

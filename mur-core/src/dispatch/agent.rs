@@ -580,8 +580,13 @@ pub(super) async fn run_agent(action: AgentAction) -> Result<()> {
             let home = cmd::agent::resolve_mur_home()?;
             cmd::agent::network_view::run(&crate::a2a_dial::canonicalize_agent_name(&home, &name))?
         }
-        AgentAction::Doctor { name, format, json } => match name {
-            Some(name) => cmd::doctor::run_agent(&name, json)?,
+        AgentAction::Doctor {
+            name,
+            format,
+            json,
+            fix,
+        } => match name {
+            Some(name) => cmd::doctor::run_agent(&name, json, fix)?,
             None => cmd::doctor::run(&format, json)?,
         },
         AgentAction::RuntimeDoctor { json, fix } => cmd::agent::cmd_doctor(json, fix)?,

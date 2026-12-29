@@ -271,6 +271,8 @@ pub(crate) fn readings(text: &str) -> Vec<String> {
 /// Every command `text` may run, words separated by one space, for telling
 /// whether two inputs share one. An empty line counts: it can answer a prompt.
 ///
+/// A command behind `env`, `X=1` and the like counts with and without them.
+///
 /// It only splits, never fails, and splits too much rather than too little. So
 /// the commands of an input are also found when it is part of a longer one.
 pub fn commands_of(text: &str) -> Vec<String> {
@@ -286,6 +288,11 @@ pub fn commands_of(text: &str) -> Vec<String> {
                 .split(ENDS_COMMAND)
                 .map(clear::without_keywords)
                 .filter(|c| !c.is_empty())
+                .flat_map(|c| {
+                    let mut all = clear::without_prefixes(&c);
+                    all.push(c);
+                    all
+                })
                 .collect();
             if commands.is_empty() {
                 vec![String::new()]

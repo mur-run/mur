@@ -264,6 +264,26 @@ async fn a_refused_chain_keeps_asking_for_each_command_in_it() {
     }
 }
 
+/// `env` and the like run the same command, whichever of the two was refused.
+#[tokio::test]
+async fn a_refused_command_asks_again_behind_a_prefix() {
+    let plain = send(PROD, "'make deploy' Enter");
+    for prefixed in [
+        send(PROD, "'command make deploy' Enter"),
+        send(PROD, "'env -i make deploy' Enter"),
+        send(PROD, "'X=1 make deploy' Enter"),
+    ] {
+        for (refused, again) in [(&plain, &prefixed), (&prefixed, &plain)] {
+            let mut g = Gate::new(false, None);
+            g.call(refused, false).await;
+            let tier = g.call(again, true).await;
+            assert_eq!(tier.as_deref(), Some("destructive"), "{refused} {again}");
+            let other = g.call(&send(PROD, "'make test' Enter"), true).await;
+            assert_eq!(other.as_deref(), Some("network-egress"), "{refused}");
+        }
+    }
+}
+
 /// `Enter` and `C-c` alone type no command, but can answer a prompt or stop a
 /// program, and a chain may carry them under an answer for the terminal.
 #[tokio::test]
