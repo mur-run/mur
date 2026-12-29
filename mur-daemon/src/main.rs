@@ -4,6 +4,7 @@ mod consumer;
 mod fleet_tick;
 mod inbox;
 mod lock;
+mod logging;
 mod mobile_server;
 mod monitor_tick;
 mod reindex_requests;
@@ -123,26 +124,9 @@ fn main() -> Result<()> {
     daemon_main()
 }
 
-/// Default log filter when `RUST_LOG` is unset: warnings from everything, plus the daemon's own
-/// `info` lines (`fleet_tick: auto-running loop`). The bin's tracing target is `murmurd`.
-const DEFAULT_LOG_FILTER: &str = "warn,murmurd=info,lance=warn,lancedb=warn";
-
-/// Route `tracing` output to stderr, which the launcher points at `murmurd.log`. Without a
-/// subscriber every `tracing::*` call in the daemon is a silent no-op, so a failed `fleet_tick`
-/// left no trace. `try_init` so a second install is a no-op rather than a panic.
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false) // the sink is a file, not a terminal
-        .try_init();
-}
-
 #[tokio::main]
 async fn daemon_main() -> Result<()> {
-    init_tracing();
+    logging::init();
     let lock_file = lock_path();
 
     // Exclude a second daemon with an flock, BEFORE touching anything else.
@@ -173,7 +157,7 @@ async fn daemon_main() -> Result<()> {
         heartbeat_at: started,
     };
     write_lock(&lock_file, &state)?;
-    eprintln!("murmurd started (pid {})", state.pid);
+    tracing::info!(pid = state.pid, "murmurd started");
 
     // §4.2.7 — startup store health checks (best-effort)
     let mur_dir = mur_core::store::default_mur_dir();
@@ -188,7 +172,7 @@ async fn daemon_main() -> Result<()> {
         Ok(token) => {
             signal_server::spawn(token);
         }
-        Err(e) => eprintln!("murmurd: signal-server token error: {e:#}"),
+        Err(e) => tracing::error!("signal-server token error: {e:#}"),
     }
 
     // Memory-federation P0 — serve signed snapshot requests (best-effort loop;
@@ -326,7 +310,7 @@ async fn daemon_main() -> Result<()> {
         }
         for event in &events {
             if let Err(e) = process_event(event) {
-                eprintln!("murmurd: process_event error: {e:#}");
+                tracing::error!("process_event error: {e:#}");
             }
         }
         // Fire sleep cycle once per idle period when opt-in enabled.

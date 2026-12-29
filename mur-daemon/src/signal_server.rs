@@ -51,7 +51,7 @@ pub fn ensure_token() -> Result<String> {
 pub fn spawn(token: String) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_server(token).await {
-            eprintln!("murmurd signal-server error: {e:#}");
+            tracing::error!("signal-server error: {e:#}");
         }
     })
 }
@@ -72,7 +72,7 @@ async fn run_server(token: String) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind signal server to {addr}"))?;
-    eprintln!("murmurd signal-server listening on {addr}");
+    tracing::info!("signal-server listening on {addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -128,7 +128,7 @@ fn write_to_inbox(signals: &[Signal]) -> (usize, usize) {
     let inbox = match Inbox::default_location() {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("murmurd signal-server: inbox open error: {e:#}");
+            tracing::error!("signal-server: inbox open error: {e:#}");
             return (0, 0);
         }
     };
@@ -146,7 +146,7 @@ fn write_to_inbox(signals: &[Signal]) -> (usize, usize) {
             continue;
         }
         if let Err(e) = inbox.receive_wire(signal) {
-            eprintln!("murmurd signal-server: inbox receive error: {e:#}");
+            tracing::error!("signal-server: inbox receive error: {e:#}");
         } else {
             accepted += 1;
         }

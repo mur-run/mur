@@ -58,7 +58,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_server(mur_home, enroll_lock).await {
-            eprintln!("murmurd mobile-server error: {e:#}");
+            tracing::error!("mobile-server error: {e:#}");
         }
     })
 }
@@ -94,7 +94,7 @@ async fn run_server(mur_home: PathBuf, enroll_lock: Arc<tokio::sync::Mutex<()>>)
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind mobile server to {addr}"))?;
-    eprintln!("murmurd mobile-server listening on {addr}{MOBILE_WS_PATH}");
+    tracing::info!("mobile-server listening on {addr}{MOBILE_WS_PATH}");
     axum::serve(listener, app).await?;
     Ok(())
 }

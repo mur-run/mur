@@ -28,19 +28,17 @@ fn check_agents(agents_dir: &Path) {
     }
     match VersionedAgentStore::open(agents_dir) {
         Err(e) => {
-            eprintln!("murmurd: agents store unhealthy ({e:#}) — versioned history unavailable");
+            tracing::error!("agents store unhealthy ({e:#}) — versioned history unavailable");
         }
         Ok(mut store) => match store.detect_external_change() {
             Ok(true) => {
-                eprintln!(
-                    "murmurd: agents HEAD diverged from index (external git op?) — rebuilding"
-                );
+                tracing::warn!("agents HEAD diverged from index (external git op?) — rebuilding");
                 if let Err(e) = store.rebuild_index() {
-                    eprintln!("murmurd: agents index rebuild failed: {e:#}");
+                    tracing::error!("agents index rebuild failed: {e:#}");
                 }
             }
             Ok(false) => {}
-            Err(e) => eprintln!("murmurd: agents change-detect failed: {e:#}"),
+            Err(e) => tracing::error!("agents change-detect failed: {e:#}"),
         },
     }
 }
