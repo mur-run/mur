@@ -262,6 +262,7 @@ fn apply_one(
     let touched = modified_after(&path, &marker);
 
     if local.as_deref() != Some(content) {
+        let mut backup = None;
         if let Some(local) = &local {
             let local_hash = content_hash(local);
             if server_hash == synced {
@@ -270,11 +271,18 @@ fn apply_one(
             }
             // `touched` catches an edit that put the last synced content back.
             if local_hash != synced || touched {
-                let saved = save_conflict(mur_dir, name, local.as_bytes())?;
-                report.conflicts.push((name.to_string(), saved));
+                backup = Some(save_conflict(mur_dir, name, local.as_bytes())?);
             }
         }
-        if let Some(saved) = replace(mur_dir, name, &path, content, local.as_deref())? {
+        let replaced = replace(mur_dir, name, &path, content, local.as_deref());
+        // A conflict says the server's version is in use, so it is reported
+        // only once that is true. A failure still names the saved copy.
+        let raced = match &backup {
+            Some(saved) => replaced
+                .with_context(|| format!("a copy of your version is at {}", saved.display()))?,
+            None => replaced?,
+        };
+        for saved in backup.into_iter().chain(raced) {
             report.conflicts.push((name.to_string(), saved));
         }
         report.pulled += 1;
@@ -329,22 +337,39 @@ fn replace(
         }
         // The filesystem cannot swap: look once more, then rename.
         Swap::Unsupported => {
-            let result = (|| {
-                let saved = match std::fs::read(path) {
-                    Ok(found) if is_new_edit(&found) => Some(save_conflict(mur_dir, name, &found)?),
-                    Ok(_) => None,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-                };
-                std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
-                Ok(saved)
-            })();
+            let save = |found: &[u8]| {
+                is_new_edit(found)
+                    .then(|| save_conflict(mur_dir, name, found))
+                    .transpose()
+            };
+            let result = rename_over(&tmp, path, save);
             if result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
             result
         }
     }
+}
+
+/// Move `tmp` to `path`, passing what is there to `save` first. Returns where
+/// that was saved, if it was; an error after saving names the copy.
+fn rename_over(
+    tmp: &Path,
+    path: &Path,
+    save: impl FnOnce(&[u8]) -> Result<Option<PathBuf>>,
+) -> Result<Option<PathBuf>> {
+    let saved = match std::fs::read(path) {
+        Ok(found) => save(&found)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let renamed = std::fs::rename(tmp, path).with_context(|| format!("write {}", path.display()));
+    match &saved {
+        Some(copy) => renamed
+            .with_context(|| format!("a copy of your latest edit is at {}", copy.display()))?,
+        None => renamed?,
+    }
+    Ok(saved)
 }
 
 enum Swap {

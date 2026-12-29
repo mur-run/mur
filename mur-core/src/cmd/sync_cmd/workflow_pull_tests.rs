@@ -139,6 +139,42 @@ fn the_local_edit_stays_when_it_cannot_be_saved() {
     assert_eq!(d.local(), wf("mine"));
 }
 
+/// A conflict claims the server's version is in use.
+#[test]
+fn a_failed_replacement_is_not_reported_as_a_conflict() {
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("mine"));
+    // Blocks the temporary file, after the local version was saved.
+    let tmp = format!("yaml.{}.tmp", std::process::id());
+    fs::create_dir(d.path().with_extension(tmp)).unwrap();
+    let r = d.pull(&wf("v2"));
+    assert_eq!(d.local(), wf("mine"));
+    assert_eq!((r.pulled, r.conflicts.len()), (0, 0));
+    assert_eq!(r.not_applied().collect::<Vec<_>>(), ["demo"]);
+    let copies = fs::read_dir(d.0.path().join(CONFLICTS_DIR)).unwrap();
+    let copies: Vec<_> = copies.map(|c| c.unwrap().path()).collect();
+    let [copy] = copies.as_slice() else {
+        panic!("expected one saved copy: {copies:?}");
+    };
+    assert_eq!(fs::read_to_string(copy).unwrap(), wf("mine"));
+    let reason = &r.failed[0].1;
+    assert!(reason.contains(&copy.display().to_string()), "{reason}");
+}
+
+/// The path taken where the filesystem cannot swap, such as on Windows.
+#[test]
+fn a_failed_rename_names_the_edit_it_saved() {
+    let d = Device::new();
+    d.edit(&wf("saved meanwhile"));
+    let missing = d.0.path().join("missing.tmp");
+    let save = |found: &[u8]| save_conflict(d.0.path(), "demo", found).map(Some);
+    let e = rename_over(&missing, &d.path(), save).unwrap_err();
+    let copy = save(wf("saved meanwhile").as_bytes()).unwrap().unwrap();
+    let e = format!("{e:#}");
+    assert!(e.contains(&copy.display().to_string()), "{e}");
+    assert_eq!(d.local(), wf("saved meanwhile"));
+}
+
 #[test]
 fn unparseable_and_unsafe_entries_are_not_written() {
     let d = Device::new();
