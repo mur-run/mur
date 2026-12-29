@@ -207,15 +207,174 @@ async fn a_page_with_only_a_title_and_script_is_a_failure() {
     assert!(m.contains("render"), "{m}");
 }
 
+/// Fetch one page served with this Content-Type.
+async fn page(content_type: &str, body: &[u8]) -> FetchResult {
+    let raw = reply("200 OK", &format!("Content-Type: {content_type}\r\n"), body);
+    let (base, _) = serve(move |_| raw.clone()).await;
+    get(&base).await.unwrap()
+}
+
+async fn html_text(body: &str) -> String {
+    page("text/html", body.as_bytes()).await.text
+}
+
 #[tokio::test]
-async fn a_script_tag_in_plain_text_is_not_cut_out() {
-    let (base, _) = serve(|_| {
-        reply(
-            "200 OK",
-            "Content-Type: text/plain\r\n",
-            b"<script>x</script> y",
-        )
-    })
+async fn a_less_than_sign_in_plain_text_or_json_is_kept() {
+    for (kind, body) in [
+        ("text/plain", "if x < 5:\n    <script>y</script> &lt;"),
+        ("application/json", r#"{"a":"x < 5","b":"<b>kept</b>"}"#),
+        ("application/octet-stream", "a <b c"),
+    ] {
+        assert_eq!(page(kind, body.as_bytes()).await.text, body);
+    }
+}
+
+#[tokio::test]
+async fn a_less_than_sign_in_html_text_is_kept() {
+    assert_eq!(
+        html_text("<p>x < 5 and 1<2</p> end").await,
+        "x < 5 and 1<2 end"
+    );
+}
+
+#[tokio::test]
+async fn a_comment_hides_only_itself() {
+    for comment in [
+        "<!-- <script> -->",
+        "<!-- old <style> > <!-- -->",
+        "<!-->",
+        "<!-- it's -->",
+    ] {
+        let html = format!("<p>before</p> {comment} <p>after</p>");
+        assert_eq!(html_text(&html).await, "before after", "{comment}");
+    }
+    // Inside a script, `<!--` does not start one.
+    let html = "<script><!-- x</script><p>after</p>";
+    assert_eq!(html_text(html).await, "after");
+}
+
+#[tokio::test]
+async fn quotes_in_tags_follow_the_attribute() {
+    let html = r#"<a title="a > b">one</a> <a title=it's>two</a> <a title = 'x>y'>three</a>"#;
+    assert_eq!(html_text(html).await, "one two three");
+}
+
+#[tokio::test]
+async fn character_references_are_decoded_once() {
+    let html =
+        "<title>A &amp; B</title> <p>x &lt; 5 &amp;lt; &#20013;&#x6587; AT&T a&nbsp;b &zzz;</p>";
+    let page = page("text/html", html.as_bytes()).await;
+    assert_eq!(page.title.as_deref(), Some("A & B"));
+    assert_eq!(page.text, "A & B x < 5 &lt; 中文 AT&T a b &zzz;");
+}
+
+#[tokio::test]
+async fn a_title_is_found_whatever_its_tag_looks_like() {
+    let html = "<!-- <title>no</title> --><TITLE lang=en>yes</TITLE><p>x</p>";
+    let page = page("text/html", html.as_bytes()).await;
+    assert_eq!(page.title.as_deref(), Some("yes"));
+}
+
+#[tokio::test]
+async fn the_declared_encoding_is_used() {
+    use encoding_rs::{BIG5, SHIFT_JIS};
+    for (kind, encoding, html) in [
+        ("text/html; charset=Big5", BIG5, "<p>中文內容</p>"),
+        (
+            "text/html",
+            BIG5,
+            "<meta http-equiv=Content-Type content=\"text/html; charset=big5\"><p>中文內容</p>",
+        ),
+        (
+            "text/html",
+            SHIFT_JIS,
+            "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><p>中文內容</p>",
+        ),
+        ("text/plain; charset=big5", BIG5, "中文內容"),
+        // How the Taiwan Stock Exchange labels its pages.
+        ("text/html;charset=MS950", BIG5, "<p>中文內容</p>"),
+    ] {
+        let body = encoding.encode(html).0.into_owned();
+        assert_eq!(page(kind, &body).await.text, "中文內容", "{kind} {html}");
+    }
+}
+
+#[tokio::test]
+async fn an_encoding_named_in_plain_text_is_not_a_declaration() {
+    let body = "charset=big5 中文";
+    assert_eq!(page("text/plain", body.as_bytes()).await.text, body);
+}
+
+#[tokio::test]
+async fn a_page_in_an_undeclared_encoding_is_a_failure() {
+    let markup = "<div class=\"a-long-class-name\">".repeat(50);
+    let html = format!("{markup}<p>中文內容</p>");
+    let body = encoding_rs::BIG5.encode(&html).0.into_owned();
+    let m = refusal(reply("200 OK", "Content-Type: text/html\r\n", &body)).await;
+    assert!(m.contains("encoding"), "{m}");
+}
+
+#[tokio::test]
+async fn a_stray_bad_byte_is_not_a_failure() {
+    let page = page(
+        "text/html",
+        b"<p>A long enough sentence about a caf\xe9.</p>",
+    )
     .await;
-    assert_eq!(get(&base).await.unwrap().text, "x y");
+    assert!(page.text.starts_with("A long enough"), "{}", page.text);
+}
+
+#[tokio::test]
+async fn a_page_that_only_asks_for_javascript_is_a_failure() {
+    for html in [
+        "<noscript>You need to enable JavaScript to run this app.</noscript><div id=root></div>",
+        "<title>App</title><noscript>Turn it on.</noscript><div id=root></div>",
+        "<p>請啟用 JavaScript</p><script src=a.js></script>",
+        // x.com, shortened only in its links.
+        "<title>X</title><script>x</script><h1>JavaScript is not available.</h1><p>We’ve \
+         detected that JavaScript is disabled in this browser. Please enable JavaScript or \
+         switch to a supported browser to continue using x.com. You can see a list of \
+         supported browsers in our Help Center.</p><p>Help Center</p><p>Terms of Service \
+         Privacy Policy Cookie Policy Imprint Ads info © 2026 X Corp.</p>",
+    ] {
+        let m = refusal(reply(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            html.as_bytes(),
+        ))
+        .await;
+        assert!(m.contains("render: true"), "{html}: {m}");
+    }
+}
+
+#[tokio::test]
+async fn a_real_page_that_mentions_javascript_is_kept() {
+    let long = "word ".repeat(MIN_CONTENT_CHARS);
+    for html in [
+        "<p>JavaScript is a language.</p>".to_string(),
+        format!("<script>x</script><p>JavaScript {long}</p>"),
+        format!("<noscript>{long}</noscript>"),
+        "<noscript>Enable JavaScript</noscript><p>Short but real.</p>".to_string(),
+    ] {
+        assert!(!html_text(&html).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn xml_text_and_cdata_are_kept() {
+    let xml = "<rss><title><![CDATA[A < B]]></title> <style>kept</style> <x>1 &lt; 2</x></rss>";
+    let page = page("application/rss+xml", xml.as_bytes()).await;
+    assert_eq!(page.text, "A < B kept 1 < 2");
+}
+
+#[tokio::test]
+async fn cells_and_blocks_are_separated_but_words_are_not_split() {
+    let html = "<title>T</title><tr><td>TW0001111003</td><td>1982/11/24</td></tr>\
+                <li>one<li>t<b>w</b>o<br/>H<sub>2</sub>O";
+    assert_eq!(
+        html_text(html).await,
+        "T TW0001111003 1982/11/24 one two H2O"
+    );
+    let xml = page("text/xml", b"<r><a>1</a><b>2</b></r>").await;
+    assert_eq!(xml.text, "1 2");
 }

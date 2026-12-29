@@ -4,19 +4,30 @@
 //! page's text (an error page, a PDF, an empty shell) is returned as a failure
 //! that says what it was.
 
+use super::markup::{self, Kind, Readable};
 use super::{
-    FetchError, FetchResult, MAX_BODY_BYTES, build_client, extract_title, html_to_text,
-    screen_url_blocking, would_exceed,
+    FetchError, FetchResult, MAX_BODY_BYTES, build_client, screen_url_blocking, would_exceed,
 };
+use crate::charset::{decode_markup, decode_plain};
 use crate::net_guard::GuardReject;
+use crate::thin::MIN_CONTENT_CHARS;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use std::time::Duration;
 
 /// Most redirects followed for one fetch.
 const MAX_REDIRECTS: usize = 10;
 
-/// Longest excerpt of an error page quoted in the failure.
+/// Longest excerpt of a refused page quoted in the failure.
 const MAX_EXCERPT_CHARS: usize = 400;
+
+/// A page with a script that mentions JavaScript and has fewer letters and
+/// digits than this is a request to turn it on. x.com's has about 270.
+const MIN_SCRIPT_NOTICE_CHARS: usize = 500;
+
+/// Text with more than one unreadable character in this many was decoded with
+/// the wrong encoding. A stray bad byte, or accents in an undeclared Western
+/// page, stay well below it.
+const GARBLED_ONE_IN: usize = 20;
 
 /// How a PDF starts, whatever the server labels it.
 const PDF_MAGIC: &[u8] = b"%PDF-";
@@ -72,32 +83,33 @@ async fn fetch_screened(
     };
 
     let status = resp.status();
-    let content_type = media_type(&resp);
+    let label = content_type(&resp);
+    let media = media_type(&label);
     if !status.is_success() {
         // The status is the finding; an unreadable body must not hide it.
         let body = read_body(resp).await.unwrap_or_default();
-        return Err(FetchError::Http(error_page(status, &content_type, &body)));
+        return Err(FetchError::Http(error_page(status, &label, &body)));
     }
     let body = read_body(resp).await?;
-    if let Some(reason) = not_text(&content_type, &body) {
+    if let Some(reason) = not_text(&media, &body) {
         return Err(FetchError::Http(reason));
     }
-    let body = String::from_utf8_lossy(&body);
-    let text = page_text(&content_type, &body);
-    // A title alone is a shell whose script never ran, or a bot check.
-    let has_content = !text.is_empty()
-        && (!is_html(&content_type)
-            || !page_text(&content_type, &without_element(&body, "title")).is_empty());
-    if !has_content {
+    let (page, had_errors) = read_page(&label, &body);
+    if had_errors && is_garbled(&page.text) {
         return Err(FetchError::Http(
-            "the page has no text without a browser; retry with render: true".into(),
+            "the page's text encoding is not declared correctly, so its text came out \
+             garbled; retry with render: true"
+                .into(),
         ));
+    }
+    if let Some(reason) = no_content(&page, markup_kind(&media, &body)) {
+        return Err(FetchError::Http(reason));
     }
     Ok(FetchResult {
         url: current.to_string(),
         status: status.as_u16(),
-        title: extract_title(&body),
-        text,
+        title: page.title,
+        text: page.text,
         tier: 1,
     })
 }
@@ -143,15 +155,16 @@ async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, FetchError> {
     Ok(buf)
 }
 
-/// The Content-Type without its parameters, lowercased; empty when absent.
-fn media_type(resp: &reqwest::Response) -> String {
-    resp.headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+/// The Content-Type as sent; empty when absent.
+fn content_type(resp: &reqwest::Response) -> String {
+    let value = resp.headers().get(CONTENT_TYPE);
+    value.and_then(|v| v.to_str().ok()).unwrap_or("").into()
+}
+
+/// The Content-Type without its parameters, lowercased.
+fn media_type(content_type: &str) -> String {
+    let media = content_type.split(';').next().unwrap_or("");
+    media.trim().to_ascii_lowercase()
 }
 
 /// Why this body cannot be read as text, or `None` when it can.
@@ -181,60 +194,78 @@ fn not_text(content_type: &str, body: &[u8]) -> Option<String> {
     Some(format!("this is {kind}, not text, so fetch cannot read it"))
 }
 
-/// An unlabelled body is read as HTML, as it always was.
-fn is_html(content_type: &str) -> bool {
-    content_type.is_empty() || content_type.contains("html")
-}
-
-/// The readable text of a body: in HTML, script and style contents are code.
-fn page_text(content_type: &str, body: &str) -> String {
-    if is_html(content_type) {
-        let body = without_element(body, "script");
-        html_to_text(&without_element(&body, "style"))
+/// How to read a body as markup, or `None` when it is text as it stands, where
+/// a `<` is just a character. An unlabelled body is HTML if it looks like it.
+fn markup_kind(media: &str, body: &[u8]) -> Option<Kind> {
+    let looks_like_markup = || {
+        let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+        body.trim_ascii_start().starts_with(b"<")
+    };
+    if media.contains("html") || (media.is_empty() && looks_like_markup()) {
+        Some(Kind::Html)
+    } else if media.ends_with("xml") {
+        Some(Kind::Xml)
     } else {
-        html_to_text(body)
+        None
     }
 }
 
-/// `html` with every `<name>` element and its contents replaced by a space. An
-/// element that is never closed runs to the end, as it does in a browser.
-fn without_element(html: &str, name: &str) -> String {
-    // ASCII lowercasing keeps byte offsets valid in the original.
-    let lower = html.to_ascii_lowercase();
-    let (open, close) = (format!("<{name}"), format!("</{name}"));
-    let mut out = String::with_capacity(html.len());
-    let (mut kept, mut from) = (0, 0);
-    while let Some(start) = lower[from..].find(&open).map(|i| from + i) {
-        let after = start + open.len();
-        // `<script` also starts `<scripture>`.
-        if lower[after..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-') {
-            from = after;
-            continue;
-        }
-        out.push_str(&html[kept..start]);
-        out.push(' ');
-        kept = lower[after..]
-            .find(&close)
-            .map(|i| after + i)
-            .and_then(|at| lower[at..].find('>').map(|i| at + i + 1))
-            .unwrap_or(html.len());
-        from = kept;
+/// The readable text of a body, and whether some of its bytes did not decode.
+fn read_page(content_type: &str, body: &[u8]) -> (Readable, bool) {
+    if let Some(kind) = markup_kind(&media_type(content_type), body) {
+        let (source, had_errors) = decode_markup(content_type, body);
+        return (markup::read(&source, kind), had_errors);
     }
-    out.push_str(&html[kept..]);
-    out
+    let (text, had_errors) = decode_plain(content_type, body);
+    let page = Readable {
+        text: text.trim().to_string(),
+        ..Readable::default()
+    };
+    (page, had_errors)
+}
+
+fn is_garbled(text: &str) -> bool {
+    let bad = text.matches(char::REPLACEMENT_CHARACTER).count();
+    bad * GARBLED_ONE_IN > text.chars().count()
+}
+
+/// Why this page is not content, or `None` when it is. A title alone, or a
+/// request to turn JavaScript on, is a shell whose script never ran.
+fn no_content(page: &Readable, kind: Option<Kind>) -> Option<String> {
+    let empty = "the page has no text without a browser; retry with render: true";
+    if kind != Some(Kind::Html) {
+        return page.text.is_empty().then(|| empty.into());
+    }
+    if page.body_chars == 0 {
+        return Some(empty.into());
+    }
+    let asks_for_script = page.has_script
+        && page.body_chars < MIN_SCRIPT_NOTICE_CHARS
+        && page.text.to_ascii_lowercase().contains("javascript");
+    let only_noscript = page.shown_chars == 0 && page.body_chars < MIN_CONTENT_CHARS;
+    let shell = asks_for_script || only_noscript;
+    shell.then(|| {
+        format!(
+            "the page needs a browser; retry with render: true. All it said was: \"{}\"",
+            excerpt(&page.text)
+        )
+    })
+}
+
+fn excerpt(text: &str) -> String {
+    text.chars().take(MAX_EXCERPT_CHARS).collect()
 }
 
 /// An HTTP error status, with what the page said when it said something.
 fn error_page(status: reqwest::StatusCode, content_type: &str, body: &[u8]) -> String {
-    let text = match not_text(content_type, body) {
+    let text = match not_text(&media_type(content_type), body) {
         Some(_) => String::new(),
-        None => page_text(content_type, &String::from_utf8_lossy(body)),
+        None => read_page(content_type, body).0.text,
     };
     if text.is_empty() {
         return format!("HTTP {status}");
     }
-    let excerpt: String = text.chars().take(MAX_EXCERPT_CHARS).collect();
-    format!("HTTP {status}. The page said: \"{excerpt}\"")
+    format!("HTTP {status}. The page said: \"{}\"", excerpt(&text))
 }
 
 #[cfg(test)]

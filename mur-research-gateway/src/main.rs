@@ -3,6 +3,7 @@ use tracing_subscriber::EnvFilter;
 
 mod audit;
 mod browser;
+mod charset;
 mod config;
 mod fetcher;
 mod jsonrpc;
