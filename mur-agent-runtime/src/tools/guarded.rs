@@ -305,7 +305,7 @@ impl GuardedToolCall {
                 p.risk.max(Some(p.static_risk)),
                 |s| self.masked(s.to_owned()),
             );
-            p.prompt = self.refusal_note(task_id, call);
+            p.prompt = self.refusal_note(task_id, call).await;
             let final_risk = p.risk.map_or(p.static_risk, |r| r.max(p.static_risk));
             let facts = reviewer_eligibility::ConversationFacts {
                 hook_asked: hook_asks,

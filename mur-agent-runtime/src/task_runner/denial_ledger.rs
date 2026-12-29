@@ -32,6 +32,20 @@ pub(crate) struct Refusal {
     /// Lifts every interpreter call. False for a refused `mur pty send` that
     /// was not `Destructive` itself: it lifts only other `send`s.
     pub lifts_others: bool,
+    /// The call as a later question names it: masked, on one line and short.
+    pub what: String,
+    pub by: RefusedBy,
+}
+
+/// Who or what refused a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusedBy {
+    /// A person's no, a remembered one, or nobody there to answer.
+    Approval,
+    /// A safety hook's rule, so nobody was asked.
+    Rule,
+    /// A safety hook that failed, so nobody was asked and no rule decided.
+    FailedCheck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,11 +66,12 @@ struct Kept {
 }
 
 impl Kept {
-    fn refuse(&mut self, refusal: Refusal) {
-        match self.refusals.iter_mut().find(|r| r.key == refusal.key) {
-            Some(r) => r.lifts_others |= refusal.lifts_others,
-            None => self.refusals.push(refusal),
+    /// Keep `refusal`, as the newest.
+    fn refuse(&mut self, mut refusal: Refusal) {
+        if let Some(i) = self.refusals.iter().position(|r| r.key == refusal.key) {
+            refusal.lifts_others |= self.refusals.remove(i).lifts_others;
         }
+        self.refusals.push(refusal);
     }
 }
 
@@ -198,6 +213,8 @@ mod tests {
         Refusal {
             key: key.into(),
             lifts_others: true,
+            what: "rm -rf /srv/x".into(),
+            by: RefusedBy::Approval,
         }
     }
 

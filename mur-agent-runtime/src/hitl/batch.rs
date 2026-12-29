@@ -40,7 +40,7 @@ pub struct PendingCall {
     /// What a person answering elsewhere is shown; see `ParkedCall::detail`.
     pub detail: Option<String>,
     /// Why it asks, when the call does not show it. Covered by `hitl::shown`.
-    pub prompt: Option<&'static str>,
+    pub prompt: Option<String>,
     /// Where the gate put this call for the reviewer (spec §4, shadow-skip
     /// §6.1). Shadow mode reports it on the wire; nothing here acts on it.
     pub reviewer: ReviewerTriage,
@@ -224,7 +224,7 @@ impl BatchGate<'_> {
                     if let Some(risk) = c.risk {
                         obj.insert("risk".into(), serde_json::json!(risk));
                     }
-                    if let Some(why) = c.prompt {
+                    if let Some(why) = &c.prompt {
                         obj.insert("prompt".into(), serde_json::json!(why));
                     }
                     match &c.reviewer {
