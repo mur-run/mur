@@ -4,10 +4,11 @@
 use super::*;
 use crate::hitl::HitlDecision;
 use crate::hitl::intent::{IntentChecker, tests::Fixed};
-use crate::hitl::store::{DecisionStore, Settled};
+use crate::hitl::store::{ChannelDecisionStore, DecisionStore, Settled};
 use mur_common::hitl::RiskTier;
 use mur_common::hitl::pty_grant::scope;
 use mur_common::hitl::surface::CLI_SURFACE;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const PROD: &str = "prod-9f31c2ab";
@@ -17,27 +18,38 @@ const PROD_MOVED: &str = "prod-x4be07d15";
 const TWIN: &str = "prod-0a1b2c3d";
 const RM: &str = "'rm -rf /srv/x' Enter";
 
-/// Remembers each answer, as the real one does, or an allow for everything.
-/// Counts what is written.
-#[derive(Default)]
+/// The real store, or an allow for everything. Counts what is written.
 struct Store {
     allow_all: bool,
     records: AtomicU64,
-    answers: std::sync::Mutex<HashMap<String, bool>>,
+    real: ChannelDecisionStore,
+    _home: tempfile::TempDir,
+}
+
+impl Store {
+    fn new(allow_all: bool) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let identity = Arc::new(mur_common::identity::AgentIdentity::generate());
+        Self {
+            allow_all,
+            records: AtomicU64::new(0),
+            real: ChannelDecisionStore::new(home.path().into(), "qa".into(), identity, 0),
+            _home: home,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl DecisionStore for Store {
     async fn lookup(&self, h: &str) -> Option<Settled> {
-        let answer = self.answers.lock().unwrap().get(h).copied();
-        Some(match self.allow_all || answer? {
-            true => Settled::Allow,
-            false => Settled::Deny,
-        })
+        if self.allow_all {
+            return Some(Settled::Allow);
+        }
+        self.real.lookup(h).await
     }
     async fn record(&self, r: mur_common::hitl::HitlResponse) {
         self.records.fetch_add(1, Ordering::Relaxed);
-        self.answers.lock().unwrap().insert(r.action_hash, r.allow);
+        self.real.record(r).await;
     }
 }
 
@@ -48,8 +60,10 @@ const HOOKED: &str = "'make forbidden' Enter";
 const HOOK_FAILS: &str = "'make unchecked' Enter";
 
 /// A safety hook that refuses one command every time, before anyone is asked,
-/// and fails on another.
-struct HookRefuses;
+/// and fails on another. Once `deletes` is set it refuses `rm` too.
+struct HookRefuses {
+    deletes: Arc<AtomicBool>,
+}
 
 #[async_trait::async_trait]
 impl crate::hooks::Hook for HookRefuses {
@@ -66,7 +80,8 @@ impl crate::hooks::Hook for HookRefuses {
         if input.contains("make unchecked") {
             return Err(crate::hooks::HookError::Runtime("no ledger".into()));
         }
-        Ok(if input.contains("make forbidden") {
+        let deletes = self.deletes.load(Ordering::Relaxed) && input.contains("rm -rf");
+        Ok(if deletes || input.contains("make forbidden") {
             crate::hooks::Decision::Deny {
                 reason: "not here".into(),
             }
@@ -81,16 +96,16 @@ struct Gate {
     store: Arc<Store>,
     asked: tokio::sync::mpsc::Receiver<serde_json::Value>,
     approvals: crate::hitl::HitlApprovals,
+    /// Makes the safety hook refuse `rm` from now on.
+    hook_deletes: Arc<AtomicBool>,
     /// What the last question said about why it asks.
     why: String,
 }
 
 impl Gate {
     fn new(allow_all: bool, intent: Option<&'static str>) -> Self {
-        let store = Arc::new(Store {
-            allow_all,
-            ..Default::default()
-        });
+        let store = Arc::new(Store::new(allow_all));
+        let hook_deletes = Arc::new(AtomicBool::new(false));
         let approvals = empty_pending_approvals();
         let (tx, asked) = tokio::sync::mpsc::channel(16);
         let mut runner = TaskRunner::new_stub_echo()
@@ -107,7 +122,9 @@ impl Gate {
             .with_pending_approvals(approvals.clone())
             .with_notifier(tx)
             .with_hook_chain(
-                Arc::new(crate::hooks::HookChain::new(vec![Arc::new(HookRefuses)])),
+                Arc::new(crate::hooks::HookChain::new(vec![Arc::new(HookRefuses {
+                    deletes: hook_deletes.clone(),
+                })])),
                 crate::hooks::HookCtx::for_test_with_turn_flags(Vec::new()),
                 CancellationToken::new(),
             )
@@ -123,6 +140,7 @@ impl Gate {
             store,
             asked,
             approvals,
+            hook_deletes,
             why: String::new(),
         }
     }
@@ -182,10 +200,8 @@ impl Gate {
         let start = format!("`mur agent hitl {agent} forget ");
         let (_, rest) = self.why.split_once(&start).expect(&self.why);
         let (prefix, _) = rest.split_once('`').unwrap();
-        let mut answers = self.store.answers.lock().unwrap();
-        let before = answers.len();
-        answers.retain(|h, _| !h.starts_with(prefix));
-        assert_eq!(answers.len(), before - 1, "{}", self.why);
+        let gone = self.store.real.forget(Some(prefix)).expect(&self.why);
+        assert_eq!(gone.len(), 1, "{}", self.why);
     }
 
     /// Show the runtime a finished `bash` call.
@@ -426,6 +442,40 @@ async fn a_remembered_no_says_how_to_be_asked_again() {
     assert!(!g.why.contains("forget"), "{}", g.why);
     assert!(g.call("rm -rf /srv/x", true).await.is_some());
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
+}
+
+/// The rule's text must not hide the no that outlives the rule.
+#[tokio::test]
+async fn a_rule_does_not_hide_a_remembered_no() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    g.call("rm -rf /srv/x", false).await;
+    g.hook_deletes.store(true, Ordering::Relaxed);
+    assert_eq!(g.call("rm -rf /srv/x", true).await, None);
+    g.call(&ls, true).await;
+    assert!(g.why.contains("A safety rule stopped"), "{}", g.why);
+    assert!(g.why.contains("for 7 days"), "{}", g.why);
+
+    g.forget_as_told();
+    g.hook_deletes.store(false, Ordering::Relaxed);
+    assert!(g.call("rm -rf /srv/x", true).await.is_some());
+    assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
+}
+
+/// A one-shot turn asks whatever is remembered, so there is nothing to forget.
+#[tokio::test]
+async fn a_one_shot_turn_does_not_say_to_forget() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    g.call("rm -rf /srv/x", false).await;
+    g.call(&ls, true).await;
+    assert!(g.why.contains("forget"), "{}", g.why);
+
+    g.runner.mark_one_shot_approvals("t").await;
+    g.call(&ls, true).await;
+    assert!(g.why.contains("was not allowed"), "{}", g.why);
+    assert!(!g.why.contains("forget"), "{}", g.why);
+    assert!(g.call("rm -rf /srv/x", true).await.is_some());
 }
 
 /// A file tool's label is cut too, and a vault secret must be masked first.

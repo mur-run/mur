@@ -474,8 +474,8 @@
   destructive command, a yes
   MUR still remembers counts too. MUR also remembers a no to a destructive
   command for 7 days and does not ask about that command again, so the question
-  then gives the `mur agent hitl <agent> forget <hash>` to run before you can
-  allow it. A request that a safety rule stopped, or that
+  then gives the `mur agent hitl <agent> forget <hash>` to run if you want to
+  allow it sooner. A request that a safety rule stopped, or that
   MUR could not check because the safety check failed, counts as refused as well.
   You are not asked about that request while this lasts. To end those questions,
   start a new conversation, or allow the request once the rule or the check lets
