@@ -4,6 +4,8 @@ Part of the [FreeBSD platform compatibility audit](../freebsd-audit.md). Every r
 
 | file | matched source | binary reachability | classification | required change | task |
 |---|---|---|---|---|---|
+| `mur-pty/src/broker.rs` | `#[cfg(not(target_os = "linux"))]` | `mur-agent-runtime` PTY broker / `mur pty` client | `portable` | How often an idle broker checks that a client is left (`IDLE_CHECK`). macOS does not wake a blocked receive when the last peer closes; FreeBSD takes this branch too, and whether it needs the check is untested. | Task 6 |
+| `mur-pty/src/broker.rs` | `#[cfg(not(target_os = "linux"))]` | `mur-agent-runtime` PTY broker / `mur pty` client | `portable` | Sets that receive timeout on the broker socket before serving. FreeBSD takes this branch; the broker is Linux-only in production, so there it only runs in tests. | Task 6 |
 | `mur-pty/src/fdpass.rs` | `#[cfg(target_os = "linux")]` | `mur-agent-runtime` PTY broker / `mur pty` client | `portable` | Linux send flags add `MSG_NOSIGNAL`; non-Linux (incl. FreeBSD) relies on `SO_NOSIGPIPE` set in `socket::prepare`. | Task 6 |
 | `mur-pty/src/fdpass.rs` | `#[cfg(not(target_os = "linux"))]` | `mur-agent-runtime` PTY broker / `mur pty` client | `portable` | Non-Linux send flags (`MSG_DONTWAIT` only); FreeBSD takes this branch and gets SIGPIPE suppression from `SO_NOSIGPIPE`. | Task 6 |
 | `mur-pty/src/fdpass.rs` | `#[cfg(target_os = "linux")]` | `mur-agent-runtime` PTY broker / `mur pty` client | `portable` | Linux receives with `MSG_CMSG_CLOEXEC` so passed fds are close-on-exec atomically. | Task 6 |
