@@ -33,8 +33,8 @@ impl HeldBack {
         }
     }
 
-    /// Whether the push must skip `name`, which has changes to upload. Notes
-    /// it in `held` so the user can be told.
+    /// Whether the push must skip `name`, which is due for upload. Notes it
+    /// in `held` so the user can be told.
     pub fn hold(&self, name: &str, held: &mut Vec<String>) -> bool {
         let holds = self.holds(name);
         if holds {
@@ -43,18 +43,18 @@ impl HeldBack {
         holds
     }
 
-    /// What to tell the user about the local changes in `held`.
+    /// What to tell the user about the uploads skipped in `held`. Says nothing
+    /// about the local files: the same pull may have replaced some of them.
     pub fn notice(&self, held: &[String]) -> Option<String> {
         if held.is_empty() {
             return None;
         }
         let why = match self {
             Self::All => "the server's workflows could not be read",
-            _ => "the server's version could not be applied here",
+            _ => "their pull could not be completed safely",
         };
         Some(format!(
-            "  ⚠ Did not upload {} workflow(s) changed here, because {why}: {}. \
-             Your local files are unchanged.",
+            "  ⚠ Did not upload {} workflow(s), because {why}: {}",
             held.len(),
             held.join(", "),
         ))
@@ -63,9 +63,9 @@ impl HeldBack {
 
 /// Does not suggest `mur workflow delete`: that removes the local file too,
 /// and the server's content may only need a newer MUR.
-pub(super) const UNREADABLE_HELP: &str = "    Your local files are unchanged. A newer MUR may have \
-     written these: run `mur update`, then `mur sync`. If that does not help, fix them on the \
-     device that uploaded them.";
+pub(super) const UNREADABLE_HELP: &str = "    These server versions were not written locally. A newer \
+     MUR may have written them: run `mur update`, then `mur sync`. If that does not help, fix \
+     them on the device that uploaded them.";
 
 #[derive(Debug, Default)]
 pub(super) struct PullReport {

@@ -282,7 +282,7 @@ pub(super) fn md5_simple(s: &str) -> u64 {
 
 /// Push unsynced workflows to the cloud server.
 /// Uses `.synced` marker files in `~/.mur/workflows/` to track which have been pushed.
-/// Returns the names with changes that `held_back` kept from being uploaded.
+/// Returns the names due for upload that `held_back` kept back.
 pub(super) async fn push_unsynced_workflows(
     server_url: &str,
     token: &str,

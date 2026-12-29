@@ -254,7 +254,7 @@ fn the_help_for_unreadable_workflows_does_not_suggest_deleting() {
 }
 
 #[test]
-fn only_changes_that_were_held_back_are_reported() {
+fn only_uploads_that_were_held_back_are_reported() {
     let names = HeldBack::Names(["demo".to_string()].into());
     for (held_back, held) in [
         (HeldBack::Nothing, false),
