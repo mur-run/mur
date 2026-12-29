@@ -19,14 +19,18 @@ const WAIT_FOR: &str = "browser_wait_for";
 /// field, which replaces it.
 const SLOWLY_ARG: &str = "slowly";
 
-/// What @playwright/mcp 0.0.82 answers when `browser_type` changed nothing:
-/// the target was not found, a dialog is in the way, or the fill itself
-/// (which comes before Enter) was refused.
-const NOTHING_TYPED: [&str; 4] = [
+/// What @playwright/mcp 0.0.82 answers when a tool stopped before it touched
+/// the page: bad arguments, no such tool or target, a dialog in the way (or
+/// none to answer), or a target that cannot hold text. A timeout is not in the
+/// list, even one during the fill: the text may be in by then.
+const NOTHING_DONE: [&str; 7] = [
+    "Invalid arguments for tool ",
+    "### Error\nTool \"",
     "does not match any elements.",
     "not found in the current page snapshot.",
     "does not handle the modal state.",
-    "- attempting fill action",
+    "can only be used when there is related modal state present.",
+    "Error: Element is not an <input>",
 ];
 
 /// Tools that leave the page as it was, or that replay does not need:
@@ -86,8 +90,8 @@ pub(super) fn of_unrecorded(req: &Request) -> Coverage {
     match tool {
         _ if !tool.starts_with(BROWSER_TOOL_PREFIX) || HARMLESS.contains(&tool) => Coverage::Whole,
         TABS if only_lists_tabs() => Coverage::Whole,
-        // Replay waits for the next step's element instead.
-        WAIT_FOR if !has_any(req, &["time", "textGone"]) => Coverage::Whole,
+        // Replay waits for the next step's element, which may have been there
+        // all along, before what the agent waited for.
         WAIT_FOR => Coverage::Note(Reject::Wait),
         // Mostly used to read the page, but it can also change it.
         "browser_evaluate" => Coverage::Note(Reject::Script),
@@ -125,19 +129,16 @@ fn is_true(req: &Request, name: &str) -> bool {
     arg.and_then(Value::as_bool) == Some(true)
 }
 
-fn has_any(req: &Request, names: &[&str]) -> bool {
-    let args = req.tool_args();
-    names
-        .iter()
-        .any(|name| args.and_then(|a| a.get(name)).is_some_and(|v| !v.is_null()))
-}
-
-/// Whether `req`, which failed with `error`, may have typed text first. A
-/// plain fill cannot: it either happens or it does not.
+/// Whether `req`, which failed with `error`, may have changed the page first:
+/// typing that goes on after the text is in, or a tool that would have left a
+/// gap had it worked.
 pub(super) fn may_be_half_done(req: &Request, error: &str) -> bool {
-    RecordHook::action_for(req) == Some(Action::Fill)
-        && (is_true(req, SUBMIT_ARG) || is_true(req, SLOWLY_ARG))
-        && !NOTHING_TYPED.iter().any(|known| error.contains(known))
+    let has_parts = match RecordHook::action_for(req) {
+        Some(Action::Fill) => is_true(req, SUBMIT_ARG) || is_true(req, SLOWLY_ARG),
+        Some(_) => false,
+        None => matches!(of_unrecorded(req), Coverage::Gap(_)),
+    };
+    has_parts && !NOTHING_DONE.iter().any(|known| error.contains(known))
 }
 
 /// Whether typing ends with Enter (`browser_type` with `submit`).

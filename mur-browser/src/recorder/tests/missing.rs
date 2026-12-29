@@ -106,7 +106,6 @@ fn a_tool_that_cannot_be_recorded_marks_the_run() {
 fn a_tool_that_only_looks_leaves_the_run_whole() {
     for (tool, args) in [
         ("browser_snapshot", serde_json::json!({})),
-        ("browser_wait_for", serde_json::json!({"text": "x"})),
         ("browser_tabs", serde_json::json!({"action": "list"})),
         ("browser_close", serde_json::json!({})),
         ("mur_other", serde_json::json!({})),
@@ -203,6 +202,9 @@ fn failed(hook: &mut RecordHook, name: &str, args: Value, error: &str) -> String
 // What @playwright/mcp 0.0.82 answers, colour codes included.
 const ENTER_TIMED_OUT: &str = "### Error\nTimeoutError: browserBackend.callTool: Timeout 5000ms exceeded.\nCall log:\n\u{1b}[2m  - waiting for locator('#q')\u{1b}[22m\n";
 const FILL_FAILED: &str = "### Error\nError: browserBackend.callTool: Error: Element is not an <input>\nCall log:\n\u{1b}[2m  - waiting for locator('#go')\u{1b}[22m\n\u{1b}[2m    - fill(\"x\")\u{1b}[22m\n\u{1b}[2m  - attempting fill action\u{1b}[22m\n";
+const FILL_TIMED_OUT: &str = "### Error\nTimeoutError: browserBackend.callTool: Timeout 5000ms exceeded.\nCall log:\n\u{1b}[2m    - fill(\"x\")\u{1b}[22m\n\u{1b}[2m  - attempting fill action\u{1b}[22m\n";
+const BAD_ARGS: &str = "### Error\nInvalid arguments for tool \"browser_drag\":\nx";
+const NO_TOOL: &str = "### Error\nTool \"browser_drag\" not found";
 const NO_MATCH: &str = "### Error\nError: \"#missing\" does not match any elements.";
 const OLD_REF: &str = "### Error\nError: Ref e999 not found in the current page snapshot. Try capturing new snapshot.";
 
@@ -224,6 +226,51 @@ fn typing_that_failed_halfway_marks_the_run() {
         let reply = failed(&mut live, "browser_type", args, ENTER_TIMED_OUT);
         assert_eq!(reply, ENTER_TIMED_OUT);
     }
+}
+
+/// Playwright logs the attempt before it fills, so a timeout there does not
+/// prove that the field is still empty.
+#[test]
+fn a_fill_that_timed_out_may_have_typed() {
+    let mut hook = recording(Mode::Test);
+    let args = serde_json::json!({"element": "x", "text": "x", "submit": true});
+    failed(&mut hook, "browser_type", args, FILL_TIMED_OUT);
+    assert_eq!(hook.run().missing.len(), 1);
+}
+
+/// A script can click one button and then throw on the next.
+#[test]
+fn a_tool_that_failed_halfway_marks_the_run() {
+    for tool in ["browser_run_code_unsafe", "browser_drag"] {
+        let mut hook = recording(Mode::Test);
+        let note = failed(&mut hook, tool, serde_json::json!({}), ENTER_TIMED_OUT);
+        assert!(note.contains("cannot be replayed"), "{tool}: {note}");
+        assert_eq!(hook.run().missing[0].action, tool);
+    }
+    for error in [BAD_ARGS, NO_TOOL, NO_MATCH, OLD_REF] {
+        let mut hook = recording(Mode::Test);
+        let reply = failed(&mut hook, "browser_drag", serde_json::json!({}), error);
+        assert_eq!(reply, error);
+        assert!(hook.run().missing.is_empty(), "{error}");
+    }
+    // Looking at the page changes nothing, however it fails.
+    let mut hook = recording(Mode::Test);
+    let args = serde_json::json!({"text": "x"});
+    failed(&mut hook, "browser_wait_for", args, ENTER_TIMED_OUT);
+    assert!(hook.run().missing.is_empty());
+}
+
+/// Such a reply has no content to add the note to.
+#[test]
+fn a_protocol_error_carries_the_note_too() {
+    let mut hook = recording(Mode::Test);
+    let req = tools_call("browser_drag", serde_json::json!({}));
+    let error = serde_json::json!({"code": -32603, "message": "connection lost"});
+    let resp = hook.note_result(&req, serde_json::json!({"id": 1, "error": error}));
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("connection lost\n"), "{message}");
+    assert!(message.contains("cannot be replayed"), "{message}");
+    assert_eq!(hook.run().missing.len(), 1);
 }
 
 #[test]
@@ -291,12 +338,13 @@ fn a_stale_file_that_cannot_be_moved_is_reported() {
     assert!(note.contains("do not replay"), "{note}");
 }
 
-/// Replay waits for the next element to appear, not for a time or for text to
-/// go away.
+/// Replay waits only for the next element. A button that was there all along
+/// would be clicked before the text the agent waited for.
 #[test]
 fn a_wait_replay_does_not_do_is_noted() {
     for args in [
         serde_json::json!({"time": 3}),
+        serde_json::json!({"text": "Discount applied"}),
         serde_json::json!({"textGone": "Loading"}),
     ] {
         let mut hook = recording(Mode::Test);

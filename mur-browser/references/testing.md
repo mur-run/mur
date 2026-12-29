@@ -68,16 +68,21 @@ A `goto` returns when the document has loaded, which is before a page that
 renders its content afterwards (any single-page app) has drawn it. So a step
 waits up to 5 seconds (`mur_browser::replay::DEFAULT_WAIT_TIMEOUT`) for its
 element to appear, and an assert also for its condition to hold. A step that
-still fails says so: `still failing after waiting 5s for the page: ...`. Only
+still fails after that usually says so: `still failing after waiting 5s for
+the page: ...`. An action whose selector never matched reports Playwright's
+own error instead. Only
 looking is repeated. A click, fill or any other action is sent once. With
 `--heal`, a stale locator is healed after that wait.
 
 The wait is replay's alone. While recording, a `browser_verify_*` call looks
 at the page once, and a call that fails is not recorded as a step. So on such
 a page, call `browser_wait_for` for the text first and then verify it.
-`browser_wait_for` is not recorded as a step. Replay does not wait for a fixed
-time or for text to go away; when the next step depends on text being there,
-record `browser_verify_text_visible` for it.
+`browser_wait_for` is not recorded as a step, and the recorder says so. Replay
+waits only for the next step's element, so a button that was there all along
+is clicked at once. When the next step depends on a text being there, record
+`browser_verify_text_visible` for it. In `mode: automation` a failed check is
+skipped, so there it delays the next step by up to 5 seconds but does not stop
+it.
 
 `mur browser record` starts the server with the `testing` capability, so the
 `browser_verify_*` tools that assert steps are recorded from are available

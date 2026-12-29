@@ -24,9 +24,9 @@ pub enum Reject {
     Script,
     /// Window size or media settings.
     Display,
-    /// `browser_wait_for` with a time, or for text to go away.
+    /// `browser_wait_for`, which is not a step.
     Wait,
-    /// Typing that failed after some of the text may have gone in.
+    /// A tool that failed after it may have changed the page.
     Unfinished,
     /// `actions.yaml` could not be written; the I/O error is in the log.
     NotSaved,
@@ -45,9 +45,9 @@ impl std::fmt::Display for Reject {
                 "actions.yaml could not be written (details in the MUR log) and the older file lacks this action; do not replay it"
             }
             Reject::Wait => {
-                "replay waits up to a few seconds for the next step's element, not for a time or for text to go away; to make it wait for text, call browser_verify_text_visible"
+                "replay waits up to a few seconds for the next step's element, not for a time or a text; if the next step depends on a text, call browser_verify_text_visible for it"
             }
-            Reject::Unfinished => "typing failed, but the text may already be in the field",
+            Reject::Unfinished => "the action failed, but it may have changed the page first",
             Reject::NoRoleLocator => {
                 "assert_visible needs the element's role and accessibleName from browser_snapshot"
             }
@@ -98,7 +98,14 @@ pub(super) fn add_save_note(resp: &mut Value, why: &Reject) {
 
 const INCOMPLETE: &str = ". This recording is now incomplete and cannot be replayed";
 
+/// Add `text` to a tool result, or to the message of a JSON-RPC error, which
+/// has no content.
 fn push_text(resp: &mut Value, text: String) {
+    if let Some(Value::String(message)) = resp.pointer_mut("/error/message") {
+        message.push('\n');
+        message.push_str(&text);
+        return;
+    }
     if let Some(content) = resp
         .get_mut("result")
         .and_then(|result| result.get_mut("content"))
