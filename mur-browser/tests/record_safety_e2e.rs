@@ -29,8 +29,13 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>shop</title>\
     <div><span>Pear</span> <button onclick=\"buy('pear')\">Buy</button></div>\
     <button id=go onclick=\"document.getElementById('out').textContent+='went '\">Checkout</button>\
     <form onsubmit=\"event.preventDefault();buy('search')\"><input id=q aria-label=Search></form>\
+    <input id=blurs aria-label=Blurs oninput='this.blur()' \
+    onkeydown=\"if(event.key=='Enter')buy('blurred')\">\
+    <input id=gone aria-label=Gone oninput='this.remove()'>\
     <p id=out>idle </p>\
-    <script>function buy(x){fetch('/order/'+x,{method:'POST'})}\
+    <script>setTimeout(()=>{const b=document.createElement('button');b.id='late';\
+    b.textContent='Late';b.onclick=()=>buy('late');document.body.append(b)},1500);\
+    function buy(x){fetch('/order/'+x,{method:'POST'})}\
     document.getElementById('closed').attachShadow({mode:'closed'})\
     .innerHTML='<input type=password>'</script>";
 
@@ -304,7 +309,13 @@ async fn a_password_typed_through_its_label_is_masked() {
 
     let run = s.recorded();
     let masked = "{{secret:record-safety-e2e/PASSWORD}}";
-    assert_eq!(values(&run)[1..], [masked, masked, "hello"], "{run:#?}");
+    assert_eq!(values(&run)[1..], [masked, "hello"], "{run:#?}");
+    // `slowly` is not kept as a step, and the gap must not hold the text.
+    assert_eq!(run.missing.len(), 1, "{run:#?}");
+    let yaml = std::fs::read_to_string(s.dir.path().join("actions.yaml")).unwrap();
+    for typed in ["hunter2", "swordfish"] {
+        assert!(!yaml.contains(typed), "{yaml}");
+    }
 }
 
 #[tokio::test]
@@ -383,7 +394,7 @@ async fn text_typed_with_submit_is_submitted_again_on_replay() {
     let report = replay_live(&run, &[], ReplayOptions::default(), None, None)
         .await
         .expect("replay ran");
-    assert_eq!((report.passed, report.failed), (3, 0), "{report:#?}");
+    assert_eq!((report.passed, report.failed), (2, 0), "{report:#?}");
     assert_eq!(orders_after(&orders, 2).await, ["search", "search"]);
 }
 
@@ -414,4 +425,63 @@ async fn what_replay_cannot_do_is_refused_or_marked() {
     assert!(reply.contains("cannot be replayed"), "{reply}");
     let err = s.recorded().ensure_complete().unwrap_err().to_string();
     assert!(err.contains("browser_drag after step 1"), "{err}");
+}
+
+/// The field gives up its focus as soon as it holds text, so a bare Enter key
+/// would go to the page instead.
+#[tokio::test]
+async fn submit_reaches_a_field_that_lost_its_focus() {
+    if !gated() {
+        return;
+    }
+    let (url, orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    let typed = json!({"element": "Blurs", "target": "#blurs", "text": "x", "submit": true});
+    s.ok("browser_type", typed).await;
+    assert_eq!(orders_after(&orders, 1).await, ["blurred"]);
+    let report = replay_live(&s.recorded(), &[], ReplayOptions::default(), None, None)
+        .await
+        .expect("replay ran");
+    assert_eq!(report.failed, 0, "{report:#?}");
+    assert_eq!(orders_after(&orders, 2).await, ["blurred", "blurred"]);
+}
+
+/// The wait is not a step, so replay has to wait for the button itself.
+#[tokio::test]
+async fn a_button_drawn_late_is_clicked_once_on_replay() {
+    if !gated() {
+        return;
+    }
+    let (url, orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    s.ok("browser_wait_for", json!({"text": "Late"})).await;
+    let click = json!({"element": "Late", "target": "#late"});
+    s.ok("browser_click", click).await;
+    assert_eq!(orders_after(&orders, 1).await, ["late"]);
+    let report = replay_live(&s.recorded(), &[], ReplayOptions::default(), None, None)
+        .await
+        .expect("replay ran");
+    assert_eq!(report.failed, 0, "{report:#?}");
+    assert_eq!(orders_after(&orders, 2).await, ["late", "late"]);
+}
+
+/// The text goes in, then the field is gone and Enter times out.
+#[tokio::test]
+async fn typing_that_failed_after_the_text_went_in_is_marked() {
+    if !gated() {
+        return;
+    }
+    let (url, _orders) = serve().await;
+    let mut s = Session::start().await;
+    s.ok("browser_navigate", json!({"url": url})).await;
+    for (target, whole) in [("#missing", true), ("#go", true), ("#gone", false)] {
+        let typed = json!({"element": "x", "target": target, "text": "x", "submit": true});
+        let call = json!({"name": "browser_type", "arguments": typed});
+        let reply = s.request("tools/call", call).await;
+        assert_eq!(reply["result"]["isError"], true, "{target}: {reply}");
+        let complete = s.recorded().ensure_complete().is_ok();
+        assert_eq!(complete, whole, "{target}: {reply}");
+    }
 }

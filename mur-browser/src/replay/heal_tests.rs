@@ -75,7 +75,7 @@ async fn replay(run: &Run, page: &mut Page) -> ReplayReport {
     replay_with(run, &[], HEAL, page).await.unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn all_miss_heals_and_next_direct_hit_verifies() {
     let run = steps(&format!(
         "{}{}",
@@ -100,7 +100,7 @@ async fn all_miss_heals_and_next_direct_hit_verifies() {
     assert_eq!(report.verdict(), "yellow");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn heal_is_off_by_default() {
     let run = steps(&click(1, SUBMIT_INTENT, r#"'role:button[name="送出"]'"#));
     let mut page = Page::new(ORDER_PAGE);
@@ -112,7 +112,7 @@ async fn heal_is_off_by_default() {
     assert!(page.sent("browser_click").is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn testid_fallback_error_fails_without_heal_and_acts_once() {
     let run = steps(&click(
         1,
@@ -132,7 +132,7 @@ async fn testid_fallback_error_fails_without_heal_and_acts_once() {
     assert_eq!(clicks[0]["target"], "[data-testid=\"submit\"]");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn action_error_after_snapshot_hit_fails_without_heal() {
     let run = steps(&click(1, "點擊返回", r#"'role:button[name="返回"]'"#));
     let mut page = Page {
@@ -145,7 +145,7 @@ async fn action_error_after_snapshot_hit_fails_without_heal() {
     assert_eq!(page.sent("browser_click").len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn second_heal_in_a_row_rolls_back_the_first() {
     let run = steps(&format!(
         "{}{}{}",
@@ -197,7 +197,7 @@ async fn failed_assert_text_between_rolls_back_the_heal() {
     assert_eq!(report.heals[0].status, HealStatus::RolledBack);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn passing_assert_text_does_not_verify_the_heal() {
     let run = steps(&format!(
         "{}- step: 2\n  intent: 確認標題\n  action: assert_text\n  value: 訂單\n  locators: ['text:訂單']\n",
@@ -209,7 +209,7 @@ async fn passing_assert_text_does_not_verify_the_heal() {
     assert_eq!(report.heals[0].status, HealStatus::Unverified);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn heal_on_last_element_step_is_unverified_and_passes() {
     let run = steps(&click(1, SUBMIT_INTENT, r#"'role:button[name="送出"]'"#));
     let mut page = Page::new(ORDER_PAGE);
@@ -218,7 +218,7 @@ async fn heal_on_last_element_step_is_unverified_and_passes() {
     assert_eq!(report.heals[0].status, HealStatus::Unverified);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn declined_heal_reports_why() {
     let run = steps(&click(1, "點擊登出", r#"'role:link[name="登出"]'"#));
     let mut page = Page::new(ORDER_PAGE);
@@ -232,7 +232,7 @@ async fn declined_heal_reports_why() {
     assert!(report.heals.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn assert_text_is_never_healed() {
     // The recorded locator is gone from the page, but assert_text never
     // looks it up: it passes on the text check alone and is not healed.
@@ -256,7 +256,7 @@ fn two_heals_in_four() -> String {
     )
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_mode_over_budget_is_red_but_still_ok() {
     let run = steps(&two_heals_in_four());
     let mut page = Page::new(ORDER_PAGE);
@@ -281,7 +281,7 @@ async fn test_mode_over_budget_is_red_but_still_ok() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn automation_mode_ignores_the_budget() {
     let run = steps_in("automation", &two_heals_in_four());
     let mut page = Page::new(ORDER_PAGE);
@@ -291,7 +291,7 @@ async fn automation_mode_ignores_the_budget() {
     assert_eq!(report.verdict(), "yellow");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_mode_within_raised_ratio_is_yellow() {
     let run = steps(&two_heals_in_four());
     let mut page = Page::new(ORDER_PAGE);
@@ -304,7 +304,7 @@ async fn test_mode_within_raised_ratio_is_yellow() {
     assert_eq!(report.verdict(), "yellow");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rolled_back_heals_do_not_count_against_the_budget() {
     // Step 1 heals, step 2 needs a heal too → both rolled back, run stops.
     let run = steps(&format!(
@@ -318,7 +318,7 @@ async fn rolled_back_heals_do_not_count_against_the_budget() {
     assert!(report.budget_exceeded.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn assert_text_steps_are_not_in_the_budget_denominator() {
     // 4 element steps + 6 asserts: counting all 10 steps would allow 2 heals.
     let asserts: String = (5..=10)

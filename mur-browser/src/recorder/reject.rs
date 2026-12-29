@@ -17,27 +17,43 @@ pub enum Reject {
     PasswordKey,
     /// A tool no [`Action`] stands for.
     UnsupportedTool,
-    /// A double, right or modified click, or not exactly one selected option.
+    /// A double, right or modified click, not exactly one selected option, or
+    /// text typed `slowly`.
     UnsupportedArgs,
     /// `browser_evaluate`: MUR cannot tell whether the script changed the page.
     Script,
     /// Window size or media settings.
     Display,
+    /// `browser_wait_for` with a time, or for text to go away.
+    Wait,
+    /// Typing that failed after some of the text may have gone in.
+    Unfinished,
     /// `actions.yaml` could not be written; the I/O error is in the log.
     NotSaved,
+    /// Like `NotSaved`, and an older file replay would accept is still there.
+    StaleFile,
 }
 
 impl std::fmt::Display for Reject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Reject::NoLocator => "no locator names this element alone",
-            Reject::NotSaved => "actions.yaml could not be written (details in the MUR log)",
+            Reject::NotSaved => {
+                "actions.yaml could not be written (details in the MUR log), so there is nothing to replay until a later action is saved"
+            }
+            Reject::StaleFile => {
+                "actions.yaml could not be written (details in the MUR log) and the older file lacks this action; do not replay it"
+            }
+            Reject::Wait => {
+                "replay waits up to a few seconds for the next step's element, not for a time or for text to go away; to make it wait for text, call browser_verify_text_visible"
+            }
+            Reject::Unfinished => "typing failed, but the text may already be in the field",
             Reject::NoRoleLocator => {
                 "assert_visible needs the element's role and accessibleName from browser_snapshot"
             }
             Reject::UnsupportedTool => "a recording has no step for this tool",
             Reject::UnsupportedArgs => {
-                "a step holds only a plain left click, or one selected option"
+                "a step holds only a plain left click, one selected option, or text typed without `slowly`"
             }
             Reject::Script => {
                 "replay does not run scripts; if this one changed the page, the replay will differ"
@@ -60,19 +76,34 @@ impl std::error::Error for Reject {}
 /// so this must not be an error: the agent would do it again, and a second
 /// click can place a second order.
 pub(super) fn add_note(resp: &mut Value, why: &Reject, gap: bool) {
-    let effect = if gap {
-        ". This recording is now incomplete and cannot be replayed"
-    } else {
-        ""
-    };
+    let effect = if gap { INCOMPLETE } else { "" };
+    push_text(
+        resp,
+        format!(
+            "Note: the action worked; do not repeat it. MUR did not record it as a step: {why}{effect}"
+        ),
+    );
+}
+
+/// Tell the agent that a failed action may have changed the page.
+pub(super) fn add_unfinished_note(resp: &mut Value) {
+    let why = Reject::Unfinished;
+    push_text(resp, format!("Note: {why}{INCOMPLETE}"));
+}
+
+/// Tell the agent that the gap itself could not be written down.
+pub(super) fn add_save_note(resp: &mut Value, why: &Reject) {
+    push_text(resp, format!("Note: {why}"));
+}
+
+const INCOMPLETE: &str = ". This recording is now incomplete and cannot be replayed";
+
+fn push_text(resp: &mut Value, text: String) {
     if let Some(content) = resp
         .get_mut("result")
         .and_then(|result| result.get_mut("content"))
         .and_then(Value::as_array_mut)
     {
-        content.push(serde_json::json!({
-            "type": "text",
-            "text": format!("Note: the action worked; do not repeat it. MUR did not record it as a step: {why}{effect}")
-        }));
+        content.push(serde_json::json!({"type": "text", "text": text}));
     }
 }

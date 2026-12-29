@@ -12,6 +12,7 @@ fn step(action: Action, intent: &str, value: Option<&str>) -> Step {
         locators: vec![],
         healed: false,
         last_hit: 0,
+        submit: false,
         ref_at_record: None,
     }
 }

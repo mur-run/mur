@@ -4,7 +4,7 @@
 //! everything that is not known to be harmless marks the run as incomplete.
 //! That includes tools a later `@playwright/mcp` adds.
 
-use super::{Action, Reject};
+use super::{Action, RecordHook, Reject, SUBMIT_ARG};
 use crate::proxy::Request;
 use serde_json::Value;
 
@@ -14,11 +14,24 @@ const FILL_FORM: &str = "browser_fill_form";
 const TABS: &str = "browser_tabs";
 const TABS_LIST: &str = "list";
 const LEFT_BUTTON: &str = "left";
+const WAIT_FOR: &str = "browser_wait_for";
+/// Types key by key, after what the field already holds. Replay fills the
+/// field, which replaces it.
+const SLOWLY_ARG: &str = "slowly";
+
+/// What @playwright/mcp 0.0.82 answers when `browser_type` changed nothing:
+/// the target was not found, a dialog is in the way, or the fill itself
+/// (which comes before Enter) was refused.
+const NOTHING_TYPED: [&str; 4] = [
+    "does not match any elements.",
+    "not found in the current page snapshot.",
+    "does not handle the modal state.",
+    "- attempting fill action",
+];
 
 /// Tools that leave the page as it was, or that replay does not need:
-/// `browser_wait_for` because replay waits itself, `browser_close` because the
-/// next `goto` opens a page again.
-const HARMLESS: [&str; 31] = [
+/// `browser_close`, because the next `goto` opens a page again.
+const HARMLESS: [&str; 30] = [
     "browser_annotate",
     "browser_close",
     "browser_console_messages",
@@ -49,7 +62,6 @@ const HARMLESS: [&str; 31] = [
     "browser_video_chapter",
     "browser_video_hide_actions",
     "browser_video_show_actions",
-    "browser_wait_for",
 ];
 
 /// What a call that has no [`Action`] means for the recording.
@@ -74,6 +86,9 @@ pub(super) fn of_unrecorded(req: &Request) -> Coverage {
     match tool {
         _ if !tool.starts_with(BROWSER_TOOL_PREFIX) || HARMLESS.contains(&tool) => Coverage::Whole,
         TABS if only_lists_tabs() => Coverage::Whole,
+        // Replay waits for the next step's element instead.
+        WAIT_FOR if !has_any(req, &["time", "textGone"]) => Coverage::Whole,
+        WAIT_FOR => Coverage::Note(Reject::Wait),
         // Mostly used to read the page, but it can also change it.
         "browser_evaluate" => Coverage::Note(Reject::Script),
         "browser_resize" | "browser_emulate_media" => Coverage::Note(Reject::Display),
@@ -83,7 +98,8 @@ pub(super) fn of_unrecorded(req: &Request) -> Coverage {
 }
 
 /// Whether `req` asks for something its recorded step would lose: replay
-/// would click once with the left button, or select a single option.
+/// would click once with the left button, select a single option, or replace
+/// the text of a field.
 pub(super) fn loses_arguments(action: Action, req: &Request) -> bool {
     let arg = |name: &str| req.tool_args().and_then(|a| a.get(name));
     match action {
@@ -99,14 +115,34 @@ pub(super) fn loses_arguments(action: Action, req: &Request) -> bool {
         Action::Select => arg("values")
             .and_then(Value::as_array)
             .is_some_and(|v| v.len() != 1),
+        Action::Fill => is_true(req, SLOWLY_ARG),
         _ => false,
     }
 }
 
+fn is_true(req: &Request, name: &str) -> bool {
+    let arg = req.tool_args().and_then(|a| a.get(name));
+    arg.and_then(Value::as_bool) == Some(true)
+}
+
+fn has_any(req: &Request, names: &[&str]) -> bool {
+    let args = req.tool_args();
+    names
+        .iter()
+        .any(|name| args.and_then(|a| a.get(name)).is_some_and(|v| !v.is_null()))
+}
+
+/// Whether `req`, which failed with `error`, may have typed text first. A
+/// plain fill cannot: it either happens or it does not.
+pub(super) fn may_be_half_done(req: &Request, error: &str) -> bool {
+    RecordHook::action_for(req) == Some(Action::Fill)
+        && (is_true(req, SUBMIT_ARG) || is_true(req, SLOWLY_ARG))
+        && !NOTHING_TYPED.iter().any(|known| error.contains(known))
+}
+
 /// Whether typing ends with Enter (`browser_type` with `submit`).
 pub(super) fn submits(action: Action, req: &Request) -> bool {
-    let submit = req.tool_args().and_then(|a| a.get("submit"));
-    action == Action::Fill && submit.and_then(Value::as_bool) == Some(true)
+    action == Action::Fill && is_true(req, SUBMIT_ARG)
 }
 
 /// Why `req` must not run while recording, when the same thing can be done in

@@ -18,6 +18,7 @@ fn step(n: u32, intent: &str, action: Action, value: Option<&str>) -> Step {
         locators: vec!["role=button".to_owned()],
         healed: false,
         last_hit: 0,
+        submit: false,
         ref_at_record: None,
     }
 }

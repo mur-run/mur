@@ -33,7 +33,7 @@ sha2 = "0.10"
 tempfile = "3"
 tracing-subscriber = { workspace = true }
 # `#[tokio::test(start_paused = true)]` for the replay wait tests: a real
-# clock would spend the whole assert timeout on every assert that fails.
+# clock would spend the whole wait on every step that fails.
 # Dev-only; features are additive, so the workspace tokio entry is untouched.
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -10,7 +10,7 @@
 //! `MUR_BROWSER_CHROMIUM_ARGS`; replay forwards it to the launch untouched.
 
 use mur_browser::recorder::{Action, Mode, Run, Step};
-use mur_browser::replay::{DEFAULT_ASSERT_TIMEOUT, ReplayOptions, StepStatus, replay_live};
+use mur_browser::replay::{DEFAULT_WAIT_TIMEOUT, ReplayOptions, StepStatus, replay_live};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -73,6 +73,7 @@ fn step(n: u32, action: Action, value: &str) -> Step {
         locators: Vec::new(),
         healed: false,
         last_hit: 0,
+        submit: false,
         ref_at_record: None,
     }
 }
@@ -127,7 +128,7 @@ async fn assert_text_still_fails_when_the_text_never_shows() {
     assert_eq!(report.steps[1].status, StepStatus::Failed, "{report:#?}");
     assert_eq!(report.verdict(), "red");
     assert!(
-        started.elapsed() >= DEFAULT_ASSERT_TIMEOUT,
+        started.elapsed() >= DEFAULT_WAIT_TIMEOUT,
         "gave up after {:?}",
         started.elapsed()
     );

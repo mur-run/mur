@@ -140,6 +140,11 @@ fn an_argument_a_step_cannot_hold_marks_the_run() {
             "browser_select_option",
             serde_json::json!({"values": ["a", "b"]}),
         ),
+        // Added to what the field holds; replay would replace it.
+        (
+            "browser_type",
+            serde_json::json!({"text": "x", "slowly": true}),
+        ),
     ] {
         let mut hook = recording(Mode::Test);
         let mut args = extra.clone();
@@ -156,21 +161,149 @@ fn an_argument_a_step_cannot_hold_marks_the_run() {
     assert!(hook.run().missing.is_empty());
 }
 
+/// Playwright presses Enter on the field itself, wherever the focus went, so
+/// replay has to ask for the same thing instead of pressing a key.
 #[test]
-fn typing_with_submit_records_the_enter_key() {
+fn typing_with_submit_is_one_step_that_submits_again() {
     let mut hook = recording(Mode::Test);
     let typed = serde_json::json!({"element": "Search", "text": "pears", "submit": true});
     worked(&mut hook, "browser_type", typed, false);
-    let steps: Vec<_> = hook
-        .run()
-        .steps
-        .iter()
-        .map(|s| (s.step, s.action, s.value.as_deref().unwrap()))
-        .collect();
+    let plain = serde_json::json!({"element": "Search", "text": "pears"});
+    worked(&mut hook, "browser_type", plain, false);
+    let steps = from_yaml(&to_yaml(hook.run()).unwrap()).unwrap().steps;
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    let (tool, args) = call_for(&steps[0]).unwrap();
     assert_eq!(
-        steps,
-        [(1, Action::Fill, "pears"), (2, Action::Press, "Enter")]
+        (tool.as_str(), &args["submit"]),
+        ("browser_type", &true.into())
     );
+    let (_, args) = call_for(&steps[1]).unwrap();
+    assert!(args.get("submit").is_none(), "{args}");
+}
+
+#[test]
+fn a_password_typed_with_submit_is_still_masked() {
+    let mut hook = recording(Mode::Test);
+    let typed = serde_json::json!({"element": "Password", "text": "hunter2", "submit": true});
+    worked(&mut hook, "browser_type", typed, true);
+    let yaml = to_yaml(hook.run()).unwrap();
+    assert!(!yaml.contains("hunter2"), "{yaml}");
+    assert!(yaml.contains(SECRET_PLACEHOLDER_PREFIX), "{yaml}");
+}
+
+/// Answer one tool call with a Playwright error.
+fn failed(hook: &mut RecordHook, name: &str, args: Value, error: &str) -> String {
+    let content = serde_json::json!([{"type": "text", "text": error}]);
+    let resp = serde_json::json!({"id": 1, "result": {"content": content, "isError": true}});
+    let reply = hook.note_result(&tools_call(name, args), resp);
+    assert_eq!(reply["result"]["isError"], true, "it stays a failure");
+    reply_text(&reply)
+}
+
+// What @playwright/mcp 0.0.82 answers, colour codes included.
+const ENTER_TIMED_OUT: &str = "### Error\nTimeoutError: browserBackend.callTool: Timeout 5000ms exceeded.\nCall log:\n\u{1b}[2m  - waiting for locator('#q')\u{1b}[22m\n";
+const FILL_FAILED: &str = "### Error\nError: browserBackend.callTool: Error: Element is not an <input>\nCall log:\n\u{1b}[2m  - waiting for locator('#go')\u{1b}[22m\n\u{1b}[2m    - fill(\"x\")\u{1b}[22m\n\u{1b}[2m  - attempting fill action\u{1b}[22m\n";
+const NO_MATCH: &str = "### Error\nError: \"#missing\" does not match any elements.";
+const OLD_REF: &str = "### Error\nError: Ref e999 not found in the current page snapshot. Try capturing new snapshot.";
+
+/// The text goes in first and Enter is pressed after it, so a failure can
+/// leave the text behind.
+#[test]
+fn typing_that_failed_halfway_marks_the_run() {
+    for extra in ["submit", "slowly"] {
+        let mut args = serde_json::json!({"element": "Search", "text": "pears"});
+        args[extra] = true.into();
+        let mut hook = recording(Mode::Test);
+        let note = failed(&mut hook, "browser_type", args.clone(), ENTER_TIMED_OUT);
+        assert!(note.contains("cannot be replayed"), "{extra}: {note}");
+        assert!(!note.contains("the action worked"), "{extra}: {note}");
+        assert!(hook.run().ensure_complete().is_err(), "{extra}");
+        assert!(hook.run().steps.is_empty(), "{extra}");
+
+        let mut live = recording(Mode::Live);
+        let reply = failed(&mut live, "browser_type", args, ENTER_TIMED_OUT);
+        assert_eq!(reply, ENTER_TIMED_OUT);
+    }
+}
+
+#[test]
+fn typing_that_never_started_leaves_the_run_whole() {
+    let submit = serde_json::json!({"element": "x", "text": "x", "submit": true});
+    let plain = serde_json::json!({"element": "x", "text": "x"});
+    for (args, error) in [
+        (&submit, FILL_FAILED),
+        (&submit, NO_MATCH),
+        (&submit, OLD_REF),
+        (&plain, ENTER_TIMED_OUT),
+    ] {
+        let mut hook = recording(Mode::Test);
+        assert_eq!(
+            failed(&mut hook, "browser_type", args.clone(), error),
+            error
+        );
+        assert!(hook.run().missing.is_empty(), "{error}");
+    }
+}
+
+/// A save that fails must not leave the older, complete-looking file to be
+/// replayed without the action that was just done.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_leaves_nothing_to_replay_until_the_next_one_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actions.yaml");
+    let mut hook = recording(Mode::Test);
+    hook.actions_path = Some(path.clone());
+    let url = serde_json::json!({"url": "https://a.test/"});
+    worked(&mut hook, "browser_navigate", url.clone(), false);
+    assert!(path.exists());
+
+    hook.fail_saves = true;
+    let note = worked(&mut hook, "browser_drag", serde_json::json!({}), false);
+    assert!(note.contains("could not be written"), "{note}");
+    assert!(!path.exists(), "the stale file is out of the way");
+
+    hook.fail_saves = false;
+    worked(&mut hook, "browser_navigate", url, false);
+    let run = from_yaml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!((run.steps.len(), run.missing.len()), (2, 1));
+    let left = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 1, "the set-aside copy is cleaned up");
+}
+
+/// Nothing on disk can be changed, so the agent is the only one who can know.
+#[cfg(unix)]
+#[test]
+fn a_stale_file_that_cannot_be_moved_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut hook = recording(Mode::Test);
+    hook.actions_path = Some(dir.path().join("actions.yaml"));
+    let url = serde_json::json!({"url": "https://a.test/"});
+    worked(&mut hook, "browser_navigate", url.clone(), false);
+    let mode = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    mode(0o500);
+    if std::fs::write(dir.path().join("probe"), "").is_ok() {
+        return; // root ignores the mode
+    }
+    let note = worked(&mut hook, "browser_navigate", url, false);
+    mode(0o700);
+    assert!(note.contains("do not replay"), "{note}");
+}
+
+/// Replay waits for the next element to appear, not for a time or for text to
+/// go away.
+#[test]
+fn a_wait_replay_does_not_do_is_noted() {
+    for args in [
+        serde_json::json!({"time": 3}),
+        serde_json::json!({"textGone": "Loading"}),
+    ] {
+        let mut hook = recording(Mode::Test);
+        let note = worked(&mut hook, "browser_wait_for", args, false);
+        assert!(note.contains("did not record"), "{note}");
+        assert!(hook.run().missing.is_empty());
+    }
 }
 
 /// Each field can be recorded on its own, so the form is refused before

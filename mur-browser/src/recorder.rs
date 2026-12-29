@@ -23,9 +23,10 @@ mod coverage;
 mod echo;
 mod password;
 mod reject;
+mod save;
 
 pub use reject::Reject;
-use reject::add_note;
+use reject::{add_note, add_save_note, add_unfinished_note};
 
 /// What a recorded step does. Mirrors the Playwright MCP tool it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -106,6 +107,9 @@ fn value_key(action: Action) -> Option<&'static str> {
     }
 }
 
+/// The `browser_type` argument that presses Enter after the text.
+const SUBMIT_ARG: &str = "submit";
+
 /// Reverse of recording: turn a saved [`Step`] into the MCP `tools/call`
 /// `(name, arguments)` pair replay sends downstream.
 ///
@@ -125,6 +129,10 @@ pub fn call_for(step: &Step) -> anyhow::Result<(String, Value)> {
         && let Some(key) = value_key(step.action)
     {
         args.insert(key.to_string(), Value::String(value.clone()));
+    }
+
+    if step.action == Action::Fill && step.submit {
+        args.insert(SUBMIT_ARG.to_string(), Value::Bool(true));
     }
 
     if step.action.needs_locator() {
@@ -156,6 +164,10 @@ pub struct Step {
     /// asserts. Secrets are stored as `{{secret:<site>/<KEY>}}` — never plain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// `fill` only: press Enter on the field after the text (`browser_type`
+    /// with `submit`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submit: bool,
     /// Priority-ordered locator candidates (see [`crate::locator`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locators: Vec<String>,
@@ -343,6 +355,8 @@ pub struct RecordHook {
     snapshot: Vec<SnapshotNode>,
     /// Ids of requests in flight whose text must not be written down.
     sensitive: HashSet<String>,
+    #[cfg(test)]
+    fail_saves: bool,
 }
 
 impl RecordHook {
@@ -355,6 +369,8 @@ impl RecordHook {
             actions_path: None,
             snapshot: Vec::new(),
             sensitive: HashSet::new(),
+            #[cfg(test)]
+            fail_saves: false,
         }
     }
 
@@ -367,6 +383,8 @@ impl RecordHook {
             actions_path: Some(actions_path),
             snapshot: Vec::new(),
             sensitive: HashSet::new(),
+            #[cfg(test)]
+            fail_saves: false,
         }
     }
 
@@ -382,28 +400,14 @@ impl RecordHook {
         }
     }
 
-    fn persist(&self) -> anyhow::Result<()> {
-        let Some(path) = &self.actions_path else {
-            return Ok(());
-        };
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("actions path has no parent: {}", path.display()))?;
-        std::fs::create_dir_all(parent)?;
-        std::fs::write(path, to_yaml(&self.run)?)?;
-        Ok(())
-    }
-
-    /// Write down that `tool` worked but is not in the steps.
-    fn mark_missing(&mut self, tool: &str, why: &Reject) {
+    /// Write down that `tool` changed the page but is not in the steps.
+    fn mark_missing(&mut self, tool: &str, why: &Reject) -> Result<(), Reject> {
         self.run.missing.push(MissingStep {
             after_step: self.run.steps.len() as u32,
             action: tool.to_owned(),
             reason: why.to_string(),
         });
-        if let Err(error) = self.persist() {
-            tracing::error!(error = %error, path = ?self.actions_path, "persist actions.yaml failed");
-        }
+        self.save()
     }
 
     fn action_for(req: &Request) -> Option<Action> {
@@ -583,6 +587,7 @@ impl RecordHook {
             intent_auto,
             action,
             value,
+            submit: coverage::submits(action, req),
             locators: if action.needs_locator() {
                 self.locators_for(action, req, reply)
             } else {
@@ -602,14 +607,8 @@ impl RecordHook {
             step.locators.first().cloned().unwrap_or_default(),
         );
         self.run.steps.push(step);
-        if self.is_replayable() && coverage::submits(action, req) {
-            self.run.steps.push(enter_after(number));
-        }
         // Losing the recording silently would be worse than a note.
-        if let Err(error) = self.persist() {
-            tracing::error!(step = number, error = %error, path = ?self.actions_path, "persist actions.yaml failed");
-            return Err(Reject::NotSaved);
-        }
+        self.save()?;
         tracing::info!(step = number, action = ?action, locator = %locator, "recorded step");
         Ok(())
     }
@@ -698,9 +697,23 @@ impl RecordHook {
         if gap {
             // The intent described this action, not the next one.
             self.pending_intent = None;
-            self.mark_missing(tool, &why);
         }
         add_note(resp, &why, gap);
+        if gap && let Err(unsaved) = self.mark_missing(tool, &why) {
+            add_save_note(resp, &unsaved);
+        }
+    }
+
+    /// Account for a tool that failed but may have changed the page first.
+    fn note_unfinished(&mut self, req: &Request, resp: &mut Value) {
+        if !self.is_replayable() || !coverage::may_be_half_done(req, &reply_text(resp)) {
+            return;
+        }
+        add_unfinished_note(resp);
+        let tool = req.tool_name().unwrap_or("");
+        if let Err(unsaved) = self.mark_missing(tool, &Reject::Unfinished) {
+            add_save_note(resp, &unsaved);
+        }
     }
 
     /// Record `req` if its response says it worked, and return the response
@@ -724,6 +737,7 @@ impl RecordHook {
                 tool = req.tool_name().unwrap_or(""),
                 "action failed downstream; step not recorded"
             );
+            self.note_unfinished(req, &mut resp);
             return resp;
         }
         self.cache_snapshot_response(req, &resp);
@@ -739,29 +753,14 @@ impl RecordHook {
             );
             // A check changes nothing on the page, and a step that failed to
             // save is still in `steps`, so neither leaves a gap.
-            let gap = !action.is_assert() && error != Reject::NotSaved;
-            if gap {
-                self.mark_missing(req.tool_name().unwrap_or(""), &error);
-            }
+            let unsaved = matches!(error, Reject::NotSaved | Reject::StaleFile);
+            let gap = !action.is_assert() && !unsaved;
             add_note(&mut resp, &error, gap);
+            if gap && let Err(unsaved) = self.mark_missing(req.tool_name().unwrap_or(""), &error) {
+                add_save_note(&mut resp, &unsaved);
+            }
         }
         resp
-    }
-}
-
-/// The Enter key that `browser_type` with `submit` presses after the text of
-/// step `typed`.
-fn enter_after(typed: u32) -> Step {
-    Step {
-        step: typed + 1,
-        intent: "按 Enter 送出".into(),
-        intent_auto: true,
-        action: Action::Press,
-        value: Some("Enter".into()),
-        locators: Vec::new(),
-        healed: false,
-        last_hit: 0,
-        ref_at_record: None,
     }
 }
 
