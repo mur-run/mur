@@ -22,34 +22,22 @@ struct RemoteWorkflow {
     name: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct ListResponse {
-    data: Vec<RemoteWorkflow>,
-}
-
 /// Find the server-side id for a workflow the user names locally.
 ///
 /// The user knows a workflow by name; the delete endpoint takes a UUID. An
 /// ambiguous name is refused rather than resolved by picking one — deleting
 /// the wrong published workflow is not recoverable through this CLI.
 async fn resolve_id(client: &reqwest::Client, name: &str) -> Result<String> {
-    let url = format!("{}/api/v1/workflows", auth::server_url());
-    let resp = auth::auth_request(client, reqwest::Method::GET, &url)
-        .await?
-        .send()
-        .await
-        .context("connect to the mur server")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("listing workflows failed ({status}): {body}");
-    }
-    let list: ListResponse = resp
-        .json()
-        .await
-        .context("invalid workflow list response")?;
+    let tokens = auth::load_tokens().context("Not logged in. Run `mur auth login` first.")?;
+    let list: Vec<RemoteWorkflow> =
+        super::remote_workflows::fetch_all(client, &auth::server_url(), &tokens.access_token)
+            .await?
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<std::result::Result<_, _>>()
+            .context("invalid workflow list response")?;
 
-    let matches: Vec<&RemoteWorkflow> = list.data.iter().filter(|w| w.name == name).collect();
+    let matches: Vec<&RemoteWorkflow> = list.iter().filter(|w| w.name == name).collect();
     match matches.len() {
         0 => bail!(
             "no workflow named `{name}` on the server. \

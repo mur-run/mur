@@ -121,6 +121,12 @@ nothing qualifies, the file is left untouched. `--project` widens the match from
 the directory name to also include the detected language and the git remote's
 repo name.
 
+With cloud sync on (`sync.method: cloud`), `mur sync` also syncs your workflows
+between devices. An edit you have not uploaded yet is kept and then uploaded. If
+the same workflow was also changed elsewhere, the server's version is used and
+yours is saved in `~/.mur/workflow-conflicts/`. To get it back, copy it over the
+file in `~/.mur/workflows/` and run `mur sync` again.
+
 ## Dev-discipline skills (built-in)
 
 MUR ships a curated engineering-discipline pack — internalized from the

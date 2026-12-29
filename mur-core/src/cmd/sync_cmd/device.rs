@@ -1,4 +1,4 @@
-use super::workflow_pull::{PullReport, apply_pulled};
+use super::workflow_pull::{apply_pulled, local_names};
 use super::*;
 use std::collections::HashSet;
 
@@ -41,7 +41,10 @@ async fn device_sync_inner(
             let server_url = &config.server.url;
             let mur_dir = mur_common::home::mur_home_or_err()?;
             let (token, user_id) = match crate::auth::load_tokens() {
-                Some(t) => (t.access_token, t.user_id),
+                Some(t) => {
+                    let user_id = t.account_id();
+                    (t.access_token, user_id)
+                }
                 None => {
                     if !quiet {
                         eprintln!("  ⚠ Not authenticated. Run `mur auth login` for cloud sync.");
@@ -243,79 +246,21 @@ async fn device_sync_inner(
                     if !quiet {
                         eprintln!("  ☁ Pulling workflows...");
                     }
-                    let wf_url = format!("{}/api/v1/workflows", server_url);
-                    let wf_resp = client
-                        .get(&wf_url)
-                        .timeout(std::time::Duration::from_secs(10))
-                        .header("Authorization", format!("Bearer {}", token))
-                        .header("X-Device-ID", &device_id)
-                        .header("X-Device-Name", &device_name)
-                        .header("X-Device-OS", &device_os)
-                        .send()
-                        .await;
-
-                    match wf_resp {
-                        Ok(r) if r.status().is_success() => {
-                            let body = r.text().await.unwrap_or_default();
-                            if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body)
-                                && let Some(data) = resp.get("data").and_then(|d| d.as_array())
-                            {
-                                let PullReport {
-                                    pulled,
-                                    kept,
-                                    conflicts,
-                                    rejected,
-                                    failed,
-                                } = apply_pulled(&mur_dir, data, user_id.as_deref())?;
-                                if !quiet && pulled > 0 {
-                                    eprintln!("  ✓ Pulled {} workflow(s) from server.", pulled);
-                                }
-                                if !quiet && !kept.is_empty() {
-                                    eprintln!(
-                                        "  ✎ Kept {} workflow(s) edited here and not uploaded yet: {}",
-                                        kept.len(),
-                                        kept.join(", "),
-                                    );
-                                }
-                                // Said even when quiet: the file in use changed.
-                                for (name, saved) in &conflicts {
-                                    eprintln!(
-                                        "  ⚠ Workflow {name} was edited both here and elsewhere. \
-                                         The server's version is now in use; yours is saved at {}",
-                                        saved.display(),
-                                    );
-                                }
-                                for (name, reason) in failed {
-                                    eprintln!("  ⚠ Workflow {name} was not synced: {reason}");
-                                    held_back.insert(name);
-                                }
-                                // Report rather than write. Silence here would
-                                // reproduce the old failure in a new place: the
-                                // workflow would simply be missing, with no
-                                // more explanation than before.
-                                if !rejected.is_empty() {
-                                    eprintln!(
-                                        "  ⚠ Skipped {} workflow(s) from the server that do not parse:",
-                                        rejected.len(),
-                                    );
-                                    for r in &rejected {
-                                        eprintln!("      {r}");
-                                    }
-                                    eprintln!(
-                                        "    They were not written locally. Fix or remove them server-side \
-                                         (`mur workflow delete <name>`)."
-                                    );
-                                }
-                            }
+                    match crate::cmd::remote_workflows::fetch_all(&client, server_url, &token).await
+                    {
+                        Ok(data) => {
+                            let report = apply_pulled(&mur_dir, &data, user_id.as_deref())?;
+                            report.print(quiet);
+                            held_back.extend(report.not_applied());
                         }
-                        Ok(r) => {
-                            if !quiet {
-                                eprintln!("  ⚠ Workflow pull failed: HTTP {}", r.status());
-                            }
-                        }
+                        // Without the whole list, any local workflow could be
+                        // older than the server's.
                         Err(e) => {
+                            held_back.extend(local_names(&mur_dir)?);
                             if !quiet {
-                                eprintln!("  ⚠ Workflow pull failed: {}", e);
+                                eprintln!(
+                                    "  ⚠ Workflow pull failed, so no workflow is uploaded: {e:#}"
+                                );
                             }
                         }
                     }
