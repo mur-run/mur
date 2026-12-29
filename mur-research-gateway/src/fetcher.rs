@@ -92,61 +92,6 @@ fn would_exceed(current_len: usize, chunk_len: usize, max: usize) -> bool {
     current_len.saturating_add(chunk_len) > max
 }
 
-pub async fn fetch_tier1(
-    url: &str,
-    deny: &[String],
-    timeout: Duration,
-) -> Result<FetchResult, FetchError> {
-    let screened = screen_url_blocking(url, deny)
-        .await
-        .map_err(FetchError::Guard)?;
-    // ADVISORY SSRF enforcement (egress-governance spec): screen_url screens the
-    // IPs resolved AT SCREEN TIME, but reqwest re-resolves the host at connect
-    // time — client.get(screened) does NOT pin to the screened IP — so a
-    // DNS-rebinding window between screen and connect remains open. This is
-    // acceptable per the spec's advisory tier; airtight pin-to-proxy is Phase 3.
-    // TODO(Phase 3): pin the connection to the screened IP via a custom
-    // reqwest::dns::Resolve to close the DNS-rebinding window.
-    let client = build_client(timeout)?;
-    let mut resp = client
-        .get(screened.clone())
-        .send()
-        .await
-        .map_err(|e| FetchError::Http(e.to_string()))?;
-    let status = resp.status().as_u16();
-
-    // Fast-reject on advertised size before reading a single body byte.
-    if let Some(len) = resp.content_length()
-        && len > MAX_BODY_BYTES as u64
-    {
-        return Err(FetchError::TooLarge);
-    }
-
-    // Stream and enforce the cap incrementally: a lying/absent Content-Length
-    // must never let us buffer an unbounded body (resp.text() would OOM here).
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| FetchError::Http(e.to_string()))?
-    {
-        if would_exceed(buf.len(), chunk.len(), MAX_BODY_BYTES) {
-            return Err(FetchError::TooLarge);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-
-    let body = String::from_utf8_lossy(&buf);
-    let title = extract_title(&body);
-    Ok(FetchResult {
-        url: screened.to_string(),
-        status,
-        title,
-        text: html_to_text(&body),
-        tier: 1,
-    })
-}
-
 fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title>")? + 7;
@@ -194,7 +139,8 @@ pub(crate) fn cap_text(text: &str, max_chars: usize) -> String {
 /// Shared tier-1 reqwest client: env-proxy honoring (so the runtime's
 /// `HTTPS_PROXY` reaches it — the G1 path), per-request timeout, a
 /// browser-like UA (some hosts, incl. DDG's html endpoint, 202/deny without
-/// one), and no auto-redirect (each hop is re-screened by the caller).
+/// one), and no auto-redirect: `page` screens and follows each hop itself, and a
+/// search API that redirects is an error.
 fn build_client(timeout: Duration) -> Result<reqwest::Client, FetchError> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -210,7 +156,10 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, FetchError> {
 /// out research, so a keyed provider that errors degrades to the next one and
 /// ultimately to DDG.
 mod brave;
+mod page;
 mod providers;
+
+pub use page::fetch_tier1;
 
 /// Try each configured provider in preference order, falling back to the
 /// keyless DuckDuckGo tier when every one of them fails (or none is set).

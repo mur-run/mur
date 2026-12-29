@@ -27,7 +27,7 @@ pub fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: "fetch".into(),
-            description: "Fetch one URL's readable text. Read-only GET. SSRF-guarded.".into(),
+            description: "Fetch one URL's readable text, following redirects. Fails on error pages, PDFs and other non-text content. Read-only GET. SSRF-guarded.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
