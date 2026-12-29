@@ -25,12 +25,12 @@
 
 use std::collections::HashMap;
 
-use mur_common::hitl::RiskTier;
 use mur_common::hitl::intent::command;
 use mur_common::hitl::label::decision_label;
 use mur_common::hitl::pty_grant::{only_send, sends_only};
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{classify, escalates_after_denial, pty};
+use mur_common::hitl::{HASH_SHOWN, RiskTier};
 use mur_common::pty_session::keys::encode;
 use mur_common::pty_session::terminals::{typed_line, visible};
 use mur_common::redact::{redact_credentials, redact_secrets};
@@ -213,7 +213,7 @@ impl GuardedToolCall {
 
     /// Why `c` asks, when that is a refusal still open, and which one. A
     /// hook's comes first: allowing the others does not end the questions.
-    pub(super) fn refusal_note(&self, task_id: &str, c: &ToolCallResult) -> Option<String> {
+    pub(super) async fn refusal_note(&self, task_id: &str, c: &ToolCallResult) -> Option<String> {
         if !is_send(c) {
             return None;
         }
@@ -227,16 +227,24 @@ impl GuardedToolCall {
             RefusedBy::Rule => (
                 "A safety rule stopped an earlier request",
                 "you start a new conversation, or the rule lets that request through and you \
-                 allow it",
+                 allow it"
+                    .to_owned(),
             ),
             RefusedBy::FailedCheck => (
                 "MUR could not run its safety check on an earlier request",
                 "you start a new conversation, or the check works again and you allow that \
-                 request",
+                 request"
+                    .to_owned(),
             ),
             RefusedBy::Approval => (
                 "An earlier request was not allowed",
-                "you allow that request or start a new conversation",
+                match self.forget_command(shown).await {
+                    Some(forget) => format!(
+                        "you start a new conversation, or run `{forget}` and then allow that \
+                         request. MUR remembers your no and will not ask about it again before that"
+                    ),
+                    None => "you allow that request or start a new conversation".to_owned(),
+                },
             ),
         };
         let count = match open.len() {
@@ -250,11 +258,33 @@ impl GuardedToolCall {
         ))
     }
 
+    /// What makes MUR ask about `r` again, when the decision store would
+    /// answer it with the person's earlier no.
+    async fn forget_command(&self, r: &Refusal) -> Option<String> {
+        let store = self.decision_store.as_ref()?;
+        if store.lookup(&r.key).await != Some(Settled::Deny) {
+            return None;
+        }
+        let hash = r.key.get(..HASH_SHOWN).unwrap_or(&r.key);
+        Some(format!("mur agent hitl {} forget {hash}", self.agent_name))
+    }
+
     /// `c` as a later question names it. The text is the agent's, so it is
     /// masked, then escaped, and only then cut: a cut secret is not recognised.
-    fn quoted(&self, c: &ToolCallResult) -> String {
+    pub(crate) fn quoted(&self, c: &ToolCallResult) -> String {
         let Some(cmd) = command(&c.tool_name, Some(&c.input)) else {
-            return visible(&self.masked(decision_label(&c.tool_name, &c.input)));
+            // The label is cut already, so the fields it reads are masked first.
+            let mut input = c.input.clone();
+            for v in input
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|o| o.values_mut())
+            {
+                if let serde_json::Value::String(s) = v {
+                    *s = self.masked(std::mem::take(s));
+                }
+            }
+            return visible(&decision_label(&c.tool_name, &input));
         };
         let clean = |s: String| {
             let named = self.masked(s);
