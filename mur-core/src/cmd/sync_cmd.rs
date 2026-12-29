@@ -66,12 +66,10 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
     let active_scope = crate::retrieve::skill_candidates::ActiveScope::detect();
 
     for target in &targets {
-        let target_path = cwd.join(&target.file);
-
         // Only write to files that already exist on disk
-        if !target_path.exists() {
+        let Some(target_path) = inject::sync::file_to_sync(&cwd, &target.file) else {
             continue;
-        }
+        };
 
         let top = inject::sync::select_sync_skills(
             candidates.clone(),
@@ -84,8 +82,15 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
             continue;
         }
 
-        let content = generate_sync_content_from_items(&top, &target.format);
-        write_sync_file(&target_path, &content, &target.format)?;
+        let content = generate_sync_content_from_items(&top);
+        // Said even when quiet: it happens once per file.
+        if let Some(saved) = write_sync_file(&target_path, &content, &mur_dir)? {
+            eprintln!(
+                "  {}: the file as it was before this sync is saved at {}",
+                target.file,
+                saved.display()
+            );
+        }
         if !quiet {
             println!(
                 "  {} — wrote {} skills to {}",

@@ -121,6 +121,11 @@ nothing qualifies, the file is left untouched. `--project` widens the match from
 the directory name to also include the detected language and the git remote's
 repo name.
 
+These files stay yours. MUR writes only between its `MUR:START` and `MUR:END`
+markers, and before it first adds them to a file it saves that file in
+`~/.mur/rules-backups/`. It does not write to a file that is a link to somewhere
+outside the project.
+
 With cloud sync on (`sync.method: cloud`), `mur sync` also syncs your workflows
 between devices. An edit you have not uploaded yet is kept and then uploaded. If
 the same workflow was also changed elsewhere, the server's version is used and
