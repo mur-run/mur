@@ -26,8 +26,18 @@ impl ChannelDecisionStore {
         };
         let svc = self.sealing_service()?;
         let (channel_id, _) = self.writable_channel(&svc)?;
+        self.append_trip(&svc, &channel_id, &trip)
+    }
+
+    /// `svc` must be a [`Self::sealing_service`].
+    pub(super) fn append_trip(
+        &self,
+        svc: &ChannelService,
+        channel_id: &str,
+        trip: &HitlReviewerBreakerTripped,
+    ) -> Result<()> {
         svc.append_signed(
-            &channel_id,
+            channel_id,
             &self.identity,
             self.key_version,
             ChannelActor::Agent {
@@ -60,6 +70,8 @@ impl ChannelDecisionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mur_common::agent::HITL_CHANNEL_FILE;
+    use std::path::Path;
     use std::sync::Arc;
 
     #[test]
@@ -77,5 +89,70 @@ mod tests {
             "a new process sees it"
         );
         assert!(!open().reviewer_tripped("b").unwrap());
+    }
+
+    /// Every way the log can be replaced loses whatever trip it held, so the
+    /// new one must read as tripped, for every model.
+    #[test]
+    fn a_replaced_log_reads_as_tripped() {
+        type Damage = fn(&Path, &str);
+        let cases: [(&str, Damage); 4] = [
+            ("trip line deleted", |home, ch| {
+                let log = mur_channel::ChannelStore::new(home)
+                    .events_path(ch)
+                    .unwrap();
+                std::fs::write(log, "").unwrap();
+            }),
+            ("channel deleted", |home, ch| {
+                let log = mur_channel::ChannelStore::new(home)
+                    .events_path(ch)
+                    .unwrap();
+                std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+            }),
+            ("pointer emptied", |home, _| {
+                std::fs::write(home.join("agents/qa").join(HITL_CHANNEL_FILE), "").unwrap();
+            }),
+            ("pointer deleted", |home, _| {
+                std::fs::remove_file(home.join("agents/qa").join(HITL_CHANNEL_FILE)).unwrap();
+            }),
+        ];
+        for (name, damage) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = ChannelDecisionStore::new(
+                tmp.path().to_path_buf(),
+                "qa".into(),
+                Arc::new(mur_common::identity::AgentIdentity::generate()),
+                0,
+            );
+            s.trip_reviewer("a", "", BreakerTrigger::UserUndo, None)
+                .unwrap();
+            let marker = tmp.path().join("agents/qa").join(HITL_CHANNEL_FILE);
+            let ch = std::fs::read_to_string(marker).unwrap();
+            damage(tmp.path(), ch.trim());
+            // An unrelated write is what starts the new log.
+            s.trip_reviewer("unrelated", "", BreakerTrigger::UserUndo, None)
+                .unwrap();
+            assert!(s.reviewer_tripped("a").unwrap(), "{name}");
+            assert!(s.reviewer_tripped("b").unwrap(), "{name}: any model");
+        }
+    }
+
+    /// A new agent key cannot verify the old log, so the log is replaced.
+    #[test]
+    fn a_trip_outlives_a_rekey() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || {
+            let id = Arc::new(mur_common::identity::AgentIdentity::generate());
+            ChannelDecisionStore::new(tmp.path().to_path_buf(), "qa".into(), id, 0)
+        };
+        open()
+            .trip_reviewer("a", "", BreakerTrigger::UserUndo, None)
+            .unwrap();
+        let rekeyed = open();
+        assert!(rekeyed.reviewer_tripped("a").is_err(), "read as tripped");
+        rekeyed
+            .trip_reviewer("unrelated", "", BreakerTrigger::UserUndo, None)
+            .unwrap();
+        assert!(rekeyed.reviewer_tripped("a").unwrap());
     }
 }

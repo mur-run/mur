@@ -112,3 +112,26 @@ fn a_log_someone_else_owns_is_not_written_directly() {
     assert!(out[0].contains("STILL ON"), "{out:?}");
     assert!(!tripped(&home, "a"));
 }
+
+/// Status must not call the reviewer available when a release check would not.
+#[test]
+fn status_reads_a_lost_log_as_tripped() {
+    let home = home_with(&[("h1", REVIEWER_SURFACE, "t1", "a")]);
+    let dir = home.path().join("agents").join(AGENT);
+    let mut p = mur_common::agent::AgentProfile::default_for_tests();
+    p.hitl.reviewer = Some(mur_common::hitl::reviewer::ReviewerConfig {
+        model: Some("a".into()),
+        ..Default::default()
+    });
+    std::fs::write(
+        dir.join("profile.yaml"),
+        serde_yaml_ng::to_string(&p).unwrap(),
+    )
+    .unwrap();
+    let said = status(home.path(), AGENT).unwrap();
+    assert!(said.contains("breaker: not tripped"), "{said}");
+    std::fs::remove_file(dir.join(mur_common::agent::HITL_CHANNEL_FILE)).unwrap();
+    let said = status(home.path(), AGENT).unwrap();
+    assert!(said.contains("breaker: counts as TRIPPED"), "{said}");
+    assert!(said.contains("is missing"), "{said}");
+}

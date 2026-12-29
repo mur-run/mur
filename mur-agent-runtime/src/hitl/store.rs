@@ -7,12 +7,11 @@
 //! A signed revocation note cancels the decisions it covers that are not
 //! newer than it (#1806); see [`super::remembered`] for the full fold.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use mur_channel::ChannelService;
-use mur_common::agent::HITL_CHANNEL_FILE;
 use mur_common::channel::{ChannelActor, EventKind};
 use mur_common::hitl::{HitlResponse, HitlRevocation, RevocationScope};
 use mur_common::identity::AgentIdentity;
@@ -25,6 +24,8 @@ mod shadow_store;
 pub use shadow_store::SHADOW_KEY_PREFIX;
 #[path = "breaker_store.rs"]
 mod breaker_store;
+#[path = "channel_pointer.rs"]
+mod channel_pointer;
 #[path = "release_store.rs"]
 mod release_store;
 pub use release_store::REVIEW_KEY_PREFIX;
@@ -100,13 +101,6 @@ impl ChannelDecisionStore {
             identity,
             key_version,
         }
-    }
-
-    /// The channel decisions live in — created once, then remembered in the
-    /// agent's home. Mirrors `scheduler::schedule_channel`: a marker naming a
-    /// channel that no longer loads is replaced, not treated as an error.
-    fn channel_id(&self, svc: &ChannelService) -> Result<String> {
-        decision_channel(svc, &self.mur_home, &self.agent)
     }
 
     /// The live decisions — the same fold the gate and `hitl/list` read.
@@ -297,15 +291,7 @@ impl ChannelDecisionStore {
             damaged_channel = %channel_id,
             "chat-gate decision log failed its integrity check; starting a new one"
         );
-        let fresh =
-            svc.create_for_agent(&self.agent, mur_channel::service::ChannelOwner::Legacy)?;
-        let marker = self
-            .mur_home
-            .join("agents")
-            .join(&self.agent)
-            .join(HITL_CHANNEL_FILE);
-        std::fs::write(&marker, &fresh.id).context("record the replacement hitl channel id")?;
-        Ok((fresh.id, Some(channel_id)))
+        Ok((self.start_channel(true)?, Some(channel_id)))
     }
 
     /// Append a signed `HitlResponse` and report the result, for callers that
@@ -370,25 +356,11 @@ impl DecisionStore for ChannelDecisionStore {
     }
 }
 
-fn decision_channel(svc: &ChannelService, mur_home: &Path, agent: &str) -> Result<String> {
-    let marker = mur_home.join("agents").join(agent).join(HITL_CHANNEL_FILE);
-    if let Ok(raw) = std::fs::read_to_string(&marker) {
-        let id = raw.trim();
-        if !id.is_empty() && svc.exists(id) {
-            return Ok(id.to_string());
-        }
-    }
-    let ch = svc.create_for_agent(agent, mur_channel::service::ChannelOwner::Legacy)?;
-    if let Some(dir) = marker.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&marker, &ch.id).context("record the hitl channel id")?;
-    Ok(ch.id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mur_common::agent::HITL_CHANNEL_FILE;
+    use std::path::Path;
 
     fn store(home: &Path) -> ChannelDecisionStore {
         ChannelDecisionStore::new(
@@ -586,7 +558,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
         let svc = ChannelService::open(tmp.path()).unwrap();
-        let id = decision_channel(&svc, tmp.path(), "qa").unwrap();
+        let id = s.channel_id(&svc).unwrap();
         svc.append(
             &id,
             ChannelActor::Agent { id: "qa".into() },

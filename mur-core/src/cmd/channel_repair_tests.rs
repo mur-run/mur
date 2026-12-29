@@ -334,6 +334,26 @@ mod gate_b {
         ));
     }
 
+    /// The trip may have been in the log that was moved aside.
+    #[tokio::test]
+    async fn a_repaired_decision_channel_keeps_the_reviewer_off() {
+        let tmp = TempDir::new().unwrap();
+        let s = agent_store(tmp.path());
+        s.record(resp("h0", "a")).await;
+        assert!(!s.reviewer_tripped("m").unwrap());
+        s.trip_reviewer(
+            "m",
+            "",
+            mur_common::hitl::reviewer::breaker::BreakerTrigger::UserUndo,
+            None,
+        )
+        .unwrap();
+        let ch = channel(tmp.path());
+        truncate_last_line(tmp.path(), &ch);
+        repair(tmp.path(), &ch, Confirm::Yes).unwrap();
+        assert!(s.reviewer_tripped("m").unwrap());
+    }
+
     #[tokio::test]
     async fn an_intact_decision_channel_is_a_no_op() {
         let tmp = TempDir::new().unwrap();

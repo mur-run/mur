@@ -241,6 +241,16 @@ fn a_pointer_to_a_missing_log_is_an_error_not_an_empty_list() {
 }
 
 #[test]
+fn a_lost_pointer_is_an_error_not_an_empty_list() {
+    let f = Fixture::new();
+    assert!(read_log(&f.home, AGENT).unwrap().is_none(), "never written");
+    f.answer("h1", true, CLI_SURFACE, "bash: ls");
+    std::fs::remove_file(pointer(&f)).unwrap();
+    let e = read_log(&f.home, AGENT).err().expect("damage");
+    assert!(format!("{e:#}").contains("is missing"), "{e:#}");
+}
+
+#[test]
 fn an_empty_pointer_file_is_an_error_not_an_empty_list() {
     let f = Fixture::new();
     f.shadow("h1", Decision::Allow, Some(1));

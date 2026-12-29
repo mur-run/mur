@@ -253,14 +253,22 @@ pub(super) struct Log {
 }
 
 /// The decision log's channel id from the agent's pointer file. `None` only
-/// when there is no pointer file: the agent has never written a decision. A
-/// pointer that is empty, unreadable or names a log that is not there is
-/// damage, and damage is an error, never an empty list.
-fn pointed_channel(store: &ChannelStore, agent_home: &Path, agent: &str) -> Result<Option<String>> {
-    let path = agent_home.join(HITL_CHANNEL_FILE);
+/// when there is no pointer file and no seal: the agent has never written a
+/// decision. A pointer that is lost, empty, unreadable or names a log that is
+/// not there is damage, and damage is an error, never an empty list.
+fn pointed_channel(store: &ChannelStore, mur_home: &Path, agent: &str) -> Result<Option<String>> {
+    let path = mur_home.join("agents").join(agent).join(HITL_CHANNEL_FILE);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if mur_agent_runtime::hitl::integrity::has_seal(mur_home, agent)? {
+                anyhow::bail!(
+                    "the decision-log pointer for '{agent}' ({}) is missing, but a log was written",
+                    path.display()
+                );
+            }
+            return Ok(None);
+        }
         Err(e) => {
             return Err(e).with_context(|| {
                 format!(
@@ -291,7 +299,7 @@ fn pointed_channel(store: &ChannelStore, agent_home: &Path, agent: &str) -> Resu
 pub(super) fn read_log(mur_home: &Path, agent: &str) -> Result<Option<Log>> {
     let agent_home = mur_home.join("agents").join(agent);
     let store = ChannelStore::new(mur_home);
-    let Some(channel_id) = pointed_channel(&store, &agent_home, agent)? else {
+    let Some(channel_id) = pointed_channel(&store, mur_home, agent)? else {
         return Ok(None);
     };
     let pubkey = AgentIdentity::load_pubkey(&agent_home).with_context(|| {
