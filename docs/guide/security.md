@@ -454,10 +454,10 @@
   you allow what was refused. For an input, that is the same input to the same
   terminal. If the shell fills in part of it (`$(…)`), it is the same command,
   which may type something else the second time. For a destructive command, a yes
-  MUR still remembers counts too. An input you had already allowed still goes in
-  if the agent sent it together with the refused one and ahead of it. MUR forgets
-  a refusal when the agent restarts, and can lose it if you stop the turn or the
-  connection fails before the turn ends.
+  MUR still remembers counts too. Stopping the turn while MUR asks counts as a
+  refusal. An input the agent sent together with the refused one is not typed
+  either, unless you allowed that input itself. MUR forgets a refusal when the
+  agent restarts, which also closes its terminals.
   Allowing further input means trusting the
   agent on that host as that user: MUR does not recognise `DROP TABLE`,
   `find -delete`, a script that deletes files, or a command split over several

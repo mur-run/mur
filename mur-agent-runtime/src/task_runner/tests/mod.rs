@@ -253,6 +253,7 @@ mod originator_demotion;
 mod persisted_masking;
 mod pre_tool_use_gate;
 mod pty_gate;
+mod pty_refusal_turns;
 mod refusal;
 mod refusal_memory;
 mod reviewer_release;
