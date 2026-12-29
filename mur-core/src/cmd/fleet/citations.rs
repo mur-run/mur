@@ -150,7 +150,7 @@ fn listed_sources(text: &str) -> BTreeSet<u32> {
     let mut after_blank = false;
     // `1. …` entries outside a titled list. Prose, a heading or a citation
     // further down shows they were body text, and drops them.
-    let mut untitled = BTreeSet::new();
+    let mut untitled: BTreeSet<u32> = BTreeSet::new();
     let mut entry_untitled = false;
     let mut sources = Sources::Untitled;
     for line in text.lines() {
