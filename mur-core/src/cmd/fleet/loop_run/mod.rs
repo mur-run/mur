@@ -550,9 +550,7 @@ pub fn stop_remedy(stop: LoopStop, fleet: &str) -> Option<String> {
         LoopStop::IterationFailed => format!(
             "every delegated step failed — read the per-step reason: mur fleet status {fleet} (each step now carries the runtime's own error, not `no output`)"
         ),
-        LoopStop::Unsourced => format!(
-            "the report cites numbers it gives no source for — check those claims in the report; allow more tries: loop.max_unsourced_reports in {fleet}'s fleet.yaml"
-        ),
+        LoopStop::Unsourced => guarded_steps::unsourced_remedy(fleet, "numbers"),
         LoopStop::MaxIterations => format!(
             "the {LOOP_ITERATION_CEILING}-iteration safety ceiling — a runaway, not a setting; report it with the run id (mur fleet status {fleet})"
         ),

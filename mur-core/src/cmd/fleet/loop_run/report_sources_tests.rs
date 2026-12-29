@@ -1,7 +1,7 @@
 //! A report whose numbered citations point nowhere must not end the run, and
 //! a run with its own goal must not be planned from an earlier run's trouble.
 
-use super::guarded_steps::gives_up_on_sources;
+use super::guarded_steps::{UnsourcedReports, gives_up_on_sources};
 use super::synth::{Synthesis, compose_report};
 use super::*;
 use crate::executor::dag::TokenUsage;
@@ -170,22 +170,56 @@ fn a_repair_that_lists_no_more_sources_does_not_replace_the_report() {
 }
 
 fn fleet_with_bound(bound: Option<u32>) -> Fleet {
-    let mut fleet: Fleet = serde_yaml_ng::from_str(
-        "name: dr\ngoal: g\nmembers: [w]\nchannel_id: fleet-dr\nloop:\n  trigger: manual\n  done_when: marker:RESEARCH_COMPLETE\n",
-    )
-    .unwrap();
-    fleet.loop_cfg.as_mut().unwrap().max_unsourced_reports = bound;
-    fleet
+    let bound = bound.map_or(String::new(), |n| format!("  max_unsourced_reports: {n}\n"));
+    serde_yaml_ng::from_str(&format!(
+        "name: dr\ngoal: g\nmembers: [w]\nchannel_id: fleet-dr\nloop:\n  trigger: manual\n  done_when: marker:RESEARCH_COMPLETE\n{bound}"
+    ))
+    .unwrap()
 }
 
 /// The iteration at which a run whose every report is `reply` gives up.
 fn gives_up_at(bound: Option<u32>, reply: &str) -> Option<u32> {
     let fleet = fleet_with_bound(bound);
-    let mut seen = 0;
+    let mut reports = UnsourcedReports::default();
     (1..=10).find(|_| {
         let (_, synthesis, _) = synthesize(&[reply, reply], &|| true, &|_| {});
-        gives_up_on_sources(&fleet, &synthesis.missing, &mut seen)
+        gives_up_on_sources(&fleet, &synthesis.missing, &mut reports)
     })
+}
+
+#[test]
+fn giving_up_keeps_the_last_reports_unresolved_citations() {
+    let fleet = fleet_with_bound(Some(2));
+    let mut reports = UnsourcedReports::default();
+    assert!(!gives_up_on_sources(&fleet, &[1, 2], &mut reports));
+    assert!(!gives_up_on_sources(&fleet, &[], &mut reports));
+    assert!(gives_up_on_sources(&fleet, &[2], &mut reports));
+    assert_eq!(reports.missing, [2]);
+}
+
+/// A run the Hub or the daemon started has no terminal, so the stop event is
+/// the only place that can say which citations are unresolved.
+#[test]
+fn the_stop_event_names_the_unresolved_citations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    crate::channel_writer::plant_writer_identity(home);
+    crate::channel_writer::plant_identity_for(home, "w");
+    let fleet = fleet_with_bound(None);
+    let svc = mur_channel::ChannelService::open(home).unwrap();
+    svc.create_for_fleet(
+        &fleet.name,
+        "w",
+        &fleet.members,
+        mur_channel::service::ChannelOwner::Legacy,
+    )
+    .unwrap();
+    let stop = LoopStop::Unsourced;
+    pause::emit_stop_event(&svc, home, &fleet, stop, 2, 0.0, "run-1", &[2, 15]);
+    let ev = svc.load_events(&fleet.channel_id).unwrap().pop().unwrap();
+    let remedy = ev.payload["remedy"].as_str().unwrap();
+    assert!(remedy.contains("[2], [15]"), "{remedy}");
+    assert!(remedy.contains("max_unsourced_reports"), "{remedy}");
 }
 
 /// #3258: a citation check that is wrong every time must not run to the cap.

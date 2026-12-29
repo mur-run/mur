@@ -70,6 +70,7 @@ pub(super) async fn finish_run(
     stop: LoopStop,
     iteration: u32,
     spent: f64,
+    unsourced: &[u32],
 ) {
     // Stamp the terminal state onto the progress file — kept as the last-run
     // record (overwritten by the next run). Best-effort.
@@ -96,7 +97,9 @@ pub(super) async fn finish_run(
     // surface said "finished" for a run that had hit a cap. Signed as the
     // writer like every other event this run wrote; best-effort like the
     // progress file — a stop must never fail because its announcement did.
-    emit_stop_event(svc, mur_home, fleet, stop, iteration, spent, &run_id);
+    emit_stop_event(
+        svc, mur_home, fleet, stop, iteration, spent, &run_id, unsourced,
+    );
     // Stop the beat BEFORE the terminal write so a late tick cannot
     // resurrect `running` (see Heartbeat::stop).
     if let Some(b) = loop_beat {
@@ -310,23 +313,43 @@ pub(super) fn goal_reached(
     }
 }
 
+/// The reports this run wrote that fail only for missing sources.
+#[derive(Default)]
+pub(super) struct UnsourcedReports {
+    /// Counts the whole run, not a streak: each was a paid, complete answer.
+    /// Not checkpointed, so a resume starts it again.
+    seen: u32,
+    /// The citations the last of them gives no source for.
+    pub(super) missing: Vec<u32>,
+}
+
+/// What to do about a run that ended `unsourced`. `cited` names the citations.
+pub(super) fn unsourced_remedy(fleet: &str, cited: &str) -> String {
+    format!(
+        "the report cites {cited} without a source — check those claims in the report; allow more tries: loop.max_unsourced_reports in {fleet}'s fleet.yaml"
+    )
+}
+
 /// Has the run written its last report that fails only for missing sources?
-/// Counts this iteration's in `seen` and, at the bound, names the citations.
-///
-/// `seen` counts the whole run, not a streak: each such report was a paid,
-/// complete answer. It is not checkpointed, so a resume starts it again.
-pub(super) fn gives_up_on_sources(fleet: &Fleet, missing: &[u32], seen: &mut u32) -> bool {
+/// Adds this iteration's to `reports` and, at the bound, names the citations.
+pub(super) fn gives_up_on_sources(
+    fleet: &Fleet,
+    missing: &[u32],
+    reports: &mut UnsourcedReports,
+) -> bool {
     if missing.is_empty() {
         return false;
     }
-    *seen += 1;
+    reports.seen += 1;
+    reports.missing = missing.to_vec();
     let bound = max_unsourced_reports(fleet);
-    if bound == 0 || *seen < bound {
+    if bound == 0 || reports.seen < bound {
         return false;
     }
     println!(
-        "fleet '{}': {seen} report(s) cited sources they never list; keeping the last one. No source for: {}",
+        "fleet '{}': {} report(s) cited sources they never list; keeping the last one. No source for: {}",
         fleet.name,
+        reports.seen,
         crate::cmd::fleet::citations::format_numbers(missing)
     );
     true

@@ -168,7 +168,7 @@ fn a_custom_router_stop_event_is_signed_by_the_writer_and_verifies() {
     )
     .unwrap();
 
-    pause::emit_stop_event(&svc, home, &fleet, LoopStop::Budget, 0, 0.0, "run-1");
+    pause::emit_stop_event(&svc, home, &fleet, LoopStop::Budget, 0, 0.0, "run-1", &[]);
 
     let ev = svc.load_events("fleet-council").unwrap().pop().unwrap();
     assert_eq!(ev.kind, mur_common::channel::EventKind::StateChange);

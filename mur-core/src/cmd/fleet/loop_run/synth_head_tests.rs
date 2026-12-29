@@ -17,6 +17,8 @@ use crate::cmd::channel_integrity::check;
 const MARKER: &str = "RESEARCH_DONE";
 /// A router reply long enough to count as a report (see `synth::DEFAULT_MIN_SYNTHESIS_CHARS`).
 const REPORT: &str = "The report: findings from the workers, summarised with their sources and the limits of the evidence, long enough that the synthesis guard treats it as a real answer and lets the run converge on the marker as it should.";
+/// The same, citing a source it never lists.
+const UNSOURCED_REPORT: &str = "The report: findings from the workers [1], summarised without saying where the number points, long enough that the synthesis guard treats it as a real answer, so that the missing source is the only thing that keeps the run from converging.";
 const FLEET_ROUTER: &str = "orchestrator";
 const MEMBER: &str = "member";
 const CHANNEL: &str = "fleet-dev";
@@ -358,21 +360,12 @@ fn serve(sock: PathBuf, text: &'static str, on_delegate: impl Fn() + Send + 'sta
     });
 }
 
-/// One marker-policy run of a `router: orchestrator` fleet: the member works,
-/// the fleet router synthesises, the run converges. Before the fix the
-/// synthesis line was written but its seal failed, the error was swallowed as
-/// "0 tokens", and the run was billed for the member's turn alone.
+/// The fleet's two agents: a member that reports findings when delegated to,
+/// and a router whose every reply is `report`.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_custom_router_run_bills_its_synthesis_and_ends_intact() {
-    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
-        eprintln!("skipping a_custom_router_run_bills_its_synthesis: set MUR_TEST_SOCKETS=1");
-        return;
-    }
-    let h = Home::new();
-    let home = h.path().to_path_buf();
-    let member = plant_identity_for(&home, MEMBER);
-    let member_home = home.clone();
+fn serve_fleet(home: &Path, report: &'static str) {
+    let member = plant_identity_for(home, MEMBER);
+    let member_home = home.to_path_buf();
     serve(home.join("m.sock"), "findings", move || {
         // A sealed member signs with its own key and never moves the head.
         ChannelService::open(&member_home)
@@ -388,9 +381,25 @@ async fn a_custom_router_run_bills_its_synthesis_and_ends_intact() {
             )
             .unwrap();
     });
-    running_lock(&home, MEMBER, &home.join("m.sock"));
-    serve(home.join("r.sock"), REPORT, || {});
-    running_lock(&home, FLEET_ROUTER, &home.join("r.sock"));
+    running_lock(home, MEMBER, &home.join("m.sock"));
+    serve(home.join("r.sock"), report, || {});
+    running_lock(home, FLEET_ROUTER, &home.join("r.sock"));
+}
+
+/// One marker-policy run of a `router: orchestrator` fleet: the member works,
+/// the fleet router synthesises, the run converges. Before the fix the
+/// synthesis line was written but its seal failed, the error was swallowed as
+/// "0 tokens", and the run was billed for the member's turn alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_custom_router_run_bills_its_synthesis_and_ends_intact() {
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping a_custom_router_run_bills_its_synthesis: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let h = Home::new();
+    let home = h.path().to_path_buf();
+    serve_fleet(&home, REPORT);
 
     let (price_per_1k, _) = fleet_price_per_1k(&home);
     let (stop, iterations, spent) = run_guarded(&home, "dev", None, None, None, None, None, None)
@@ -420,6 +429,41 @@ async fn a_custom_router_run_bills_its_synthesis_and_ends_intact() {
     h.assert_signed_by_the_fleet_router(synthesis);
     h.assert_control_plane_head_on_the_log();
     h.assert_intact();
+}
+
+/// #3258: reports that never list their sources end the run at the bound, not
+/// at a cap, and the channel names the citations.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_that_never_lists_its_sources_stops_at_the_bound() {
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping a_run_that_never_lists_its_sources: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let h = Home::new();
+    let home = h.path().to_path_buf();
+    serve_fleet(&home, UNSOURCED_REPORT);
+    // Only a research run's report has to list its sources.
+    let mut research = fleet(Some(FLEET_ROUTER));
+    research.loop_cfg.as_mut().unwrap().done_when =
+        format!("marker:{}", crate::cmd::fleet::done_policy::RESEARCH_MARKER);
+    crate::cmd::fleet::store::save_fleet(&home, &research).unwrap();
+
+    // The deadline only keeps a loop that misses the bound from hanging.
+    let deadline = Some("30s".to_string());
+    let (stop, iterations, _) = run_guarded(&home, "dev", None, deadline, None, None, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!((stop, iterations), (LoopStop::Unsourced, 2));
+    let events = ChannelService::open(&home)
+        .unwrap()
+        .load_events(CHANNEL)
+        .unwrap();
+    let ended = &events.last().expect("the stop event").payload;
+    assert_eq!(ended["stop_reason"], "unsourced");
+    assert_eq!(ended["to"], "failed");
+    assert!(ended["remedy"].as_str().unwrap().contains("[1]"), "{ended}");
 }
 
 /// #2520: the router's turn is paid for once it returns, whether or not its
@@ -496,25 +540,7 @@ async fn a_loop_iteration_bills_only_metered_turns_at_their_own_rates() {
     .unwrap();
     super::cost_tests::plant_member(&home, MEMBER, "sub");
     super::cost_tests::plant_member(&home, FLEET_ROUTER, "api");
-    let member = plant_identity_for(&home, MEMBER);
-    let member_home = home.clone();
-    serve(home.join("m.sock"), "findings", move || {
-        ChannelService::open(&member_home)
-            .unwrap()
-            .append_signed(
-                CHANNEL,
-                &member,
-                0,
-                ChannelActor::Agent { id: MEMBER.into() },
-                EventKind::Message,
-                serde_json::json!({ "text": "findings" }),
-                None,
-            )
-            .unwrap();
-    });
-    running_lock(&home, MEMBER, &home.join("m.sock"));
-    serve(home.join("r.sock"), REPORT, || {});
-    running_lock(&home, FLEET_ROUTER, &home.join("r.sock"));
+    serve_fleet(&home, REPORT);
 
     let mut envg = mur_common::test_env::EnvGuard::hold();
     envg.unset_var("MUR_FLEET_COST_PER_1K");
