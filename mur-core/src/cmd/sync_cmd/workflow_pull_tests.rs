@@ -25,6 +25,13 @@ impl Device {
     fn edit(&self, content: &str) {
         fs::write(self.path(), content).unwrap();
     }
+    /// Save `content` and mark it as uploaded, as a push does. A push does not
+    /// parse, so unlike `synced` this also works for content a pull rejects.
+    fn uploaded(&self, content: &str) {
+        self.edit(content);
+        let marker = synced_path(&self.0.path().join("workflows"), "demo");
+        fs::write(marker, content_hash(content)).unwrap();
+    }
     fn local(&self) -> String {
         fs::read_to_string(self.path()).unwrap()
     }
@@ -243,6 +250,20 @@ fn only_an_unparseable_entry_of_the_user_holds_back_the_local_one() {
         assert_eq!(r.rejected.len(), 1);
         assert_eq!(r.not_applied().any(|n| n == "demo"), held);
     }
+}
+
+#[test]
+fn an_unparseable_version_synced_from_here_is_reported_until_it_is_edited() {
+    let d = Device::new();
+    d.uploaded("steps: [");
+    let r = d.pull("steps: [");
+    assert_eq!((r.rejected.len(), r.kept.len()), (1, 0));
+    d.edit(&wf("fixed"));
+    let r = d.pull("steps: [");
+    assert_eq!((r.rejected.len(), r.kept.len()), (0, 1));
+    assert_eq!(r.not_applied().count(), 0);
+    assert_eq!(d.local(), wf("fixed"));
+    assert!(d.would_push());
 }
 
 /// `mur workflow delete` also removes the local file, so following such advice

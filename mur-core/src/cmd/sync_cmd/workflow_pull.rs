@@ -210,6 +210,11 @@ pub(super) fn apply_pulled(
         // warns forever from the store, naming a file the user cannot fix and
         // did not create (#803).
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
+            // Last synced from here and edited since, so the edit is the fix.
+            if edited_since_synced(&workflows_dir, &name, content) {
+                report.kept.push(name);
+                continue;
+            }
             // A teammate's entry is a separate one on the server, so it does
             // not hold back the user's own workflow of the same name.
             if user_id.is_none() || is_own(&item) {
@@ -224,6 +229,15 @@ pub(super) fn apply_pulled(
         }
     }
     Ok(report)
+}
+
+/// Whether the server still has the version this device last synced, while the
+/// local file has changed. Uploading that file replaces nothing unseen.
+fn edited_since_synced(workflows_dir: &Path, name: &str, server: &str) -> bool {
+    let synced = std::fs::read_to_string(synced_path(workflows_dir, name));
+    let local = std::fs::read_to_string(workflows_dir.join(format!("{name}.yaml")));
+    matches!((synced, local), (Ok(synced), Ok(local))
+        if synced.trim() == content_hash(server) && local != server)
 }
 
 fn apply_one(

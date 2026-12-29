@@ -19,6 +19,11 @@ fn list(ids: std::ops::Range<usize>, total: usize, yaml: &str) -> ResponseTempla
 /// Sync a device that has one local workflow, `wf-0`, never uploaded. Returns
 /// how many workflows were uploaded.
 async fn uploads(pages: Vec<ResponseTemplate>) -> usize {
+    uploads_after(None, pages).await
+}
+
+/// Like `uploads`, but `wf-0` was edited after `last_synced` was synced.
+async fn uploads_after(last_synced: Option<&str>, pages: Vec<ResponseTemplate>) -> usize {
     let server = MockServer::start().await;
     for (n, reply) in pages.into_iter().enumerate() {
         Mock::given(method("GET"))
@@ -51,6 +56,9 @@ async fn uploads(pages: Vec<ResponseTemplate>) -> usize {
     .unwrap();
     let workflows = home.path().join("workflows");
     std::fs::create_dir_all(&workflows).unwrap();
+    if let Some(content) = last_synced {
+        std::fs::write(workflows.join("wf-0.synced"), content_hash(content)).unwrap();
+    }
     std::fs::write(workflows.join("wf-0.yaml"), "name: wf-0\nsteps: []\n").unwrap();
 
     device_sync(true, DeviceSyncDirection::Both, None)
@@ -81,6 +89,16 @@ async fn nothing_is_uploaded_when_a_later_page_fails() {
 #[tokio::test]
 async fn a_workflow_the_server_holds_unparseable_is_not_uploaded() {
     assert_eq!(uploads(vec![list(0..1, 1, "steps: [")]).await, 0);
+}
+
+/// An upload is not parsed first, so a typo can reach the server. The fix must
+/// be able to follow it, but not replace a version this device never had.
+#[tokio::test]
+async fn a_fix_replaces_only_the_unparseable_version_this_device_synced() {
+    let broken = "steps: [";
+    let server = || vec![list(0..1, 1, broken)];
+    assert_eq!(uploads_after(Some(broken), server()).await, 1);
+    assert_eq!(uploads_after(Some("steps: {"), server()).await, 0);
 }
 
 #[tokio::test]
