@@ -129,9 +129,8 @@ fn required_set_is_never_capped_by_max_in_prompt() {
 /// Plan invariant 2 / §8: the character cap may never silently drop a
 /// Required memory.
 ///
-/// `max_chars` is set absurdly low (1) so that under the old shared-budget
-/// loop every note would hit the `continue` and be counted as dropped.
-/// Required must ignore the cap entirely; BestEffort must still yield.
+/// The room is set absurdly low (1), so that no memory bound by it can fit.
+/// Required must ignore it entirely; BestEffort must not.
 #[test]
 fn required_memory_ignores_the_character_cap_and_best_effort_yields() {
     let skills = vec![
@@ -142,6 +141,7 @@ fn required_memory_ignores_the_character_cap_and_best_effort_yields() {
     let mem = MemoryConfig {
         max_in_prompt: 10,
         max_chars: 1,
+        summary_chars: 0,
         ..MemoryConfig::default()
     };
     let r = inject_layer2(

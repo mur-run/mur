@@ -1,11 +1,10 @@
 //! Built-in `recall` tool: let an agent read its own memories.
 //!
 //! Closes the half of the memory story that injection cannot. Notes reach the
-//! prompt (#1049) but the block is bounded by `memory.max_in_prompt` /
-//! `memory.max_chars`, so an agent with more memories than fit had no way to
-//! see the rest — and the tool whose name matched the job, MCP
-//! `mur_notes_search`, reads the GLOBAL note store and structurally cannot see
-//! an agent's own memories at all.
+//! prompt (#1049) but the block is bounded (`memory:` in config.yaml): an agent
+//! with more memories than fit sees some as a one-line summary and some not at
+//! all. The tool whose name matched the job, MCP `mur_notes_search`, reads the
+//! GLOBAL note store and structurally cannot see an agent's own memories.
 //!
 //! Reads the live [`RuntimeSkills`] snapshot rather than the disk. That is the
 //! point: the snapshot is exactly what the prompt was built from, so `recall`
@@ -51,8 +50,9 @@ impl ToolExecutor for RecallTool {
         ToolDef {
             name: RECALL.into(),
             description: "List what you remember about this user — the durable preferences \
-                and facts you saved with `remember`, plus any shared notes. Use when asked \
-                what you know or remember, or to check before saving something again."
+                and facts you saved with `remember`, plus any shared notes. Use it to read in \
+                full a memory your prompt shows only as a summary, when asked what you know \
+                or remember, or to check before saving something again."
                 .into(),
             input_schema: serde_json::json!({
                 "type": "object",
