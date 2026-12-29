@@ -35,6 +35,7 @@ use mur_channel::ChannelService;
 use mur_channel::service::restart::RestartSigner;
 use mur_common::agent::HITL_CHANNEL_FILE;
 use mur_common::channel::ChannelActor;
+use mur_common::hitl::reviewer::breaker::{BREAKER_PAYLOAD_KEY, HitlReviewerBreakerTripped};
 
 use crate::channel_writer::{CONTROL_PLANE_AGENT, KeySource, WriterKey, writer_key};
 use crate::cmd::channel_integrity::{self, IntegrityReport};
@@ -177,7 +178,7 @@ pub fn repair(mur_home: &Path, channel_id: &str, confirm: Confirm<'_>) -> Result
         if let Some(g) = &gate_b {
             g.drop_head(mur_home, channel_id)?;
         }
-        Ok(serde_json::json!({
+        let mut record = serde_json::json!({
             "type": REPAIR_EVENT_TYPE,
             "text": format!("channel log repaired: {reason}"),
             "repaired_by": crate::human_writer::human_actor(mur_home),
@@ -193,7 +194,14 @@ pub fn repair(mur_home: &Path, channel_id: &str, confirm: Confirm<'_>) -> Result
                 "chain_hash": h.chain_hash,
             })),
             "old_agent_head": old_agent_head,
-        }))
+        });
+        // The log moved aside may have held a reviewer trip. Carried in the
+        // record itself, so the fresh chain never exists without it.
+        if let Some(g) = &gate_b {
+            record[BREAKER_PAYLOAD_KEY] =
+                serde_json::to_value(HitlReviewerBreakerTripped::log_replaced(&g.agent))?;
+        }
+        Ok(record)
     };
     // The check above ran before the lock (and before the prompt). Run it
     // again under the lock: another repair may have finished meanwhile, and

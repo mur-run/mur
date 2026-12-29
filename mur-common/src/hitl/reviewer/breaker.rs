@@ -15,6 +15,9 @@ pub enum BreakerTrigger {
     /// A human denied a call the reviewer would have allowed.
     HumanDeniedWouldAllow,
     ConsecutiveFailures,
+    /// The decision log was replaced. The old one may have held a trip, so
+    /// this applies to every model.
+    LogReplaced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +41,19 @@ impl HitlReviewerBreakerTripped {
         serde_json::from_value(p.get(BREAKER_PAYLOAD_KEY)?.clone()).ok()
     }
 
+    /// The trip a log that replaces an earlier one starts with.
+    pub fn log_replaced(agent: &str) -> Self {
+        Self {
+            agent: agent.into(),
+            reviewer_model: String::new(),
+            session_id: String::new(),
+            trigger: BreakerTrigger::LogReplaced,
+            hitl_id: None,
+        }
+    }
+
     pub fn applies_to(&self, agent: &str, model: &str) -> bool {
-        self.agent == agent && self.reviewer_model == model
+        self.agent == agent
+            && (self.reviewer_model == model || self.trigger == BreakerTrigger::LogReplaced)
     }
 }
