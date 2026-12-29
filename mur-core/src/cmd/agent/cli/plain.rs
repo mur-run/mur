@@ -215,6 +215,11 @@ pub(super) fn run_plain(
                         );
                         (false, AUTO_SURFACE)
                     };
+                    if !allow {
+                        // As in the TUI: the runtime's record of the no is lost
+                        // when this turn ends without being remembered.
+                        super::app::forget_terminal_grants(&mut session_allow.borrow_mut());
+                    }
                     let shown = mur_common::hitl::shown::of_call(hitl);
                     if let Err(e) = crate::a2a_dial::dial_answer(
                         home,
@@ -322,9 +327,10 @@ pub(super) fn run_plain(
                 }
             },
         );
-        let outcome = result
-            .map_err(|e| format!("{e:#}"))
-            .and_then(|task| stream::task_outcome(&task).map(|reply| (task, reply)));
+        let result = result.map_err(|e| format!("{e:#}"));
+        let ended = result.as_ref().ok().and_then(stream::remembered_task_id);
+        let outcome =
+            result.and_then(|task| stream::task_outcome(&task).map(|reply| (task, reply)));
         match outcome {
             Ok((task, (reply, tid))) => {
                 // Fall back to the final reply if the agent didn't stream deltas.
@@ -355,6 +361,9 @@ pub(super) fn run_plain(
                 let cause = mur_common::channel::failure_with_advice(&cause);
                 eprintln!("error: {}", super::scrub::scrub_str(&cause));
                 unanswered += 1;
+                // As in the TUI (#2071). The runtime carries a refusal along
+                // this thread, and `session_allow` outlives the failed turn.
+                context = ended.or(context);
             }
         }
     }

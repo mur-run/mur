@@ -448,6 +448,28 @@ fn a_terminal_row_that_cannot_be_remembered_says_why() {
     assert!(mur_common::hitl::tier_may_be_granted(tier));
 }
 
+/// A no to any call ends what was allowed for a terminal, even when the turn is
+/// cancelled right after and the runtime's own record is left behind.
+#[tokio::test]
+async fn a_no_drops_terminal_grants_and_keeps_the_others() {
+    let mut app = App::test_fixture_unpersisted();
+    let (tx, _rx) = mpsc::channel(8);
+    app.session_tool_allow
+        .insert("pty-session:prod-9f31c2ab".into());
+    app.session_tool_allow.insert("local:ro".into());
+    let ls = pty_send("prod-9f31c2ab", "ls Enter");
+    assert!(!open_gate(&mut app, "bash", ls.clone()));
+
+    assert!(open_gate(
+        &mut app,
+        "bash",
+        pty_send("prod-9f31c2ab", "Up Enter")
+    ));
+    decide_hitl(&mut app, &tx, false);
+    assert!(open_gate(&mut app, "bash", ls));
+    assert!(app.session_tool_allow.contains("local:ro"));
+}
+
 /// A new conversation may be reading something untrusted.
 #[test]
 fn a_new_conversation_drops_terminal_grants_and_keeps_the_others() {

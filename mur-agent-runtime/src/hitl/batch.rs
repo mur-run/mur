@@ -39,6 +39,8 @@ pub struct PendingCall {
     pub static_risk: mur_common::hitl::RiskTier,
     /// What a person answering elsewhere is shown; see `ParkedCall::detail`.
     pub detail: Option<String>,
+    /// Why it asks, when the call does not show it. Covered by `hitl::shown`.
+    pub prompt: Option<&'static str>,
     /// Where the gate put this call for the reviewer (spec §4, shadow-skip
     /// §6.1). Shadow mode reports it on the wire; nothing here acts on it.
     pub reviewer: ReviewerTriage,
@@ -218,12 +220,13 @@ impl BatchGate<'_> {
                     "tool_input": c.tool_input,
                     "action_hash": c.action_hash,
                 }));
-                if let Some(risk) = c.risk
-                    && let Some(obj) = wire.last_mut().and_then(|w| w.as_object_mut())
-                {
-                    obj.insert("risk".into(), serde_json::json!(risk));
-                }
                 if let Some(obj) = wire.last_mut().and_then(|w| w.as_object_mut()) {
+                    if let Some(risk) = c.risk {
+                        obj.insert("risk".into(), serde_json::json!(risk));
+                    }
+                    if let Some(why) = c.prompt {
+                        obj.insert("prompt".into(), serde_json::json!(why));
+                    }
                     match &c.reviewer {
                         ReviewerTriage::Eligible(e) => {
                             obj.insert(REVIEWER_ELIGIBLE_FIELD.into(), serde_json::json!(true));
@@ -274,8 +277,10 @@ impl BatchGate<'_> {
             }
         });
         let mut notification = notification;
-        if let Some(risk) = first.get("risk").cloned() {
-            notification["params"]["risk"] = risk;
+        for k in ["risk", "prompt"] {
+            if let Some(v) = first.get(k) {
+                notification["params"][k] = v.clone();
+            }
         }
         let _ = self.notifier.send(notification).await;
 
@@ -558,6 +563,7 @@ pub fn pending(
         ),
         static_risk: mur_common::hitl::tool_tier::classify(&call.tool_name, Some(&call.input)),
         detail: None,
+        prompt: None,
         reviewer: ReviewerTriage::OutOfScope,
     }
 }
@@ -584,6 +590,7 @@ mod tests {
     fn call(id: &str) -> PendingCall {
         PendingCall {
             detail: None,
+            prompt: None,
             call_id: id.into(),
             step_id: format!("step-{id}"),
             tool_name: "bash".into(),

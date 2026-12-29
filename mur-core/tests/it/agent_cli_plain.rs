@@ -237,8 +237,10 @@ impl Turn {
 /// An agent socket that answers each `message/send` with a finished task
 /// carrying the next entry of `turns`, as a runtime that fell back would,
 /// streaming that turn's deltas first. Anything else gets an error, as in
-/// [`spawn_recorder`].
-fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) {
+/// [`spawn_recorder`]. Returns the turn each message said it continues.
+fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) -> Arc<Mutex<Vec<Option<String>>>> {
+    let continued = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&continued);
     let listener = UnixListener::bind(&sock).expect("bind");
     std::thread::spawn(move || {
         let mut turn = 0usize;
@@ -250,6 +252,8 @@ fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) {
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
                 let resp = if req["method"] == "message/send" && turn < turns.len() {
                     turn += 1;
+                    let parent = req["params"]["context"]["task_id"].as_str();
+                    log.lock().unwrap().push(parent.map(str::to_owned));
                     for text in turns[turn - 1].deltas {
                         let delta = serde_json::json!({
                             "jsonrpc": "2.0",
@@ -265,6 +269,7 @@ fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) {
                             "id": format!("task-{turn}"),
                             "state": "failed",
                             "error": { "message": cause },
+                            "usage": turns[turn - 1].usage,
                         }),
                         None => serde_json::json!({
                             "id": format!("task-{turn}"),
@@ -287,6 +292,7 @@ fn spawn_scripted(sock: PathBuf, turns: Vec<Turn>) {
             }
         }
     });
+    continued
 }
 
 /// Through the real binary: `models.yaml` + the profile's `model_ref` feed
@@ -474,6 +480,41 @@ fn piped_failed_task_exits_nonzero_after_sending_the_rest() {
     // The cut-off reply keeps its own line; the next one starts clean.
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(&lines[..2], ["partial", "reply 2"], "stdout: {stdout}");
+}
+
+/// A refused call fails its turn, and the runtime carries the refusal along
+/// the thread: a message that skipped that turn would leave it behind.
+#[test]
+fn a_message_continues_the_failed_turn_the_runtime_kept() {
+    let tmp = TempDir::new().unwrap();
+    let mur_home = tmp.path().join(".mur");
+    let bin_dir = TempDir::new().unwrap();
+    mur_create(&mur_home, tmp.path(), bin_dir.path());
+    let sock = tmp.path().join("agent.sock");
+    write_running_lock(&mur_home, &sock);
+    let failed = |usage| Turn {
+        deltas: &[],
+        usage,
+        error: Some("the call was denied"),
+    };
+    let continued = spawn_scripted(
+        sock,
+        vec![
+            Turn::plain(usage_of("some-model")),
+            failed(serde_json::json!({ "remembered": true })),
+            // An older runtime drops a failed turn and says nothing.
+            failed(serde_json::Value::Null),
+            Turn::plain(usage_of("some-model")),
+        ],
+    );
+
+    run_plain(&mur_home, tmp.path(), bin_dir.path(), b"a\nb\nc\nd\n");
+    let continued = continued.lock().unwrap();
+    let continued: Vec<_> = continued.iter().map(Option::as_deref).collect();
+    assert_eq!(
+        continued,
+        [None, Some("task-1"), Some("task-2"), Some("task-2")]
+    );
 }
 
 /// #3089: a message held back because the permanent instructions are over

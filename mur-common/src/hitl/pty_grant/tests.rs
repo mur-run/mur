@@ -182,6 +182,9 @@ fn a_command_made_only_of_sends_is_read_as_them() {
         "mur pty list",
         "ls; mur pty send d x",
         "mur pty send d x; mur pty run -- ls",
+        "mur pty send d x; mur pty capture d \"$(rm -rf /srv/x)\"",
+        "mur pty send d x; mur pty capture $x",
+        "mur pty send d x; mur pty stop d --new-flag",
     ] {
         assert!(sends_only(cmd).is_none(), "{cmd}");
     }

@@ -264,24 +264,6 @@ pub(super) fn unclear(text: &str) -> Option<Reason> {
     })
 }
 
-/// `command` with single spaces and without the keywords before it, so
-/// `then make x` is `make x`. A keyword on its own stays.
-pub(super) fn without_keywords(command: &str) -> String {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let start = words.iter().position(|w| !KEYWORDS.contains(w));
-    words[start.unwrap_or(0)..].join(" ")
-}
-
-/// `command` once from each place its program may start, so `env X=1 make x`
-/// is also `make x`.
-pub(super) fn without_prefixes(command: &str) -> Vec<String> {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    program_starts(&words)
-        .into_iter()
-        .map(|i| words[i..].join(" "))
-        .collect()
-}
-
 /// Where in `words` the program may start, behind `X=1` and [`PREFIXES`].
 /// Whether an option takes a value is not known, so both places count.
 fn program_starts<S: AsRef<str>>(words: &[S]) -> Vec<usize> {

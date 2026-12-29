@@ -13,7 +13,15 @@ const IS_NOW: &str = " is now ";
 
 /// The terminals one observer saw being opened, by their current name.
 #[derive(Debug, Clone, Default)]
-pub struct Terminals(HashMap<String, Vec<String>>);
+pub struct Terminals(HashMap<String, Seen>);
+
+#[derive(Debug, Clone)]
+struct Seen {
+    first_name: String,
+    /// The command it was started with, then each input that gave it a new
+    /// name.
+    history: Vec<String>,
+}
 
 impl Terminals {
     /// Learn from a finished `bash` call. Only a call that is exactly one
@@ -26,8 +34,11 @@ impl Terminals {
                 .map(str::trim)
                 .filter(|n| SessionName::parse(n).is_some_and(|n| n.stem() == stem));
             if let Some(full) = full {
-                let line = shell_words::join(&program);
-                self.0.insert(full.to_owned(), vec![line]);
+                // Never replaced: a name is given out once.
+                self.0.entry(full.to_owned()).or_insert_with(|| Seen {
+                    first_name: full.to_owned(),
+                    history: vec![shell_words::join(&program)],
+                });
             }
         } else if let Some(send) = only_send(cmd) {
             let new = output
@@ -36,22 +47,28 @@ impl Terminals {
                 .and_then(|rest| rest.split_whitespace().next())
                 .filter(|n| SessionName::parse(n).is_some());
             if let Some(new) = new
-                && let Some(mut history) = self.0.remove(&send.name)
+                && let Some(mut seen) = self.0.remove(&send.name)
             {
-                history.push(typed_line(&send));
-                self.0.insert(new.to_owned(), history);
+                seen.history.push(typed_line(&send));
+                self.0.insert(new.to_owned(), seen);
             }
         }
     }
 
     /// The command line `name` was started with.
     pub fn started_with(&self, name: &str) -> Option<&str> {
-        self.0.get(name)?.first().map(String::as_str)
+        self.0.get(name)?.history.first().map(String::as_str)
+    }
+
+    /// The name this terminal was started under. It stays the same when the
+    /// terminal gets a new one, and no other terminal has it.
+    pub fn first_name(&self, name: &str) -> Option<&str> {
+        Some(&self.0.get(name)?.first_name)
     }
 
     /// The same, followed by each input that gave the terminal a new name.
     pub fn opened_with(&self, name: &str) -> Option<String> {
-        Some(self.0.get(name)?.join(", then "))
+        Some(self.0.get(name)?.history.join(", then "))
     }
 }
 

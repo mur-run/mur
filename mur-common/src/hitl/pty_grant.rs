@@ -122,13 +122,14 @@ pub fn only_send(cmd: &str) -> Option<Send> {
 }
 
 /// The `send`s of `cmd`, when every other segment only looks at a terminal or
-/// closes it. `None` for anything else, and when there is no `send`.
+/// closes it, with flags MUR knows and no word the shell would change. `None`
+/// for anything else, and when there is no `send`.
 pub fn sends_only(cmd: &str) -> Option<Vec<Send>> {
     let mut out = Vec::new();
     for seg in segments(tokenize(cmd)?) {
         match pty_words(&seg)? {
             (SEND, _) => out.push(send_in(&seg).ok()??),
-            (sub, _) if COMPANIONS.contains(&sub) => {}
+            (sub, args) if COMPANIONS.contains(&sub) && known_flags(args) => {}
             _ => return None,
         }
     }
