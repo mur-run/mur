@@ -27,14 +27,21 @@ struct Fake {
     /// Answers to `load`, then success.
     loads: Mutex<VecDeque<Result<(), LocalMediaError>>>,
     loaded: Mutex<usize>,
-    /// Comments that time out before the model answers in time.
-    slow: Mutex<usize>,
+    /// How the next comments fail (`None`: one that succeeds), then success.
+    failures: Mutex<VecDeque<Option<LocalMediaError>>>,
 }
 
 fn too_slow() -> LocalMediaError {
     LocalMediaError::TimedOut {
         model: "seer".into(),
         secs: 20,
+    }
+}
+
+fn server_gone() -> LocalMediaError {
+    LocalMediaError::Unreachable {
+        server: "http://127.0.0.1:8000".into(),
+        why: "connection refused".into(),
     }
 }
 
@@ -66,10 +73,8 @@ impl World for Fake {
     }
     async fn describe(&self, _: Vec<u8>, prompt: &str) -> Result<String, LocalMediaError> {
         self.prompts.lock().unwrap().push(prompt.to_owned());
-        let mut slow = self.slow.lock().unwrap();
-        if *slow > 0 {
-            *slow -= 1;
-            return Err(too_slow());
+        if let Some(e) = self.failures.lock().unwrap().pop_front().flatten() {
+            return Err(e);
         }
         if let Some(state) = &self.mute_during {
             state.mute();
@@ -137,7 +142,7 @@ async fn a_model_that_does_not_load_is_reported_once_and_the_session_ends() {
 #[tokio::test]
 async fn a_comment_that_times_out_loads_the_model_again() {
     let (state, world) = (started(), Fake::new(&[true, false, true]));
-    *world.slow.lock().unwrap() = 1;
+    *world.failures.lock().unwrap() = [Some(too_slow())].into();
     tick(&state, &world).await.unwrap();
     assert!(tick(&state, &world).await.is_err());
     tick(&state, &world).await.unwrap();
@@ -149,25 +154,49 @@ async fn a_comment_that_times_out_loads_the_model_again() {
 #[tokio::test]
 async fn a_model_that_is_too_slow_even_when_loaded_ends_the_session() {
     let (state, world) = (started(), Fake::new(&[true, false, true, false, true]));
-    *world.slow.lock().unwrap() = usize::MAX;
+    *world.failures.lock().unwrap() = vec![Some(too_slow()); 9].into();
     for _ in 0..12 {
         let _ = tick(&state, &world).await;
     }
     assert!(!state.status().active);
-    assert_eq!(world.prompts.lock().unwrap().len(), MAX_TIMEOUTS as usize);
+    assert_eq!(world.prompts.lock().unwrap().len(), MAX_FAILURES as usize);
     assert_eq!(world.said(), 1);
 }
 
 #[tokio::test]
-async fn a_comment_in_between_forgets_the_earlier_timeouts() {
+async fn a_server_that_stops_ends_the_session_and_says_so() {
     let state = started();
-    let id = state.listening().unwrap().id;
-    for _ in 1..MAX_TIMEOUTS {
-        state.comment_timed_out(id, too_slow());
+    let world = Fake::new(&[true, false, true, false, true, false]);
+    *world.failures.lock().unwrap() = vec![Some(server_gone()); 9].into();
+    for _ in 0..12 {
+        let _ = tick(&state, &world).await;
     }
-    assert!(state.claim(id, Instant::now()));
-    state.comment_timed_out(id, too_slow());
-    assert_eq!(state.listening().unwrap().model, Model::Unloaded);
+    assert!(!state.status().active);
+    assert_eq!(world.prompts.lock().unwrap().len(), MAX_FAILURES as usize);
+    let said = world.said.lock().unwrap();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].1.contains("http://127.0.0.1:8000"), "{said:?}");
+}
+
+#[tokio::test]
+async fn an_answer_nobody_heard_still_forgets_the_earlier_failures() {
+    let state = started();
+    let world = Fake::new(&[true, false, true, false, true, false]);
+    // Two time out, one is dropped because a turn has started, one more times
+    // out. After a timeout one tick loads the model and asks nothing.
+    let slow = || Some(too_slow());
+    *world.failures.lock().unwrap() = [slow(), slow(), None, slow()].into();
+    *world.busy.lock().unwrap() = [false, false, false, false, true].into();
+    for _ in 0..7 {
+        let _ = tick(&state, &world).await;
+    }
+    assert_eq!((world.prompts.lock().unwrap().len(), world.said()), (4, 0));
+    for _ in 0..2 {
+        tick(&state, &world).await.unwrap();
+    }
+    let said = world.said.lock().unwrap();
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].1, "好美的海", "the session goes on");
 }
 
 #[test]

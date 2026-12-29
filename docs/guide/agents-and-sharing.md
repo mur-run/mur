@@ -73,13 +73,15 @@ cut is named rather than silently dropped.
   analyze whole videos with timestamps, and (opt-in) comment on scene changes —
   on a local model that accepts pictures. Choose it with
   `mur model role set media <model>`; until then MUR Hub's built-in model is
-  used. An agent needs `mur agent perm allow-vlc <agent>`
+  used. The pictures stay on your machine; the comments and explanations are
+  part of the conversation, so an agent that uses a cloud model sends that text
+  to it. An agent needs `mur agent perm allow-vlc <agent>`
   before it can control VLC (macOS only for now). Comments appear in the
   conversation where you asked, at least 150 seconds apart by default. The first
   one can take a minute or more, while the model loads. They are in the language you
   chat in. Say "shh" (or 「噓」) to mute. The session ends when the
   agent restarts, after an hour with nothing playing, or when the model does not
-  load or is too slow; it then says so in the conversation.
+  load or fails three times in a row; it then says so in the conversation.
 - **Bridges** — Slack, Telegram, Jira (`@mur implement PROJ-123`), and webhooks.
 
 ## 🎁 Be given away

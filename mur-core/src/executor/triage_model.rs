@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use mur_agent_runtime::llm::local_media::{Ask, LocalMediaModel};
 use mur_common::model::{ModelEntry, ModelRegistry, TRIAGE_ROLE};
 
@@ -58,14 +59,18 @@ impl TriageModel {
                 role.primary
             )
         })?;
-        Self::from_entry(&registry.models[id])
+        Self::from_entry(&registry.models[id]).map_err(|e| format!("{e:#}"))
     }
 
-    pub fn from_entry(entry: &ModelEntry) -> Result<Self, String> {
+    /// Reads the entry's key, so it can block for as long as that takes.
+    /// The error is an [`UnsupportedProvider`] when triage can never use it.
+    ///
+    /// [`UnsupportedProvider`]: crate::conversations::backend::factory::UnsupportedProvider
+    pub fn from_entry(entry: &ModelEntry) -> anyhow::Result<Self> {
         // One backend for exactly this entry: no fallback chain is consulted.
         let cfg = crate::skill_llm::backend_config_from_entry(entry);
         let backend = crate::conversations::backend::factory::build_for_stage(&cfg, TRIAGE_STAGE)
-            .map_err(|e| format!("triage model `{}`: {e:#}", entry.model))?;
+            .with_context(|| format!("triage model `{}`", entry.model))?;
         Ok(Self::Registry {
             backend,
             model: entry.model.clone(),

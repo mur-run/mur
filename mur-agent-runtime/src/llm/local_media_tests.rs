@@ -121,6 +121,43 @@ async fn an_ollama_model_that_runs_elsewhere_or_is_missing_is_refused() {
     assert_eq!(m.check().await, Ok(()));
 }
 
+/// `provider: openai` names the protocol, so an entry can point at Ollama
+/// without saying so.
+#[tokio::test]
+async fn ollama_is_recognised_whatever_the_entry_calls_it() {
+    let version = json!({ "version": "0.9.0" });
+    let remote = json!({ "remote_host": "https://ollama.com:443", "remote_model": "x" });
+    let local = json!({ "capabilities": ["vision"] });
+    let unknown = json!({ "error": "not found" });
+    for (what, (version_status, version), (show_status, shown), refused) in [
+        ("cloud", (200, &version), (200, &remote), true),
+        ("local", (200, &version), (200, &local), false),
+        ("cannot tell", (200, &version), (500, &unknown), true),
+        // Another server may have a version page too, but not `/api/show`.
+        ("version page", (200, &version), (404, &unknown), false),
+        // Some servers answer 200 to every path.
+        ("always 200", (200, &unknown), (200, &unknown), false),
+        ("any other", (404, &unknown), (404, &unknown), false),
+    ] {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/version");
+            then.status(version_status).json_body(version.clone());
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/show")
+                .json_body(json!({ "model": "seer" }));
+            then.status(show_status).json_body(shown.clone());
+        });
+        let m = model(&entry("openai", &server.url("/v1"))).unwrap();
+        assert_eq!(m.check().await.is_err(), refused, "{what}");
+    }
+    let mut named = entry("openai", "http://127.0.0.1:11434/v1");
+    named.model = "gpt-oss:20b-cloud".into();
+    assert!(model(&named).is_err());
+}
+
 #[tokio::test]
 async fn a_server_that_is_down_is_named() {
     // Port 1 is reserved and nothing listens there.

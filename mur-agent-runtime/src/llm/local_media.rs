@@ -132,11 +132,11 @@ impl LocalMediaModel {
             });
         }
         let base = base.trim_end_matches('/');
-        let ollama =
-            (entry.provider == OLLAMA).then(|| base.strip_suffix("/v1").unwrap_or(base).to_owned());
-        if ollama.is_some() && is_ollama_cloud_name(&entry.model) {
+        // Whatever the entry calls the server: see `check`.
+        if is_ollama_cloud_name(&entry.model) {
             return refuse("Ollama runs this model in the cloud");
         }
+        let ollama = (entry.provider == OLLAMA).then(|| server_root(base).to_owned());
         // No proxy and no redirects: a frame must not leave this machine.
         let http = super::llm_client_builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -157,15 +157,14 @@ impl LocalMediaModel {
 
     /// Whether the server answers, and, for Ollama, whether it runs the model
     /// itself. Quick: this never loads the model.
+    ///
+    /// The server is asked whether it is Ollama, because the entry may not say
+    /// so: `provider: openai` names the protocol, and Ollama speaks it too.
     pub async fn check(&self) -> Result<(), LocalMediaError> {
-        let Some(root) = &self.ollama else {
-            // Any answer will do.
-            let url = format!("{}/models", self.base_url);
-            return match self.http.get(url).timeout(CHECK_TIMEOUT).send().await {
-                Ok(_) => Ok(()),
-                Err(e) => Err(self.unreachable(e)),
-            };
-        };
+        let root = server_root(&self.base_url);
+        if self.ollama.is_none() && !self.may_be_ollama(root).await? {
+            return Ok(());
+        }
         let resp = self
             .http
             .post(format!("{root}/api/show"))
@@ -175,6 +174,11 @@ impl LocalMediaModel {
             .await
             .map_err(|e| self.unreachable(e))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if self.ollama.is_none() {
+                // Another server with a version page, or an Ollama without the
+                // model, which then fails by itself.
+                return Ok(());
+            }
             let why = format!("Ollama does not have it. Run `ollama pull {}`", self.model);
             return Err(refused(&self.id, why));
         }
@@ -190,6 +194,24 @@ impl LocalMediaModel {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the server at `root` has Ollama's version page. An error means
+    /// that nothing answers there.
+    async fn may_be_ollama(&self, root: &str) -> Result<bool, LocalMediaError> {
+        let resp = self
+            .http
+            .get(format!("{root}/api/version"))
+            .timeout(CHECK_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| self.unreachable(e))?;
+        // Some servers answer 200 to every path.
+        Ok(resp.status().is_success()
+            && self
+                .reply(resp, None)
+                .await
+                .is_ok_and(|v| v["version"].is_string()))
     }
 
     /// Send a picture and wait for any answer, so that the next one is quick.
@@ -360,6 +382,11 @@ fn endpoint(
         }
         _ => None,
     }
+}
+
+/// `base` without the `/v1` of the OpenAI protocol: where Ollama's own API is.
+fn server_root(base: &str) -> &str {
+    base.strip_suffix("/v1").unwrap_or(base)
 }
 
 /// Whether Ollama reads `name` as a model in its cloud: `x:cloud` or

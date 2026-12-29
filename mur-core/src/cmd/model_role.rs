@@ -6,6 +6,7 @@ use clap::Subcommand;
 use mur_agent_runtime::llm::local_media::{LocalMediaError, LocalMediaModel};
 use mur_common::model::{MEDIA_ROLE, ModelRegistry, RoleEntry, TRIAGE_ROLE};
 
+use crate::conversations::backend::factory::UnsupportedProvider;
 use crate::executor::triage_model::TriageModel;
 
 #[derive(Subcommand, Debug)]
@@ -92,7 +93,8 @@ pub(crate) async fn cmd_role(
 }
 
 /// Save `entry` as `role` in the registry at `path`. A role naming an unknown
-/// model is refused, and so is a `media` model that cannot do that job.
+/// model is refused, and so is a `media` or `triage` model that cannot do that
+/// job.
 /// `ask` = also show the `media` model a picture, which loads it.
 ///
 /// Returns what the user should know although the role was saved.
@@ -127,9 +129,17 @@ pub async fn set_role(
             }
         }
         TRIAGE_ROLE => {
-            // Only a warning: the key may be readable where the fleet runs.
-            if let Err(e) = TriageModel::from_entry(&reg.models[&entry.primary]) {
-                warnings.push(format!("this model cannot be used from here: {e}"));
+            for id in ids(&entry) {
+                let Err(e) = TriageModel::from_entry(&reg.models[id]) else {
+                    continue;
+                };
+                anyhow::ensure!(
+                    !e.is::<UnsupportedProvider>(),
+                    "model `{id}` cannot be used for triage: {:#}",
+                    e.root_cause()
+                );
+                // Only a warning: the key may be readable where the fleet runs.
+                warnings.push(format!("this model cannot be used from here: {e:#}"));
             }
         }
         _ => {}

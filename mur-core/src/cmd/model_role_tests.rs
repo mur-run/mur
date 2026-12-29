@@ -127,3 +127,32 @@ async fn a_triage_model_that_cannot_be_built_here_is_saved_with_a_warning() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(saved(&file, TRIAGE_ROLE).as_deref(), Some("cloud"));
 }
+
+#[tokio::test]
+async fn a_provider_triage_can_never_use_is_refused() {
+    let (_tmp, file) = registry("http://127.0.0.1:1/v1");
+    ModelRegistry::update(&file, |reg| {
+        let mut codex = reg.models["cloud"].clone();
+        codex.provider = "codex".into();
+        reg.models.insert("codex".into(), codex);
+        // This one may have its key where the fleet runs.
+        let mut keyed = reg.models["local"].clone();
+        keyed.secret = Some(mur_common::secret::SecretRef::Env(
+            "MUR_TEST_KEY_THAT_IS_NOT_SET".into(),
+        ));
+        reg.models.insert("keyed".into(), keyed);
+        Ok(())
+    })
+    .unwrap();
+    let e = set_role(&file, TRIAGE_ROLE, role("codex"), true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("codex"), "{e}");
+    assert_eq!(saved(&file, TRIAGE_ROLE), None);
+
+    let warnings = set_role(&file, TRIAGE_ROLE, role("keyed"), true)
+        .await
+        .unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(saved(&file, TRIAGE_ROLE).as_deref(), Some("keyed"));
+}

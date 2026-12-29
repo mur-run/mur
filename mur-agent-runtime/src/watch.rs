@@ -8,7 +8,8 @@
 //!
 //! A model that is not in memory can take a minute to load, much longer than a
 //! comment may take. So a session loads the model first, and again after a
-//! comment that timed out.
+//! comment that timed out. Comments that keep failing end the session, and one
+//! line in the conversation says why.
 //!
 //! The session lives in memory and ends with the process. Comments go to the
 //! conversation that started it. One that would interrupt a turn, or that
@@ -32,9 +33,9 @@ const SCENE_CHANGE_BITS: u32 = 18;
 /// A comment slower than this is about a scene that has passed.
 const COMMENT_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMENT_MAX_TOKENS: u32 = 120;
-/// Comments in a row that may time out before the session ends. More than one,
+/// Comments in a row that may fail before the session ends. More than one,
 /// because the machine may only be busy for a while.
-const MAX_TIMEOUTS: u32 = 3;
+const MAX_FAILURES: u32 = 3;
 /// Longest side of the picture the model gets, in pixels. Enough for one
 /// sentence; 1280 doubles the input and only makes the answer slower.
 const MAX_FRAME_SIDE: u32 = 896;
@@ -98,6 +99,7 @@ fn ended_line(language: &str, why: &LocalMediaError) -> String {
         LocalMediaError::Failed { model, why } => {
             format!("模型「{model}」發生錯誤，可能不支援圖片（{why}）。")
         }
+        LocalMediaError::Frame { why } => format!("無法處理影片畫面（{why}）。"),
         other => other.to_string(),
     };
     format!("陪看已結束：{why}")
@@ -162,8 +164,8 @@ struct Session {
     language: String,
     muted: bool,
     model: Model,
-    /// Comments in a row that timed out.
-    timeouts: u32,
+    /// Comments in a row that the model did not answer.
+    failures: u32,
     last_scene: Option<u64>,
     last_comment: Option<Instant>,
     last_played: Instant,
@@ -201,7 +203,7 @@ impl WatchState {
             language,
             muted: false,
             model: Model::Unloaded,
-            timeouts: 0,
+            failures: 0,
             last_scene: None,
             last_comment: None,
             last_played: Instant::now(),
@@ -270,17 +272,23 @@ impl WatchState {
         });
     }
 
-    /// A comment timed out. The model may have been unloaded, so it is loaded
-    /// again; but one that keeps timing out is too slow for this.
-    fn comment_timed_out(&self, id: u64, why: LocalMediaError) {
+    /// A comment failed. A model that timed out may have been unloaded, so it
+    /// is loaded again; but one that keeps failing, whatever the reason, ends
+    /// the session, so that co-watching does not go quiet without a word.
+    fn comment_failed(&self, id: u64, why: LocalMediaError) {
         self.update(id, |s| {
-            s.timeouts += 1;
-            s.model = if s.timeouts < MAX_TIMEOUTS {
-                Model::Unloaded
-            } else {
-                Model::Broken(why)
-            };
+            s.failures += 1;
+            if s.failures >= MAX_FAILURES {
+                s.model = Model::Broken(why);
+            } else if matches!(why, LocalMediaError::TimedOut { .. }) {
+                s.model = Model::Unloaded;
+            }
         });
+    }
+
+    /// The model answered, whether or not the answer is then said.
+    fn answered(&self, id: u64) {
+        self.update(id, |s| s.failures = 0);
     }
 
     /// End session `id`; false when it was already gone.
@@ -303,7 +311,6 @@ impl WatchState {
     fn claim(&self, id: u64, now: Instant) -> bool {
         match self.lock().1.as_mut() {
             Some(s) if s.id == id && !s.muted => {
-                s.timeouts = 0;
                 s.last_comment = Some(now);
                 true
             }
@@ -400,12 +407,11 @@ async fn tick(state: &WatchState, world: &dyn World) -> Result<(), String> {
         Ok(raw) => raw,
         Err(e) => {
             let why = e.to_string();
-            if matches!(e, LocalMediaError::TimedOut { .. }) {
-                state.comment_timed_out(session.id, e);
-            }
+            state.comment_failed(session.id, e);
             return Err(why);
         }
     };
+    state.answered(session.id);
     let Some(text) = one_short_line(&raw, &session.language) else {
         return Ok(());
     };

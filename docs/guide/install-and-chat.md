@@ -208,6 +208,8 @@ mur model role list
 
 - `media` accepts only a model that runs on this machine, because it is sent what is on your screen. An address on this machine is not enough: a model gateway listens there too and forwards to the cloud. The entry must be a local provider or vendor (Ollama, MLX, LM Studio), or carry `billing: local`. An Ollama model that runs in Ollama's cloud is refused.
 - Before saving, MUR shows the `media` model a red picture and asks for its colour, because a model that cannot see would only fail later. This also loads the model, so it can take a minute. `--no-check` skips this test.
+- If your local server needs an API key, do not keep the key in a file under `~/.mur/secrets/`: screen explanation and video analysis run inside the agent's sandbox, which cannot read that folder.
+- `triage` accepts models of the providers `ollama`, `openai`, `anthropic`, `openrouter`, `gemini` and `claude`. Others, such as `codex`, are refused.
 - While `media` is not set, the video and screen features use MUR Hub's built-in model if the Hub is running it.
 - If an agent cannot reach a model you added after it started, restart the agent: its sandbox opens the ports of the models it knew at start.
 
