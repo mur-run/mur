@@ -428,6 +428,12 @@ mur deep-research              # status panel
 mur deep-research "question"   # preflight (start workers, re-pin gateway) + guarded run
 ```
 
+Rerun `mur deep-research setup` after upgrading MUR: it brings existing workers to
+the current settings and tells you which ones need a restart. Workers read whole
+pages in bounded chunks because the gateway's `fetch` results are exempt from
+compression. `mur agent mcp add --force research-gateway` drops that exemption
+until you rerun `setup`.
+
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 
 ### Search provider keys
