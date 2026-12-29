@@ -217,6 +217,39 @@ async fn over_the_cap_goes_to_the_human() {
     assert!(r.w.runner.releases().get(&id).is_none());
 }
 
+/// A no to the second request counts like a no to the first.
+#[tokio::test]
+async fn a_no_when_asked_again_is_recorded() {
+    let mut r = rig(1).await;
+    let (_, d) = r.released().await;
+    r.run(d).await.expect_err("the human denied it");
+    let ledger = &r.w.runner.denial_ledger;
+    assert!(ledger.reviewer_held("t1"));
+    assert_eq!(ledger.open("t1").len(), 1);
+}
+
+/// So does stopping the turn instead of answering it.
+#[tokio::test]
+async fn a_stop_when_asked_again_is_recorded() {
+    let mut r = rig(1).await;
+    let (_, d) = r.released().await;
+    let call = bash("c1", INSIDE);
+    {
+        let run = r.w.runner.handle_tool_call("t1", &call, Some(d), None);
+        tokio::pin!(run);
+        let wait = std::time::Duration::from_secs(5);
+        tokio::select! {
+            _ = &mut run => panic!("ended before it was stopped"),
+            n = tokio::time::timeout(wait, r.w.rx.recv()) => {
+                assert_eq!(n.expect("asked again").unwrap()["method"], "tool/approval_needed");
+            }
+        }
+    }
+    let ledger = &r.w.runner.denial_ledger;
+    assert!(ledger.reviewer_held("t1"));
+    assert_eq!(ledger.open("t1").len(), 1);
+}
+
 /// Once the turn is over only the turn undo is left, and it skips this file.
 #[tokio::test]
 async fn a_file_the_turn_undo_would_skip_goes_to_the_human() {

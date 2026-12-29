@@ -257,6 +257,7 @@ mod pty_refusal_turns;
 mod refusal;
 mod refusal_memory;
 mod reviewer_release;
+mod reviewer_stop;
 mod reviewer_wire;
 mod session_override;
 mod startup_waiver;

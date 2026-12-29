@@ -12,6 +12,7 @@ use mur_common::hitl::reviewer::{
 };
 use mur_common::hitl::surface::is_human_surface;
 
+use super::unfinished::is_stopped;
 use crate::hitl::HitlDecision;
 use crate::hitl::batch::{EligibleCall, ReviewerTriage};
 
@@ -115,11 +116,13 @@ impl super::GuardedToolCall {
 
     /// Spec §4 rule 5: a deny from a human puts the reviewer off this
     /// conversation until a human approves something. Only a human surface
-    /// counts: a timeout, an auto-refusal or a store answer has no surface
-    /// (or not a human one), so it neither holds nor releases.
+    /// counts, and stopping the turn instead of answering: a timeout, an
+    /// auto-refusal or a store answer has no surface (or not a human one), so
+    /// it neither holds nor releases.
     pub(super) fn arm_reviewer_hold(&self, task_id: &str, out: &HashMap<String, HitlDecision>) {
         let human = |d: &&HitlDecision| d.surface.as_deref().is_some_and(is_human_surface);
-        if out.values().filter(human).any(|d| !d.allow) {
+        let denied = |d: &HitlDecision| is_stopped(d) || (human(&d) && !d.allow);
+        if out.values().any(denied) {
             self.denial_ledger.hold_reviewer(task_id);
         } else if out.values().filter(human).any(|d| d.allow) {
             self.denial_ledger.release_reviewer(task_id);

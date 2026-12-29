@@ -3,6 +3,7 @@
 //! checkpoint is taken, and the signed release row is written. Any failure
 //! voids the release and the call goes to the human as a new request.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use mur_common::hitl::HitlResponse;
@@ -173,7 +174,13 @@ impl GuardedToolCall {
             background_watch: Some(&self.parking),
             reviewer_registry: None,
         };
-        let out = self.ask_parked(task_id, &gate, vec![p]).await;
+        // The gate of the response has returned, so this request records its
+        // own answer, or that the turn was stopped on it. Nothing raised the
+        // call: a raised one is never released.
+        let (calls, tiers) = (std::slice::from_ref(call), HashMap::new());
+        let ask = self.ask_parked(task_id, &gate, vec![p]);
+        let out = self.or_record(task_id, calls, &tiers, &tiers, ask).await;
+        self.arm_denial_escalation(task_id, calls, &tiers, &tiers, &out);
         self.arm_reviewer_hold(task_id, &out);
         out.into_values()
             .next()

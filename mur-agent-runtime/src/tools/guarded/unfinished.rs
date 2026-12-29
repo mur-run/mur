@@ -15,6 +15,10 @@ use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
 use crate::llm::ToolCallResult;
 
+/// Marks a call the turn was stopped on. It names no surface, because nobody
+/// answered on one, and still counts as a person's no.
+const STOPPED: &str = "stopped_before_answer";
+
 type Tiers = HashMap<String, RiskTier>;
 /// call id → what the person said so far.
 type Asked = Arc<Mutex<HashMap<String, HitlDecision>>>;
@@ -125,6 +129,10 @@ fn stopped() -> HitlDecision {
         reason: Some("the turn was stopped before this was answered".into()),
         surface: None,
         awaiting_human: false,
-        refusal_code: None,
+        refusal_code: Some(STOPPED),
     }
+}
+
+pub(super) fn is_stopped(d: &HitlDecision) -> bool {
+    d.refusal_code == Some(STOPPED)
 }
