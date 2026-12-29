@@ -709,6 +709,8 @@ impl RecordHook {
         if !self.is_replayable() || !coverage::may_be_half_done(req, &reply_text(resp)) {
             return;
         }
+        // The intent described this action, not the next one.
+        self.pending_intent = None;
         add_unfinished_note(resp);
         let tool = req.tool_name().unwrap_or("");
         if let Err(unsaved) = self.mark_missing(tool, &Reject::Unfinished) {

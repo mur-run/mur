@@ -19,19 +19,27 @@ const WAIT_FOR: &str = "browser_wait_for";
 /// field, which replaces it.
 const SLOWLY_ARG: &str = "slowly";
 
-/// What @playwright/mcp 0.0.82 answers when a tool stopped before it touched
-/// the page: bad arguments, no such tool or target, a dialog in the way (or
-/// none to answer), or a target that cannot hold text. A timeout is not in the
-/// list, even one during the fill: the text may be in by then.
-const NOTHING_DONE: [&str; 7] = [
-    "Invalid arguments for tool ",
+// What @playwright/mcp 0.0.82 answers when a tool stopped before it touched the
+// page. A timeout is not here, even one during the fill: the text may be in.
+
+/// How the reply starts when the tool never ran: bad arguments, no such tool,
+/// a dialog in the way, or none to answer.
+const NEVER_RAN: [&str; 4] = [
+    "### Error\nInvalid arguments for tool \"",
     "### Error\nTool \"",
+    "### Error\nError: Tool \"",
+    "### Error\nError: The tool \"",
+];
+/// The tool looked for its target first and did not find it.
+const NO_TARGET: [&str; 2] = [
     "does not match any elements.",
     "not found in the current page snapshot.",
-    "does not handle the modal state.",
-    "can only be used when there is related modal state present.",
-    "Error: Element is not an <input>",
 ];
+const TARGET_ARGS: [&str; 3] = ["target", "startTarget", "endTarget"];
+/// The target cannot hold text.
+const NOT_A_FIELD: &str = "Error: Element is not an <input>";
+/// What follows can quote the typed text or the page.
+const CALL_LOG: &str = "Call log:";
 
 /// Tools that leave the page as it was, or that replay does not need:
 /// `browser_close`, because the next `goto` opens a page again.
@@ -138,7 +146,21 @@ pub(super) fn may_be_half_done(req: &Request, error: &str) -> bool {
         Some(_) => false,
         None => matches!(of_unrecorded(req), Coverage::Gap(_)),
     };
-    has_parts && !NOTHING_DONE.iter().any(|known| error.contains(known))
+    has_parts && !did_nothing(req, error)
+}
+
+/// Whether `error` proves that `req` left the page alone. A script can fail
+/// with any of these texts after it clicked something, so what is said about a
+/// target counts only for a tool that takes one.
+fn did_nothing(req: &Request, error: &str) -> bool {
+    let is_fill = RecordHook::action_for(req) == Some(Action::Fill);
+    let has_target = req
+        .tool_args()
+        .is_some_and(|args| TARGET_ARGS.iter().any(|name| args.get(name).is_some()));
+    let message = error.split(CALL_LOG).next().unwrap_or(error);
+    NEVER_RAN.iter().any(|start| error.starts_with(start))
+        || (is_fill || has_target) && NO_TARGET.iter().any(|known| message.contains(known))
+        || is_fill && message.contains(NOT_A_FIELD)
 }
 
 /// Whether typing ends with Enter (`browser_type` with `submit`).

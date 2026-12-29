@@ -249,7 +249,8 @@ fn a_tool_that_failed_halfway_marks_the_run() {
     }
     for error in [BAD_ARGS, NO_TOOL, NO_MATCH, OLD_REF] {
         let mut hook = recording(Mode::Test);
-        let reply = failed(&mut hook, "browser_drag", serde_json::json!({}), error);
+        let args = serde_json::json!({"startTarget": "#a", "endTarget": "#b"});
+        let reply = failed(&mut hook, "browser_drag", args, error);
         assert_eq!(reply, error);
         assert!(hook.run().missing.is_empty(), "{error}");
     }
@@ -258,6 +259,30 @@ fn a_tool_that_failed_halfway_marks_the_run() {
     let args = serde_json::json!({"text": "x"});
     failed(&mut hook, "browser_wait_for", args, ENTER_TIMED_OUT);
     assert!(hook.run().missing.is_empty());
+}
+
+/// The script clicked, and then its own fill failed with an error that means
+/// "nothing happened" when `browser_type` gives it.
+#[test]
+fn a_script_error_does_not_prove_that_nothing_happened() {
+    for error in [FILL_FAILED, NO_MATCH, OLD_REF] {
+        let mut hook = recording(Mode::Test);
+        hook.pending_intent = Some("add to the cart".into());
+        let args = serde_json::json!({"code": "async page => {}"});
+        failed(&mut hook, "browser_run_code_unsafe", args, error);
+        assert_eq!(hook.run().missing.len(), 1, "{error}");
+        assert!(hook.pending_intent.is_none(), "it was for this action");
+    }
+}
+
+/// The call log quotes what was typed.
+#[test]
+fn typed_text_in_the_call_log_proves_nothing() {
+    let quoted = FILL_TIMED_OUT.replace("fill(\"x\")", "fill(\"it does not match any elements.\")");
+    let mut hook = recording(Mode::Test);
+    let args = serde_json::json!({"element": "x", "text": "x", "submit": true});
+    failed(&mut hook, "browser_type", args, &quoted);
+    assert_eq!(hook.run().missing.len(), 1);
 }
 
 /// Such a reply has no content to add the note to.
