@@ -17,6 +17,26 @@ pub struct AuthTokens {
     pub user_id: Option<String>,
 }
 
+impl AuthTokens {
+    /// The signed-in user. A login saved before `user_id` was stored still
+    /// names the user in its access token.
+    ///
+    /// The token's signature is not checked: use this to tell one's own data
+    /// from a teammate's, never to grant access.
+    pub fn account_id(&self) -> Option<String> {
+        use base64::Engine;
+        if let Some(id) = self.user_id.as_ref().filter(|id| !id.is_empty()) {
+            return Some(id.clone());
+        }
+        let payload = self.access_token.split('.').nth(1)?;
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .ok()?;
+        let claims: serde_json::Value = serde_json::from_slice(&json).ok()?;
+        claims["user_id"].as_str().map(str::to_string)
+    }
+}
+
 /// Response from POST /api/v1/core/auth/device/code
 #[derive(Debug, Deserialize)]
 pub struct DeviceCodeResponse {
@@ -450,5 +470,26 @@ mod tests {
         let json = serde_json::to_string(&tokens).unwrap();
         let parsed: AuthTokens = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.user_id, None);
+    }
+
+    #[test]
+    fn account_id_falls_back_to_the_access_token() {
+        use base64::Engine;
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"user_id":"from-token"}"#);
+        let tokens = |access: &str, user_id: Option<&str>| AuthTokens {
+            access_token: access.into(),
+            refresh_token: "r".into(),
+            token_type: "Bearer".into(),
+            expires_in: 3600,
+            user_id: user_id.map(Into::into),
+        };
+        let jwt = format!("h.{payload}.s");
+        let id = |access: &str, user_id| tokens(access, user_id).account_id();
+        assert_eq!(id(&jwt, Some("saved")).as_deref(), Some("saved"));
+        assert_eq!(id(&jwt, None).as_deref(), Some("from-token"));
+        assert_eq!(id(&jwt, Some("")).as_deref(), Some("from-token"));
+        assert_eq!(id("mur_apikey", None), None);
+        assert_eq!(id("a.%%.b", None), None);
     }
 }

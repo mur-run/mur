@@ -213,3 +213,24 @@ fn one_unreadable_workflow_does_not_stop_the_rest_or_hide_a_conflict() {
     assert_eq!(r.failed.len(), 1);
     assert_eq!(r.failed[0].0, "broken");
 }
+
+/// Without the account, the more recent entry could be a teammate's.
+#[test]
+fn a_name_several_people_use_is_left_alone_when_the_account_is_unknown() {
+    let own = serde_json::json!({"name": "demo", "user_id": "me", "yaml_content": wf("v2")});
+    let team = serde_json::json!({"name": "demo", "user_id": "you", "yaml_content": wf("theirs")});
+    let d = Device::synced(&wf("v1"));
+    d.edit(&wf("mine"));
+    let r = apply_pulled(d.0.path(), &[team, own], None).unwrap();
+    assert_eq!(d.local(), wf("mine"));
+    assert_eq!(r.pulled, 0);
+    assert_eq!(r.not_applied().collect::<Vec<_>>(), ["demo"]);
+}
+
+#[test]
+fn local_names_lists_workflows_only() {
+    let d = Device::synced(&wf("v1"));
+    assert_eq!(local_names(d.0.path()).unwrap(), ["demo"]);
+    let empty = tempfile::tempdir().unwrap();
+    assert!(local_names(empty.path()).unwrap().is_empty());
+}

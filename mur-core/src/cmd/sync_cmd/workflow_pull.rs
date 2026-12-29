@@ -26,6 +26,83 @@ pub(super) struct PullReport {
     /// Could not be read, saved or written here: name and reason. The push
     /// must skip these, or it could replace a newer version on the server.
     pub failed: Vec<(String, String)>,
+    /// Used by several people, with no way to tell which one is the user's
+    /// own: left alone. The push must skip these too.
+    pub ambiguous: Vec<String>,
+}
+
+impl PullReport {
+    /// Names the push must not upload.
+    pub fn not_applied(&self) -> impl Iterator<Item = String> + '_ {
+        let failed = self.failed.iter().map(|(name, _)| name);
+        failed.chain(&self.ambiguous).cloned()
+    }
+
+    /// `quiet` hides what needs no action now.
+    pub fn print(&self, quiet: bool) {
+        if !quiet && self.pulled > 0 {
+            eprintln!("  ✓ Pulled {} workflow(s) from server.", self.pulled);
+        }
+        if !quiet && !self.kept.is_empty() {
+            eprintln!(
+                "  ✎ Kept {} workflow(s) edited here and not uploaded yet: {}",
+                self.kept.len(),
+                self.kept.join(", "),
+            );
+        }
+        // Said even when quiet: the file in use changed.
+        for (name, saved) in &self.conflicts {
+            eprintln!(
+                "  ⚠ Workflow {name} was edited both here and elsewhere. \
+                 The server's version is now in use; yours is saved at {}",
+                saved.display(),
+            );
+        }
+        for (name, reason) in &self.failed {
+            eprintln!("  ⚠ Workflow {name} was not synced: {reason}");
+        }
+        if !quiet && !self.ambiguous.is_empty() {
+            eprintln!(
+                "  ⚠ Not synced, because several people use the same name: {}. \
+                 Run `mur auth login` again so MUR can tell which one is yours.",
+                self.ambiguous.join(", "),
+            );
+        }
+        // Report rather than write. Silence here would reproduce the old
+        // failure in a new place: the workflow would simply be missing, with
+        // no more explanation than before.
+        if !self.rejected.is_empty() {
+            eprintln!(
+                "  ⚠ Skipped {} workflow(s) from the server that do not parse:",
+                self.rejected.len(),
+            );
+            for r in &self.rejected {
+                eprintln!("      {r}");
+            }
+            eprintln!(
+                "    They were not written locally. Fix or remove them server-side \
+                 (`mur workflow delete <name>`)."
+            );
+        }
+    }
+}
+
+/// Every workflow on this device, by name.
+pub(super) fn local_names(mur_dir: &Path) -> Result<Vec<String>> {
+    let dir = mur_dir.join("workflows");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "yaml")
+            && let Some(stem) = path.file_stem()
+        {
+            names.push(stem.to_string_lossy().into_owned());
+        }
+    }
+    Ok(names)
 }
 
 pub(super) fn content_hash(content: &str) -> String {
@@ -36,11 +113,12 @@ pub(super) fn synced_path(workflows_dir: &Path, name: &str) -> PathBuf {
     workflows_dir.join(format!("{name}.synced"))
 }
 
-/// Apply the `data` array of `GET /api/v1/workflows`.
+/// Apply every entry of `GET /api/v1/workflows`.
 ///
 /// The list also holds workflows that teammates shared, so a name can occur
 /// twice while there is one local file for it. The entry of `user_id` wins;
-/// otherwise the first one, which is the most recently updated.
+/// otherwise the first one, which is the most recently updated. Without a
+/// `user_id`, a name that several people use is skipped.
 pub(super) fn apply_pulled(
     mur_dir: &Path,
     data: &[serde_json::Value],
@@ -54,12 +132,20 @@ pub(super) fn apply_pulled(
     };
     let (own, shared): (Vec<_>, Vec<_>) = data.iter().partition(is_own);
     let mut seen = std::collections::HashSet::new();
+    let owners = |name: &str| {
+        data.iter()
+            .filter(|i| i.get("name").and_then(|v| v.as_str()) == Some(name))
+            .map(|i| i.get("user_id").and_then(|v| v.as_str()))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
     for item in own.into_iter().chain(shared) {
         let field = |key: &str| item.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         let (name, content) = (field("name"), field("yaml_content"));
         if name.is_empty() || content.is_empty() {
             continue;
         }
+        let ambiguous = user_id.is_none() && owners(name) > 1;
         // Sanitize name to prevent path traversal
         let name = name.replace(['/', '\\', '~'], "_");
         if name.contains("..") || name.starts_with('-') {
@@ -72,6 +158,10 @@ pub(super) fn apply_pulled(
             continue;
         }
         if !seen.insert(name.clone()) {
+            continue;
+        }
+        if ambiguous {
+            report.ambiguous.push(name);
             continue;
         }
         // Parse before writing. The name and path checks above stop a

@@ -98,6 +98,7 @@ pub mod skill_registry;
 pub mod ssh_hint;
 // wired by Task A2 CLI (mur skill registry-index)
 pub mod identity;
+pub(crate) mod remote_workflows;
 pub mod shared;
 #[allow(dead_code)]
 pub mod skill_registry_index;
