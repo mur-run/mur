@@ -21,7 +21,7 @@ pub(super) fn estimated_tokens(history: &[crate::llm::RichMessage]) -> u64 {
     let chars: usize = history
         .iter()
         .map(|m| match m {
-            M::Text { content, .. } => content.len(),
+            M::Text { content, .. } | M::TurnContext { content } => content.len(),
             M::ImageText { text, .. } => text.len(),
             M::ToolUse { text, .. } => text.as_ref().map_or(0, String::len),
             M::ToolResults { results } => results.iter().map(|r| r.content.len()).sum(),
@@ -108,7 +108,9 @@ pub(super) fn trim_for_send(
     prior
 }
 
-/// Build one turn's LLM message list: `[system?, pinned?, prior…, current]`.
+/// Build one turn's LLM message list:
+/// `[system?, pinned?, prior…, turn_context?, current]`.
+/// `turn_context` goes after everything the next turn replays unchanged.
 /// `pinned` is a separate argument, never part of `prior`, so nothing that
 /// trims or stores history can touch it (spec §4.2). `prior` arrives already
 /// fetched and trimmed by the caller. With no system prompt, no
@@ -117,10 +119,11 @@ pub(super) fn seed_history(
     system: String,
     pinned: Option<String>,
     prior: Vec<crate::llm::RichMessage>,
+    turn_context: Option<String>,
     input: &Message,
 ) -> Vec<crate::llm::RichMessage> {
     use crate::llm::RichMessage as M;
-    let mut h = Vec::with_capacity(prior.len() + 3);
+    let mut h = Vec::with_capacity(prior.len() + 4);
     if !system.is_empty() {
         h.push(M::Text {
             role: "system".into(),
@@ -134,6 +137,9 @@ pub(super) fn seed_history(
         });
     }
     h.extend(prior);
+    if let Some(content) = turn_context {
+        h.push(M::TurnContext { content });
+    }
     h.push(user_message(input));
     h
 }

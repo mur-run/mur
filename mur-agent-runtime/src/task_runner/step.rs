@@ -19,12 +19,17 @@ impl TaskRunner {
     ) -> Result<Message, TaskError> {
         let prompt = text_of(input);
 
-        let (mut system, fired) =
-            self.assemble_system_prompt(Some(task_id), &prompt, active_fleet, active_team);
-        if let Some(path) = output_artifact_path {
-            let rule = ARTIFACT_RULE.replace("{path}", &path.to_string_lossy());
-            system.push_str(&rule);
-        }
+        let super::system_prompt::AssembledPrompt {
+            system,
+            turn_context,
+            fired,
+        } = self.assemble_system_prompt(
+            Some(task_id),
+            &prompt,
+            active_fleet,
+            active_team,
+            output_artifact_path,
+        );
 
         // Apply hook chain on_prompt_submit if wired.
         if self.hook_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -42,7 +47,7 @@ impl TaskRunner {
         // Seed with prior conversation threaded via `context.task_id` so the
         // model has multi-turn memory (was: system + this message only).
         let (pinned, prior) = self.pinned_and_prior(task_id, context_task_id, channel_prior);
-        let mut messages = seed_history(system, pinned, prior, input);
+        let mut messages = seed_history(system, pinned, prior, turn_context, input);
         // #2175: this turn's untrusted wrappers, just before its message.
         if let Some(m) = self.take_untrusted_message(task_id) {
             messages.insert(messages.len() - 1, m);

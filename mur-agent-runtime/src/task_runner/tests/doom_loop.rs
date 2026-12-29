@@ -596,7 +596,8 @@ async fn graceful_exit_sanitizes_dangling_tool_use() {
             }
             RichMessage::Text { .. }
             | RichMessage::ImageText { .. }
-            | RichMessage::TurnLedger { .. } => {}
+            | RichMessage::TurnLedger { .. }
+            | RichMessage::TurnContext { .. } => {}
         }
     }
     assert!(!use_ids.is_empty(), "expected at least one tool_use");

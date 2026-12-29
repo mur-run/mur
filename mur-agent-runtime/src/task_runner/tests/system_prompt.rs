@@ -31,7 +31,9 @@ fn saved_memory_reaches_the_system_prompt() {
         .with_system_prompt(Some("BASE PROMPT".into()))
         .with_skills(Arc::new(RuntimeSkills::build(vec![note])));
 
-    let (sys, _fired) = runner.assemble_system_prompt(None, "hello", None, None);
+    let sys = runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .system;
     assert!(
         sys.contains("ALWAYS-REPLY-IN-ZH-TW"),
         "the saved memory must reach the model's system prompt; got:\n{sys}"
@@ -42,10 +44,10 @@ fn saved_memory_reaches_the_system_prompt() {
     );
 }
 
-/// The path lives in the system prompt, read from the runtime's own
+/// The path is restated in each turn's context, read from the runtime's own
 /// session cwd — so it survives any amount of history trimming.
 #[tokio::test]
-async fn working_directory_reaches_the_system_prompt_every_turn() {
+async fn working_directory_reaches_the_turn_context_every_turn() {
     let tmp = tempfile::tempdir().unwrap();
     let root = mur_track::turn::canonicalize(tmp.path()).unwrap();
     // The project differs from the home, so the path can only reach the
@@ -66,7 +68,10 @@ async fn working_directory_reaches_the_system_prompt_every_turn() {
         let _ = runner.run_sync(spec).await;
         ctx = Some(id);
     }
-    let (sys, _) = runner.assemble_system_prompt(ctx.as_deref(), "hello", None, None);
+    let sys = runner
+        .assemble_system_prompt(ctx.as_deref(), "hello", None, None, None)
+        .turn_context
+        .unwrap_or_default();
     assert!(sys.contains("## Working directory"), "{sys}");
     assert!(
         sys.contains(&project.to_string_lossy().into_owned()),
@@ -174,19 +179,19 @@ fn prompt_with_project_agents_md() -> String {
             vec![grant],
         )
         .with_project_instructions(gate);
-    runner.assemble_system_prompt(None, "hello", None, None).0
+    runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .system
 }
 
-/// The system prompt names the pinned block right after the path it
-/// describes, and carries no `## Project instructions` heading (§3.3, §7.3).
+/// The system prompt names the pinned block, and carries no `## Project instructions` heading (§3.3, §7.3).
 #[test]
 fn system_prompt_names_the_pinned_block() {
     let sys = prompt_with_project_agents_md();
-    let wd = sys.find("## Working directory").expect("cwd line");
-    let rule = sys
-        .find("The first user message may begin with a `<project_instructions>` block.")
-        .expect("rule paragraph");
-    assert!(wd < rule, "the rule follows the working directory:\n{sys}");
+    assert!(
+        sys.contains("The first user message may begin with a `<project_instructions>` block."),
+        "{sys}"
+    );
     assert!(sys.contains("Precedence, highest first:"), "{sys}");
     assert!(!sys.contains("## Project instructions"), "{sys}");
 }
@@ -384,7 +389,9 @@ async fn render_is_called_once_per_turn_not_per_step() {
 #[test]
 fn no_session_cwd_means_no_project_instructions_rule() {
     let runner = TaskRunner::new_stub_echo().with_system_prompt(Some("BASE".into()));
-    let (sys, _) = runner.assemble_system_prompt(None, "hello", None, None);
+    let sys = runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .system;
     assert!(!sys.contains("<project_instructions>"), "{sys}");
     assert!(!sys.contains("Precedence, highest first:"), "{sys}");
 }
@@ -392,7 +399,10 @@ fn no_session_cwd_means_no_project_instructions_rule() {
 #[test]
 fn no_session_cwd_means_no_working_directory_line() {
     let runner = TaskRunner::new_stub_echo().with_system_prompt(Some("BASE".into()));
-    let (sys, _) = runner.assemble_system_prompt(None, "hello", None, None);
+    let sys = runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .turn_context
+        .unwrap_or_default();
     assert!(!sys.contains("## Working directory"));
 }
 
@@ -405,7 +415,9 @@ fn secret_names_reach_the_system_prompt_and_values_do_not() {
     let runner = TaskRunner::new_stub_echo()
         .with_system_prompt(Some("BASE PROMPT".into()))
         .with_secrets(vault);
-    let (sys, _) = runner.assemble_system_prompt(None, "hello", None, None);
+    let sys = runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .system;
     assert!(sys.contains("$GITEA_TOKEN"), "{sys}");
     assert!(!sys.contains("d8b04a3c"), "{sys}");
 }
@@ -431,7 +443,9 @@ fn tool_output_is_masked_before_it_becomes_a_result() {
 #[test]
 fn assemble_system_prompt_appends_output_locations_rule() {
     let runner = TaskRunner::new_stub_echo().with_system_prompt(Some("BASE PROMPT".into()));
-    let (sys, _fired) = runner.assemble_system_prompt(None, "hello", None, None);
+    let sys = runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .system;
     assert!(
         sys.starts_with("BASE PROMPT"),
         "keeps the agent's own prompt first"
@@ -533,7 +547,9 @@ fn scratch_line_follows_artifacts_bullet_only_when_granted() {
 #[test]
 fn runner_scratch_dir_reaches_the_system_prompt() {
     let runner = TaskRunner::new_stub_echo().with_scratch_dir(Some("/x/tmp/a".into()));
-    let (sys, _) = runner.assemble_system_prompt(None, "hi", None, None);
+    let sys = runner
+        .assemble_system_prompt(None, "hi", None, None, None)
+        .system;
     assert!(sys.contains("go in `/x/tmp/a`"));
 }
 
@@ -674,13 +690,16 @@ mod refused_cwd {
     /// The model must know too, or it hunts for the project on its own —
     /// which is exactly what happened in the field.
     #[tokio::test]
-    async fn refused_cwd_reaches_the_system_prompt_of_that_turn() {
+    async fn refused_cwd_reaches_the_context_of_that_turn() {
         let (_tmp, home, outside, runner, _cwd) = fixture();
         stamp(&home.join("profile.yaml"), 600);
         stamp(&home.join("running.lock"), 1);
 
         runner.adopt_cwd("t1", None, Some(&outside));
-        let (sys, _) = runner.assemble_system_prompt(Some("t1"), "hello", None, None);
+        let sys = runner
+            .assemble_system_prompt(Some("t1"), "hello", None, None, None)
+            .turn_context
+            .unwrap_or_default();
 
         assert!(sys.contains("## Working directory"), "{sys}");
         assert!(
@@ -690,44 +709,12 @@ mod refused_cwd {
         assert!(sys.contains("mur agent restart mur"), "{sys}");
         // Another turn of another conversation is untouched.
         runner.adopt_cwd("u1", None, None);
-        let (sys, _) = runner.assemble_system_prompt(Some("u1"), "hello", None, None);
+        let sys = runner
+            .assemble_system_prompt(Some("u1"), "hello", None, None, None)
+            .turn_context
+            .unwrap_or_default();
         assert!(!sys.contains("[cwd]"), "{sys}");
     }
-}
-
-/// The per-turn directory must come last: the prompt cache matches a byte
-/// prefix, so two turns that differ only in cwd (`.worktrees/turn-<uuid>`)
-/// must share everything before the `## Working directory` block.
-#[test]
-fn per_turn_cwd_sits_after_the_stable_prefix() {
-    let build = |name: &str| {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = mur_track::turn::canonicalize(tmp.path())
-            .unwrap()
-            .join(name);
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let grant = root.to_string_lossy().into_owned();
-        let runner = TaskRunner::new_stub_echo()
-            .with_system_prompt(Some("BASE".into()))
-            .with_session_cwd(
-                crate::tools::fs_policy::SessionCwd::new(root.clone()),
-                vec![grant],
-            );
-        let sys = runner.assemble_system_prompt(None, "hello", None, None).0;
-        drop(tmp);
-        sys
-    };
-    let a = build("turn-aaaa");
-    let b = build("turn-bbbb");
-    assert_ne!(a, b, "the cwd differs, so the prompts differ");
-    let cut_a = a.find("## Working directory").expect("cwd block in a");
-    let cut_b = b.find("## Working directory").expect("cwd block in b");
-    assert_eq!(
-        a[..cut_a],
-        b[..cut_b],
-        "prefix before the cwd must be identical"
-    );
-    assert!(!a[..cut_a].contains("turn-aaaa"), "{a}");
 }
 
 /// Build a runner with one deterministic skill and a per-turn cwd rooted at
@@ -760,45 +747,18 @@ fn skills_prompt_for_turn(tmp: &std::path::Path, turn: &str) -> String {
             crate::tools::fs_policy::SessionCwd::new(root.clone()),
             vec![root.to_string_lossy().into_owned()],
         );
-    runner.assemble_system_prompt(None, "hello", None, None).0
+    runner
+        .assemble_system_prompt(None, "hello", None, None, None)
+        .system
 }
 
-/// Same invariant on the skills-present path, which returns through a
-/// different statement than the no-skills early return above. A skill's
-/// injected text is stable across turns, so it must land BEFORE the cwd
-/// block; moving the cwd back in front of the skill addendum would still
-/// pass the prefix check in the test above, but fails here.
+/// The cache invariant on the skills-present path: two turns that differ only
+/// in their cwd get byte-identical system prompts, skill text included.
 #[test]
-fn per_turn_cwd_follows_the_skill_addendum() {
-    let tmp = tempfile::tempdir().unwrap();
-    let sys = skills_prompt_for_turn(tmp.path(), "turn-cccc");
-    let skill_at = sys.find("STABLE-SKILL-MARKER").expect("skill text present");
-    let cwd_at = sys.find("## Working directory").expect("cwd block present");
-    assert!(
-        skill_at < cwd_at,
-        "the stable skill text must precede the per-turn cwd block; got:\n{sys}"
-    );
-    assert!(
-        !sys[..cwd_at].contains("turn-cccc"),
-        "nothing before the cwd block may carry the turn directory; got:\n{sys}"
-    );
-}
-
-/// The cache invariant itself, on the skills-present path: two turns that
-/// differ only in their cwd must yield byte-identical prompts up to the cwd
-/// block, with the skill text inside that shared prefix.
-#[test]
-fn skills_prompt_prefix_is_identical_across_turn_dirs() {
+fn skills_prompt_is_identical_across_turn_dirs() {
     let tmp = tempfile::tempdir().unwrap();
     let a = skills_prompt_for_turn(tmp.path(), "turn-aaaa");
     let b = skills_prompt_for_turn(tmp.path(), "turn-bbbb");
-    let a_at = a.find("## Working directory").expect("cwd block in a");
-    let b_at = b.find("## Working directory").expect("cwd block in b");
-    assert_eq!(a_at, b_at, "prefix lengths must match");
-    assert_eq!(&a[..a_at], &b[..b_at], "prefix must be byte-identical");
-    assert!(
-        a[..a_at].contains("STABLE-SKILL-MARKER"),
-        "the skill text must sit inside the shared prefix; got:\n{a}"
-    );
-    assert_ne!(a, b, "the per-turn tail must still differ");
+    assert_eq!(a, b);
+    assert!(a.contains("STABLE-SKILL-MARKER"), "{a}");
 }

@@ -143,12 +143,17 @@ fn no_files_means_no_block() {
 // ── Format and escaping ─────────────────────────────────────────────────────
 
 #[test]
-fn renders_one_file_as_xml_with_relative_path_and_repo_root() {
+fn renders_one_file_as_xml_with_relative_path_and_no_root() {
     let (_t, root, sub) = repo();
     fs::write(root.join("AGENTS.md"), "RULE").unwrap();
     let r = grant(&[&root], &[]).render(&sub, WIDE).unwrap();
-    let open = format!(r#"<project_instructions root="{}">"#, root.display());
-    assert!(r.text.starts_with(&open), "{}", r.text);
+    assert!(r.text.starts_with("<project_instructions>\n"), "{}", r.text);
+    let shown = root.display().to_string();
+    assert!(
+        !r.text.contains(&shown),
+        "path breaks the cache: {}",
+        r.text
+    );
     let file = r.text.find(r#"<file path="AGENTS.md">"#).expect("file tag");
     let body = r.text.find("RULE").unwrap();
     let close = r.text.find("</file>").unwrap();
@@ -193,6 +198,7 @@ fn escapes_block_tags_in_file_bodies_case_insensitively() {
 #[test]
 fn escape_body_leaves_non_block_tags_alone() {
     assert_eq!(escape_body("x<y <b> </FILE"), "x<y <b> &lt;/FILE");
+    assert_eq!(escape_body("<turn_context>"), "&lt;turn_context>");
 }
 
 #[test]
@@ -201,13 +207,6 @@ fn outside_a_repo_root_is_the_cwd() {
     let cwd = fs::canonicalize(tmp.path()).unwrap();
     fs::write(cwd.join("AGENTS.md"), "HERE").unwrap();
     let block = text(&grant(&[&cwd], &[]), &cwd);
-    assert!(
-        block.starts_with(&format!(
-            r#"<project_instructions root="{}">"#,
-            cwd.display()
-        )),
-        "{block}"
-    );
     assert!(block.contains(r#"<file path="AGENTS.md">"#), "{block}");
 }
 
@@ -219,8 +218,8 @@ fn cwd_change_between_renders_switches_root_and_files() {
     fs::write(root_b.join("AGENTS.md"), "RULE-B").unwrap();
     let pi = grant(&[&root_a, &root_b], &[]);
     let (a, b) = (text(&pi, &root_a), text(&pi, &root_b));
-    assert!(a.contains(&root_a.display().to_string()) && a.contains("RULE-A"));
-    assert!(b.contains(&root_b.display().to_string()) && b.contains("RULE-B"));
+    assert!(a.contains("RULE-A"));
+    assert!(b.contains("RULE-B"));
     assert!(!a.contains("RULE-B") && !b.contains("RULE-A"));
 }
 

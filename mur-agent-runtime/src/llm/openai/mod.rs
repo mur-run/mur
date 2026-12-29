@@ -321,6 +321,9 @@ fn rich_messages_to_openai(msgs: &[RichMessage]) -> Vec<serde_json::Value> {
                     "content": crate::turn_ledger::render_memory(*turn, memory),
                 }));
             }
+            RichMessage::TurnContext { content } => {
+                result.push(json!({"role": "user", "content": content}));
+            }
         }
     }
     result

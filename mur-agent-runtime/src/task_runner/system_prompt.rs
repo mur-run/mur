@@ -4,8 +4,26 @@ use super::*;
 /// [`crate::prompt_rules`] so `mur agent prompt show` renders the same bytes
 /// the runtime appends (#2268). Re-exported here for the existing call sites.
 pub(super) use crate::prompt_rules::{
-    ARTIFACT_RULE, PROJECT_INSTRUCTIONS_RULE, WORKING_DIR_RULE, output_locations_rule,
+    ARTIFACT_RULE, PROJECT_INSTRUCTIONS_RULE, TURN_CONTEXT_RULE, WORKING_DIR_RULE,
+    output_locations_rule, turn_context_block,
 };
+
+/// What one turn sends besides its history and message.
+pub(super) struct TurnPrompt {
+    pub(super) system: String,
+    pub(super) turn_context: Option<String>,
+}
+
+/// [`TaskRunner::assemble_system_prompt`]'s result, before the hook chain.
+pub(super) struct AssembledPrompt {
+    /// Must not change from turn to turn: the prompt cache matches a byte
+    /// prefix, so any change here also rewrites the whole history behind it.
+    pub(super) system: String,
+    /// Everything that does change, as one `<turn_context>` block.
+    pub(super) turn_context: Option<String>,
+    /// Names of the skills this prompt triggered.
+    pub(super) fired: Vec<String>,
+}
 
 impl TaskRunner {
     pub(super) fn assemble_system_prompt(
@@ -14,7 +32,8 @@ impl TaskRunner {
         user_prompt: &str,
         active_fleet: Option<&str>,
         active_team: Option<&str>,
-    ) -> (String, Vec<String>) {
+        output_artifact_path: Option<&std::path::Path>,
+    ) -> AssembledPrompt {
         let mut base = self.system_prompt.clone().unwrap_or_default();
         base.push_str(&output_locations_rule(self.scratch_dir.as_deref()));
         if let Some(frag) = self.secrets.as_ref().and_then(|v| v.prompt_fragment()) {
@@ -22,29 +41,45 @@ impl TaskRunner {
         }
         // Bound before `turn` is shadowed by the turn counter below.
         let session_dir = self.working_dir(turn);
-        // Built here but appended LAST: the path carries a per-turn directory
-        // (`.worktrees/turn-<uuid>`), and the prompt cache matches a byte
-        // prefix, so anything placed after it misses on every new turn.
-        let mut cwd_block = String::new();
+        // Per-turn text: the path alone is a new `.worktrees/turn-<uuid>` on
+        // every isolated turn. Never push any of it onto `base`.
+        let mut context = String::new();
         if let Some(dir) = &session_dir {
-            cwd_block.push_str(&WORKING_DIR_RULE.replace("{path}", &dir.to_string_lossy()));
+            context.push_str(&WORKING_DIR_RULE.replace("{path}", &dir.to_string_lossy()));
+            // Paths in the pinned block are relative to this root.
+            if let Some(root) =
+                mur_common::project::repo_root_of(dir).filter(|r| r.as_path() != dir.as_path())
+            {
+                context.push_str(&format!("\nRepository root: `{}`", root.display()));
+            }
             // The caller asked for a different directory and was refused: say
             // so here, or the model goes looking for the project on its own.
             if let Some(note) = turn.and_then(|t| self.refused_cwd_hint(t)) {
-                cwd_block.push('\n');
-                cwd_block.push_str(&note);
-                cwd_block.push_str(
+                context.push('\n');
+                context.push_str(&note);
+                context.push_str(
                     "\nDo not search for the project elsewhere; tell the user this and relay the command.",
                 );
             }
-            // Names the pinned block right after the path it describes. The
-            // file contents themselves travel as the first user message
+        }
+        // Tells the agent to write the file and return ONLY the path, never
+        // the content (avoiding re-typing corruption, #715 Part B).
+        if let Some(path) = output_artifact_path {
+            context.push_str(&ARTIFACT_RULE.replace("{path}", &path.to_string_lossy()));
+        }
+        let mut rules = TURN_CONTEXT_RULE.to_string();
+        if session_dir.is_some() {
+            // The file contents themselves travel as the first user message
             // ([`TaskRunner::pinned_and_prior`]), never in the system prompt.
-            cwd_block.push_str(PROJECT_INSTRUCTIONS_RULE);
+            rules.push_str(PROJECT_INSTRUCTIONS_RULE);
         }
         let Some(skills) = &self.skills else {
-            base.push_str(&cwd_block);
-            return (base, vec![]);
+            base.push_str(&rules);
+            return AssembledPrompt {
+                system: base,
+                turn_context: turn_context_block(&context),
+                fired: vec![],
+            };
         };
         // Pick up skills and memories that another process changed on disk
         // (`mur skill remove`, `mur notes create`, a hand-edited skill.yaml)
@@ -112,8 +147,6 @@ impl TaskRunner {
 
         let triggered = match_prompt(&skills.triggers, user_prompt);
 
-        let mut layer3 = String::new();
-        let mut suppress_names: HashSet<&str> = HashSet::new();
         for t in &triggered {
             let Some(loaded) = skills.loaded.iter().find(|s| s.name == t.skill_name) else {
                 continue;
@@ -127,9 +160,8 @@ impl TaskRunner {
             if let Some(hint) = crate::skills::trigger_matcher::bundle_hint(&loaded.dir) {
                 body.push_str(&hint);
             }
-            layer3.push('\n');
-            layer3.push_str(&format_layer3(&loaded.name, loaded.trust, &body));
-            suppress_names.insert(loaded.name.as_str());
+            context.push_str("\n\n");
+            context.push_str(&format_layer3(&loaded.name, loaded.trust, &body));
             {
                 let mut q = self
                     .recently_fired
@@ -151,21 +183,19 @@ impl TaskRunner {
             }
         }
 
-        // Suppress Layer 2 lines for skills whose Layer 3 just loaded.
-        let addendum = strip_lines_for(&injection.system_addendum, &suppress_names);
-
-        let fired: Vec<String> = triggered.iter().map(|t| t.skill_name.clone()).collect();
-        let mut combined = base;
-        if !addendum.is_empty() {
-            combined.push('\n');
-            combined.push_str(&addendum);
+        // A triggered skill keeps its Layer 2 line: dropping it for this one
+        // turn would change the system prompt, which costs far more than the
+        // line does.
+        if !injection.system_addendum.is_empty() {
+            base.push('\n');
+            base.push_str(&injection.system_addendum);
         }
-        if !layer3.is_empty() {
-            combined.push('\n');
-            combined.push_str(&layer3);
+        base.push_str(&rules);
+        AssembledPrompt {
+            system: base,
+            turn_context: turn_context_block(&context),
+            fired: triggered.iter().map(|t| t.skill_name.clone()).collect(),
         }
-        combined.push_str(&cwd_block);
-        (combined, fired)
     }
 
     pub(super) async fn prepare_system_prompt(
@@ -174,14 +204,27 @@ impl TaskRunner {
         input: &Message,
         active_fleet: Option<&str>,
         active_team: Option<&str>,
-    ) -> Result<String, TaskError> {
-        let prompt = text_of(input);
-        let (system, _fired) =
-            self.assemble_system_prompt(Some(turn), &prompt, active_fleet, active_team);
-        let Some(patch) = self.prompt_submit(turn, &system, input).await else {
-            return Ok(system);
+        output_artifact_path: Option<&std::path::Path>,
+    ) -> TurnPrompt {
+        let AssembledPrompt {
+            system,
+            turn_context,
+            ..
+        } = self.assemble_system_prompt(
+            Some(turn),
+            &text_of(input),
+            active_fleet,
+            active_team,
+            output_artifact_path,
+        );
+        let system = match self.prompt_submit(turn, &system, input).await {
+            Some(patch) => apply_system_patch(system, &patch),
+            None => system,
         };
-        Ok(apply_system_patch(system, &patch))
+        TurnPrompt {
+            system,
+            turn_context,
+        }
     }
 
     /// #2175: run the chain's `on_prompt_submit` for one turn and keep the
