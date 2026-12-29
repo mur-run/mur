@@ -594,6 +594,32 @@ pub fn check_turn_channel(home: &std::path::Path, channel_id: Option<&str>) -> R
     }
 }
 
+/// Name the conversation of a phone turn that names no earlier one: its
+/// channel, else the agent's latest. Without it every message starts a new
+/// conversation, and what a person refused before would not count.
+pub fn name_conversation(
+    home: &std::path::Path,
+    agent: &str,
+    channel_id: Option<&str>,
+    params: &mut serde_json::Value,
+) {
+    let latest = || {
+        ChannelService::open(home)
+            .ok()?
+            .latest_for_agent(agent)
+            .ok()?
+    };
+    let Some(channel) = channel_id.map(str::to_owned).or_else(latest) else {
+        return;
+    };
+    let context = params
+        .as_object_mut()
+        .map(|p| p.entry("context").or_insert_with(|| serde_json::json!({})));
+    if let Some(context) = context.and_then(serde_json::Value::as_object_mut) {
+        context.entry("task_id").or_insert(channel.into());
+    }
+}
+
 /// Persist one mobile user→agent exchange into the agent's channel (resolved
 /// once), so phone conversations are durable and shared with the Hub/CLI.
 /// Best-effort: failures are logged, never surfaced to the phone. Mirrors the

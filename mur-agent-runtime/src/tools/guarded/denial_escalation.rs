@@ -27,7 +27,7 @@ use mur_common::hitl::RiskTier;
 use mur_common::hitl::intent::command;
 use mur_common::hitl::pty_grant::sends_only;
 use mur_common::hitl::surface::is_human_surface;
-use mur_common::hitl::tool_tier::{classify, escalates_after_denial, pty};
+use mur_common::hitl::tool_tier::{escalates_after_denial, pty};
 use mur_common::pty_session::keys::encode;
 
 use super::GuardedToolCall;
@@ -50,17 +50,15 @@ const SEND_KEY: &str = "bash:pty-send";
 const ASKS_AFTER_REFUSAL: &str = "An earlier request was not allowed, so MUR asks before typing \
      anything into a terminal until you allow that request or start a new conversation.";
 
-/// Marks an input that nobody refused but that is not typed either.
+/// Marks a call that nobody refused but that is not run either.
 const WITHHELD: &str = "sent_with_refused_call";
 
 /// What the agent is told about it.
-const NOT_TYPED: &str = "not typed into the terminal, because another call in the same response \
-     was not allowed";
+const NOT_RUN: &str = "not run, because another call in the same response was not allowed";
 
 impl GuardedToolCall {
-    /// `raised` plus [`ARMING_TIER`] for the calls an open refusal lifts:
-    /// every `mur pty send`, and every interpreter call unless only a `send`
-    /// was refused. Most-restrictive-wins where both apply.
+    /// `raised` plus [`ARMING_TIER`] for the calls an open refusal lifts.
+    /// Most-restrictive-wins where both apply.
     pub(super) async fn lift_after_denial(
         &self,
         task_id: &str,
@@ -68,22 +66,12 @@ impl GuardedToolCall {
         mut raised: HashMap<String, RiskTier>,
     ) -> HashMap<String, RiskTier> {
         let open = self.open_refusals(task_id).await;
-        if open.is_empty() {
-            return raised;
-        }
-        let lifts_others = open.iter().any(|r| r.lifts_others);
-        for c in calls {
-            // A `send` is marked even when the tier is there already: the
-            // `--no-hitl` waiver settles a `Destructive` call, never a raised
-            // one, and must not type what a person refused.
-            if is_send(c)
-                || (lifts_others
-                    && escalates_after_denial(&c.tool_name, Some(&c.input))
-                    && classify(&c.tool_name, Some(&c.input)) < ARMING_TIER)
-            {
-                let lift = raised.entry(c.call_id.clone()).or_insert(ARMING_TIER);
-                *lift = (*lift).max(ARMING_TIER);
-            }
+        // Marked even when the tier is there already: the `--no-hitl` waiver
+        // settles a `Destructive` call, never a raised one, and must not run
+        // what a person refused.
+        for c in calls.iter().filter(|c| lifted(&open, c)) {
+            let lift = raised.entry(c.call_id.clone()).or_insert(ARMING_TIER);
+            *lift = (*lift).max(ARMING_TIER);
         }
         raised
     }
@@ -135,20 +123,22 @@ impl GuardedToolCall {
         }
     }
 
-    /// Every call of a response is decided before any of them runs, so an
-    /// input that a waiver or an earlier answer allowed would still be typed
-    /// after the no to another one. It is withheld, not asked about, because
-    /// the refused call ends the turn. Nothing is recorded: nobody refused it.
-    pub(super) fn withhold_other_sends(
+    /// Every call of a response is decided before any of them runs, so a call
+    /// the refusal lifts would still run after the no when the policy, a waiver
+    /// or an earlier answer had let it through. It is withheld, not asked
+    /// about, because the refused call ends the turn. Nothing is recorded:
+    /// nobody refused it.
+    pub(super) fn withhold_lifted(
         &self,
         task_id: &str,
         calls: &[ToolCallResult],
         out: &mut HashMap<String, HitlDecision>,
     ) {
-        if out.values().all(|d| d.allow) || self.denial_ledger.open(task_id).is_empty() {
+        if out.values().all(|d| d.allow) {
             return;
         }
-        for c in calls.iter().filter(|c| is_send(c)) {
+        let open = self.denial_ledger.open(task_id);
+        for c in calls.iter().filter(|c| lifted(&open, c)) {
             // No decision means the policy lets it run.
             let unasked = out.get(&c.call_id).is_none_or(|d| d.allow && !by_person(d));
             if unasked {
@@ -229,26 +219,34 @@ fn withheld() -> HitlDecision {
     HitlDecision {
         release: None,
         allow: false,
-        reason: Some(NOT_TYPED.into()),
+        reason: Some(NOT_RUN.into()),
         surface: None,
         awaiting_human: false,
         refusal_code: Some(WITHHELD),
     }
 }
 
-/// The result of a withheld input. An error would end the turn here, and the
+/// The result of a withheld call. An error would end the turn here, and the
 /// call a person did refuse would never be reported.
 pub(super) fn withheld_result(c: &ToolCallResult, d: &HitlDecision) -> Option<ToolResultEntry> {
     (d.refusal_code == Some(WITHHELD)).then(|| ToolResultEntry {
         call_id: c.call_id.clone(),
-        content: NOT_TYPED.into(),
+        content: NOT_RUN.into(),
         is_error: true,
         status: ToolStatus::Denied {
-            detail: NOT_TYPED.into(),
+            detail: NOT_RUN.into(),
             scope: DenialScope::Action,
         },
         images: Vec::new(),
     })
+}
+
+/// Does one of the `open` refusals lift `c`? Any of them lifts every `mur pty
+/// send`, and every interpreter call unless only a `send` was refused.
+fn lifted(open: &[Refusal], c: &ToolCallResult) -> bool {
+    (!open.is_empty() && is_send(c))
+        || (open.iter().any(|r| r.lifts_others)
+            && escalates_after_denial(&c.tool_name, Some(&c.input)))
 }
 
 fn is_send(c: &ToolCallResult) -> bool {

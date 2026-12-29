@@ -604,3 +604,24 @@ fn a_declined_mobile_reply_is_marked_in_the_channel() {
         .collect();
     assert_eq!(marked, [false, true, false, false]);
 }
+
+/// A phone turn names its channel, so a refusal there counts for the next one.
+#[test]
+fn a_phone_turn_names_its_conversation_once() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let named = |channel: Option<&str>, mut params: serde_json::Value| {
+        name_conversation(tmp.path(), "mur", channel, &mut params);
+        params["context"]["task_id"].as_str().map(str::to_owned)
+    };
+    let none = || serde_json::json!({ "message": {} });
+    assert_eq!(named(None, none()), None, "no channel yet");
+    assert_eq!(named(Some("ch"), none()).as_deref(), Some("ch"));
+    let earlier = serde_json::json!({ "context": { "task_id": "t1" } });
+    assert_eq!(named(Some("ch"), earlier).as_deref(), Some("t1"));
+
+    let svc = mur_channel::ChannelService::open(tmp.path()).unwrap();
+    let latest = svc
+        .create_for_agent("mur", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    assert_eq!(named(None, none()), Some(latest.id));
+}

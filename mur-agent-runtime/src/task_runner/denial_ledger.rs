@@ -8,6 +8,10 @@
 //! the next turn does not always name one that was cancelled or whose
 //! connection failed, and must still know what was refused in it.
 //!
+//! A parent that is no turn MUR knows names the conversation itself. A chat
+//! with no earlier turn to name, such as one just reloaded, sends its channel's
+//! id there, so it finds what was refused in that channel before.
+//!
 //! A turn with neither a channel nor a parent, such as a one-shot `mur agent
 //! send`, is a new conversation and starts empty. A refusal is dropped once a
 //! person allows the call (`tools/guarded/denial_escalation.rs`).
@@ -36,7 +40,8 @@ pub(crate) struct Refusal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Conversation {
-    Channel(String),
+    /// By its channel, or by what a client sent in place of an earlier turn.
+    Named(String),
     /// Numbered, not named after its first turn: a client picks a turn's id
     /// and may use one again.
     Thread(u64),
@@ -79,23 +84,37 @@ impl Inner {
 
     fn join(&mut self, turn: &str, conversation: Conversation) {
         if self.turns.insert(turn.into(), conversation).is_none() {
+            self.make_room();
             self.turn_order.push_back(turn.into());
-        }
-        while self.turn_order.len() > MAX_TURNS {
-            if let Some(old) = self.turn_order.pop_front() {
-                self.turns.remove(&old);
-            }
         }
     }
 
-    /// The conversation of `turn`. One nothing is known of gets its own.
-    fn conversation_of(&mut self, turn: &str) -> Conversation {
-        if let Some(known) = self.turns.get(turn) {
-            return known.clone();
+    /// Forget the oldest turn once there are [`MAX_TURNS`]. One whose
+    /// conversation keeps something goes last: without it the next message
+    /// would start a new conversation, and what was refused would not count.
+    fn make_room(&mut self) {
+        if self.turn_order.len() < MAX_TURNS {
+            return;
         }
-        let new = self.new_thread();
-        self.join(turn, new.clone());
-        new
+        for _ in 0..self.turn_order.len() {
+            match self.turn_order.pop_front() {
+                Some(old) if self.kept_for(&old).is_some() => self.turn_order.push_back(old),
+                Some(old) => {
+                    self.turns.remove(&old);
+                    return;
+                }
+                None => return,
+            }
+        }
+        if let Some(old) = self.turn_order.pop_front() {
+            self.turns.remove(&old);
+        }
+    }
+
+    /// The conversation of `turn`. An id nothing is known of names its own.
+    fn conversation_of(&self, turn: &str) -> Conversation {
+        let known = self.turns.get(turn).cloned();
+        known.unwrap_or_else(|| Conversation::Named(turn.into()))
     }
 
     fn kept(&self, conversation: &Conversation) -> Option<&Kept> {
@@ -104,7 +123,7 @@ impl Inner {
     }
 
     fn kept_for(&self, turn: &str) -> Option<&Kept> {
-        self.kept(self.turns.get(turn)?)
+        self.kept(&self.conversation_of(turn))
     }
 
     /// Change what is kept of `conversation`, which is now the one used last.
@@ -143,7 +162,7 @@ impl DenialLedger {
         let mut g = self.lock();
         let continued = parent.map(|p| g.conversation_of(p));
         let own = match (channel, &continued) {
-            (Some(id), _) => Conversation::Channel(id.into()),
+            (Some(id), _) => Conversation::Named(id.into()),
             (None, Some(thread)) => thread.clone(),
             (None, None) => g.new_thread(),
         };
@@ -242,6 +261,10 @@ mod tests {
         l.begin_turn("other", None, Some("ch2"));
         assert_eq!(l.open("c2"), vec![refusal("h")]);
         assert!(l.open("other").is_empty());
+
+        // `murmur` names the channel itself; the Hub opens the same one.
+        l.begin_turn("hub", Some("ch"), None);
+        assert_eq!(l.open("hub"), vec![refusal("h")]);
     }
 
     #[test]
@@ -294,7 +317,38 @@ mod tests {
         for i in 0..=MAX_TURNS {
             l.begin_turn(&format!("n{i}"), None, None);
         }
+        assert_eq!(l.open("busy-2").len(), 1, "other turns do not end it");
         let g = l.lock();
         assert_eq!((g.turns.len(), g.turn_order.len()), (MAX_TURNS, MAX_TURNS));
+    }
+
+    /// One conversation with a refusal and more turns than are kept.
+    #[test]
+    fn a_long_conversation_is_bounded_and_keeps_its_refusals() {
+        let l = DenialLedger::default();
+        l.record("n0", refusal("h"));
+        for i in 1..=MAX_TURNS + 1 {
+            l.begin_turn(&format!("n{i}"), Some(&format!("n{}", i - 1)), None);
+        }
+        assert_eq!(l.open(&format!("n{}", MAX_TURNS + 1)).len(), 1);
+        assert!(l.open("n1").is_empty(), "the oldest turn went");
+        assert_eq!(l.lock().turns.len(), MAX_TURNS);
+    }
+
+    /// What the Hub, the phone and plain mode do without an earlier turn: they
+    /// name the chat itself, the same way every time.
+    #[test]
+    fn turns_that_name_the_same_unknown_parent_are_one_conversation() {
+        let l = DenialLedger::default();
+        l.begin_turn("lost", Some("chat-1"), None);
+        l.record("lost", refusal("h"));
+        l.begin_turn("t2", Some("chat-1"), None);
+        l.begin_turn("t3", Some("t2"), None);
+        l.begin_turn("reloaded", Some("chat-1"), None);
+        l.begin_turn("other", Some("chat-2"), None);
+        for turn in ["t2", "t3", "reloaded"] {
+            assert_eq!(l.open(turn), vec![refusal("h")], "{turn}");
+        }
+        assert!(l.open("other").is_empty());
     }
 }
