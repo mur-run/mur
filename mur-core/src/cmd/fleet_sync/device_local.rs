@@ -58,11 +58,16 @@ pub(super) fn is_hash_of(recorded: &str, shared: &str, body: &str) -> bool {
 pub(super) fn use_shared_hashes(pulled: &mut [FleetEntity], manifest: &mut FleetManifest) {
     for e in pulled {
         // One that does not parse is reported when it is applied.
-        let Some(Ok(shared)) = e.payload.as_deref().map(shared_hash) else {
+        let Some(body) = e.payload.as_deref() else {
             continue;
         };
+        let Ok(shared) = shared_hash(body) else {
+            continue;
+        };
+        // Also by its text: 2.116.5 sent unedited profiles again with a new hash.
         if let Some(known) = manifest.get_mut(&e.logical_id)
-            && known.content_hash == e.content_hash
+            && (known.content_hash == e.content_hash
+                || is_hash_of(&known.content_hash, &shared, body))
         {
             known.content_hash = shared.clone();
         }

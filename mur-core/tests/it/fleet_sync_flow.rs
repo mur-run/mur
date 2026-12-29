@@ -380,3 +380,24 @@ async fn an_older_build_sending_the_same_settings_overwrites_no_edit() {
 
     assert_eq!(b.read("x"), profile("x", "from b"));
 }
+
+/// 2.116.5 uploaded every unedited profile again, with the new hash.
+#[tokio::test]
+async fn an_unedited_profile_sent_again_by_2_116_5_overwrites_no_edit() {
+    let (_server, store, a, b) = two_devices().await;
+    let new_hash = store.0.lock().unwrap()[0].content_hash.clone();
+    let id = store.0.lock().unwrap()[0].logical_id.clone();
+    as_an_older_build_left_it(&store, [&a, &b]);
+    let name = id.trim_start_matches("id-");
+    b.edit(name, "from b");
+    {
+        let mut ents = store.0.lock().unwrap();
+        let e = ents.iter_mut().find(|e| e.logical_id == id).unwrap();
+        e.content_hash = new_hash;
+        e.version = 2;
+    }
+
+    b.pull().await;
+
+    assert_eq!(b.read(name), profile(name, "from b"));
+}
