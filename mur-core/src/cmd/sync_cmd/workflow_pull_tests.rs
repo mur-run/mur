@@ -161,6 +161,20 @@ fn a_failed_replacement_is_not_reported_as_a_conflict() {
     assert!(reason.contains(&copy.display().to_string()), "{reason}");
 }
 
+/// The path taken where the filesystem cannot swap, such as on Windows.
+#[test]
+fn a_failed_rename_names_the_edit_it_saved() {
+    let d = Device::new();
+    d.edit(&wf("saved meanwhile"));
+    let missing = d.0.path().join("missing.tmp");
+    let save = |found: &[u8]| save_conflict(d.0.path(), "demo", found).map(Some);
+    let e = rename_over(&missing, &d.path(), save).unwrap_err();
+    let copy = save(wf("saved meanwhile").as_bytes()).unwrap().unwrap();
+    let e = format!("{e:#}");
+    assert!(e.contains(&copy.display().to_string()), "{e}");
+    assert_eq!(d.local(), wf("saved meanwhile"));
+}
+
 #[test]
 fn unparseable_and_unsafe_entries_are_not_written() {
     let d = Device::new();
