@@ -17,6 +17,11 @@ pub struct PreparedChannel {
     mid_turn: bool,
 }
 
+/// Drop from `allowed` what was allowed for open terminals.
+pub fn forget_terminal_grants(allowed: &mut std::collections::HashSet<String>) {
+    allowed.retain(|k| !k.starts_with(PtyScope::KEY_PREFIX));
+}
+
 impl App {
     /// Empty the approval slot for a new conversation. A review member's
     /// gate is not this conversation's: it stays up for the review.
@@ -26,11 +31,11 @@ impl App {
         }
     }
 
-    /// Forget what was allowed for open terminals. Another conversation may be
-    /// reading something untrusted, and must not inherit a production shell.
-    fn drop_terminal_grants(&mut self) {
-        self.session_tool_allow
-            .retain(|k| !k.starts_with(PtyScope::KEY_PREFIX));
+    /// Forget what was allowed for open terminals: after a no, and in another
+    /// conversation, which may be reading something untrusted and must not
+    /// inherit a production shell.
+    pub fn drop_terminal_grants(&mut self) {
+        forget_terminal_grants(&mut self.session_tool_allow);
     }
 
     /// Reset to a brand-new conversation (drops server-side context). Any

@@ -5,12 +5,16 @@ use super::*;
 use crate::hitl::HitlDecision;
 use crate::hitl::intent::{IntentChecker, tests::Fixed};
 use crate::hitl::store::{DecisionStore, Settled};
+use mur_common::hitl::RiskTier;
+use mur_common::hitl::pty_grant::scope;
 use mur_common::hitl::surface::CLI_SURFACE;
 use std::time::Duration;
 
 const PROD: &str = "prod-9f31c2ab";
 /// The same terminal, after its user may have changed.
 const PROD_MOVED: &str = "prod-x4be07d15";
+/// Another terminal of that name, opened the same way.
+const TWIN: &str = "prod-0a1b2c3d";
 const RM: &str = "'rm -rf /srv/x' Enter";
 
 /// Remembers an allow for everything, and counts what is written.
@@ -35,6 +39,8 @@ struct Gate {
     store: Arc<Store>,
     asked: tokio::sync::mpsc::Receiver<serde_json::Value>,
     approvals: crate::hitl::HitlApprovals,
+    /// What the last question said about why it asks.
+    why: String,
 }
 
 impl Gate {
@@ -69,16 +75,22 @@ impl Gate {
             store,
             asked,
             approvals,
+            why: String::new(),
         }
     }
 
     /// Put `cmd` to the gate and answer the question, if there is one.
     /// Returns the tier the person was asked about.
     async fn call(&mut self, cmd: &str, allow: bool) -> Option<String> {
-        self.answered_by(cmd, allow, CLI_SURFACE).await
+        self.answered_by(cmd, allow, Some(CLI_SURFACE)).await
     }
 
-    async fn answered_by(&mut self, cmd: &str, allow: bool, surface: &str) -> Option<String> {
+    async fn answered_by(
+        &mut self,
+        cmd: &str,
+        allow: bool,
+        surface: Option<&str>,
+    ) -> Option<String> {
         let call = crate::llm::ToolCallResult {
             call_id: "c".into(),
             tool_name: "bash".into(),
@@ -91,13 +103,17 @@ impl Gate {
         });
         let answered = tokio::select! {
             Some(n) = self.asked.recv() => {
+                let why = &n["params"]["calls"][0]["prompt"];
+                // For a client that does not read `calls`.
+                assert_eq!(&n["params"]["prompt"], why);
+                self.why = why.as_str().unwrap_or_default().to_owned();
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 let tx = self.approvals.lock().await.remove(&id).unwrap();
                 let _ = tx.send(HitlDecision {
                     release: None,
                     allow,
                     reason: None,
-                    surface: Some(surface.into()),
+                    surface: surface.map(Into::into),
                     awaiting_human: false,
                     refusal_code: None,
                 });
@@ -183,24 +199,73 @@ async fn approving_the_same_text_in_another_terminal_clears_nothing() {
 async fn only_a_person_clears_a_refusal() {
     let mut g = Gate::new(false, None);
     g.call(&send(PROD, RM), false).await;
-    g.answered_by(&send(PROD, RM), true, "reviewer").await;
+    g.answered_by(&send(PROD, RM), true, Some("reviewer")).await;
     let ls = send(PROD, "ls Enter");
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
 }
 
+/// The same command can be typed in too many ways to look for it, so a no ends
+/// what was allowed for any terminal.
 #[tokio::test]
-async fn a_refused_plain_send_keeps_asking_for_itself_only() {
+async fn after_a_no_nothing_allowed_earlier_covers_a_terminal() {
+    let deploy = "'make deploy' Enter";
+    for (refused, name, later) in [
+        (deploy, PROD, "make Space deploy Enter"),
+        (deploy, PROD, "'A=1 make deploy' Enter"),
+        (deploy, PROD, "'env -i make deploy' Enter"),
+        (deploy, PROD, "ls Enter"),
+        (deploy, PROD_MOVED, "ls Enter"),
+        (deploy, TWIN, deploy),
+        ("'make deploy 2>&1 | tee log' Enter", PROD, deploy),
+        ("'make deplox' BSpace y Enter", PROD, deploy),
+        ("junk C-u 'make deploy' Enter", PROD, deploy),
+        ("Up Enter", PROD, deploy),
+        ("\"$x\" Enter", PROD, deploy),
+    ] {
+        let mut g = Gate::new(false, None);
+        g.ran(
+            "mur pty start prod -- ssh u@h",
+            &format!("started {PROD}\n"),
+        );
+        let later = send(name, later);
+        assert_eq!(
+            g.call(&later, true).await.as_deref(),
+            Some("network-egress")
+        );
+        assert!(scope(&later, RiskTier::NetworkEgress).is_ok(), "{later}");
+
+        g.call(&send(PROD, refused), false).await;
+        let tier = g.call(&later, true).await;
+        assert_eq!(tier.as_deref(), Some("destructive"), "{refused}: {later}");
+        assert!(scope(&later, RiskTier::Destructive).is_err(), "{later}");
+        assert!(g.why.contains("was not allowed"), "{}", g.why);
+    }
+}
+
+#[tokio::test]
+async fn a_no_holds_until_that_input_is_allowed_in_that_terminal() {
     let mut g = Gate::new(false, None);
-    let deploy = send(PROD, "'make deploy' Enter");
-    g.call(&deploy, false).await;
+    for name in [PROD, TWIN] {
+        g.ran(
+            "mur pty start prod -- ssh u@h",
+            &format!("started {name}\n"),
+        );
+    }
     let ls = send(PROD, "ls Enter");
-    assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
+    g.call(&send(PROD, "'make deploy' Enter"), false).await;
+
     assert_eq!(g.call("python3 x.py", true).await, None);
-    assert_eq!(g.call(&deploy, true).await.as_deref(), Some("destructive"));
-    assert_eq!(
-        g.call(&deploy, true).await.as_deref(),
-        Some("network-egress")
-    );
+    // A yes to it elsewhere, to half of it at a time or to something else ends
+    // nothing.
+    let elsewhere = send(TWIN, "'make deploy' Enter");
+    let halves = send(PROD, "make Space") + " || " + &send(PROD, "deploy Enter");
+    for other in [&elsewhere, &halves, &ls, &ls] {
+        assert_eq!(g.call(other, true).await.as_deref(), Some("destructive"));
+    }
+    // The same bytes, written another way.
+    g.call(&send(PROD, "make Space deploy C-m"), true).await;
+    assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
+    assert_eq!(g.why, "");
 
     // Refused while a delete is open: that does not make it a delete too.
     g.call(&send(PROD, RM), false).await;
@@ -210,114 +275,38 @@ async fn a_refused_plain_send_keeps_asking_for_itself_only() {
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
 }
 
-/// A refusal is about what reaches the terminal, not how the command that
-/// types it is written.
+/// `Up` and the text of its escape sequence reach a full-screen program as
+/// different keys.
 #[tokio::test]
-async fn a_refused_send_asks_again_however_it_is_written() {
-    let deploy = send(PROD, "'make deploy' Enter");
-    for again in [
-        send(PROD, "make Space deploy Enter"),
-        send(PROD, "'make deploy' C-m"),
-        send(PROD, "--literal 'make deploy\n'"),
-        send(PROD, "'make  \"deploy\" ' Enter"),
-        send(PROD, "'ls; make deploy' Enter"),
-        send(PROD, "ls Enter 'make deploy' Enter"),
-        format!("{} && {deploy}", send(PROD, "ls Enter")),
-        format!(
-            "{} && {}",
-            send(PROD, "make Space"),
-            send(PROD, "deploy Enter")
-        ),
-        format!("ls && {deploy}"),
-        // Renamed by a chained call, which the runtime does not follow.
-        send(PROD_MOVED, "'make deploy' Enter"),
-    ] {
-        let mut g = Gate::new(false, None);
-        g.ran(
-            "mur pty start prod -- ssh u@h",
-            &format!("started {PROD}\n"),
-        );
-        g.call(&deploy, false).await;
-        let tier = g.call(&again, true).await;
-        assert_eq!(tier.as_deref(), Some("destructive"), "{again}");
-    }
-}
-
-/// The other direction: refused as part of more, or in a spelling MUR reads
-/// less well, then sent alone.
-#[tokio::test]
-async fn a_refused_chain_keeps_asking_for_each_command_in_it() {
-    let deploy = send(PROD, "'make deploy' Enter");
-    for refused in [
-        send(PROD, "'cd /srv && make deploy' Enter"),
-        send(PROD, "'if true; then make deploy; fi' Enter"),
-        send(PROD, "C-u 'make deploy'"),
-        format!("bash -c \"{deploy}\""),
-        format!("n={PROD}; {}", send("$n", "'make deploy' Enter")),
-    ] {
-        let mut g = Gate::new(false, None);
-        g.call(&refused, false).await;
-        let tier = g.call(&deploy, true).await;
-        assert_eq!(tier.as_deref(), Some("destructive"), "{refused}");
-        let other = g.call(&send(PROD, "'make test' Enter"), true).await;
-        assert_eq!(other.as_deref(), Some("network-egress"), "{refused}");
-    }
-}
-
-/// `env` and the like run the same command, whichever of the two was refused.
-#[tokio::test]
-async fn a_refused_command_asks_again_behind_a_prefix() {
-    let plain = send(PROD, "'make deploy' Enter");
-    for prefixed in [
-        send(PROD, "'command make deploy' Enter"),
-        send(PROD, "'env -i make deploy' Enter"),
-        send(PROD, "'X=1 make deploy' Enter"),
-    ] {
-        for (refused, again) in [(&plain, &prefixed), (&prefixed, &plain)] {
-            let mut g = Gate::new(false, None);
-            g.call(refused, false).await;
-            let tier = g.call(again, true).await;
-            assert_eq!(tier.as_deref(), Some("destructive"), "{refused} {again}");
-            let other = g.call(&send(PROD, "'make test' Enter"), true).await;
-            assert_eq!(other.as_deref(), Some("network-egress"), "{refused}");
-        }
-    }
-}
-
-/// `Enter` and `C-c` alone type no command, but can answer a prompt or stop a
-/// program, and a chain may carry them under an answer for the terminal.
-#[tokio::test]
-async fn a_refused_bare_key_asks_again_inside_a_chain() {
-    for (refused, again) in [
-        ("Enter", send(PROD, "ls Enter Enter")),
-        (
-            "C-c",
-            format!("{} && {}", send(PROD, "C-c"), send(PROD, "ls Enter")),
-        ),
-    ] {
-        let mut g = Gate::new(false, None);
-        g.call(&send(PROD, refused), false).await;
-        let tier = g.call(&again, true).await;
-        assert_eq!(tier.as_deref(), Some("destructive"), "{again}");
-        let ls = g.call(&send(PROD, "ls Enter"), true).await;
-        assert_eq!(ls.as_deref(), Some("network-egress"), "{refused}");
-    }
-}
-
-/// Only the same input is an approval of it: `'*'` is one odd file name and
-/// `*` is every file.
-#[tokio::test]
-async fn approving_a_similar_input_clears_nothing() {
+async fn a_key_and_text_that_looks_like_it_are_not_the_same_input() {
     let mut g = Gate::new(false, None);
-    let all = send(PROD, "'make clean-*' Enter");
-    g.call(&all, false).await;
-    g.call(&send(PROD, "\"make 'clean-*'\" Enter"), true).await;
-    assert_eq!(g.call(&all, true).await.as_deref(), Some("destructive"));
-    // The same bytes in another spelling do clear it.
-    g.call(&all, false).await;
-    g.call(&send(PROD, "make Space 'clean-*' C-m"), true).await;
-    let tier = g.call(&all, true).await;
-    assert_eq!(tier.as_deref(), Some("network-egress"));
+    g.call(&send(PROD, "Up"), false).await;
+    g.call(&send(PROD, "Escape '[A'"), true).await;
+    let ls = g.call(&send(PROD, "ls Enter"), true).await;
+    assert_eq!(ls.as_deref(), Some("destructive"));
+}
+
+/// A timeout or a hook's refusal is no yes either.
+#[tokio::test]
+async fn an_input_nobody_answered_counts_as_refused() {
+    let mut g = Gate::new(false, None);
+    let deploy = send(PROD, "'make deploy' Enter");
+    g.answered_by(&deploy, false, None).await;
+    let ls = g.call(&send(PROD, "ls Enter"), true).await;
+    assert_eq!(ls.as_deref(), Some("destructive"));
+}
+
+#[tokio::test]
+async fn no_hitl_does_not_type_into_a_terminal_after_a_no() {
+    let mut g = Gate::new(false, None);
+    let deploy = send(PROD, "'make deploy' Enter");
+    let ls = send(PROD, "ls Enter");
+    g.call(&deploy, false).await;
+    g.runner
+        .attach_startup_waiver(super::startup_waiver::waiver());
+    assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
+    g.call(&deploy, true).await;
+    assert_eq!(g.call(&ls, true).await, None);
 }
 
 #[tokio::test]

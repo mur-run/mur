@@ -7,11 +7,10 @@
 //! `Destructive` too — in that turn and every later turn of the same
 //! conversation ([`DenialLedger`]), until the human approves the refused call.
 //!
-//! `mur pty send` is lifted like an interpreter, and every refused `send` is
-//! recorded, whatever its tier: an answer for the terminal must not later run
-//! the one input a person said no to. Asking again and approving are matched
-//! differently on purpose. Any command in common asks, however it is written
-//! or chained; only the same bytes to the same terminal are an approval.
+//! `mur pty send` is lifted like an interpreter, and a refused `send` is
+//! recorded whatever its tier. While any refusal is open every `send` asks, to
+//! any terminal: the same command can be typed in too many ways to look for
+//! it, and what was allowed for a terminal must not run it.
 //!
 //! - Adds no prompt in a conversation where nothing was refused.
 //! - Any refusal counts — a human's deny, a remembered deny, and the
@@ -29,17 +28,14 @@ use mur_common::hitl::intent::command;
 use mur_common::hitl::pty_grant::sends_only;
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{classify, escalates_after_denial, pty};
-use mur_common::pty_session::command::{Send, possible_sends};
-use mur_common::pty_session::input::commands_of;
-use mur_common::pty_session::keys;
-use mur_common::pty_session::name::SessionName;
+use mur_common::pty_session::keys::encode;
 
 use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
 use crate::hitl::store::{Settled, chat_action_hash};
 use crate::llm::ToolCallResult;
 use crate::task_runner::approval_risk;
-use crate::task_runner::denial_ledger::{Refusal, TypedCommand};
+use crate::task_runner::denial_ledger::Refusal;
 use crate::tools::guarded::lock_terminals;
 
 /// The tier at and above which a refusal is recorded, and the tier an
@@ -49,14 +45,14 @@ const ARMING_TIER: RiskTier = RiskTier::Destructive;
 /// Hashed in place of a tool name, so no call to a real tool has the same key.
 const SEND_KEY: &str = "bash:pty-send";
 
-/// A terminal's name without its suffix, and the command it was started with
-/// when this runtime saw that.
-type Terminal = (String, Option<String>);
+/// Shown with every `send` while a refusal is open.
+const ASKS_AFTER_REFUSAL: &str = "An earlier request was not allowed, so MUR asks before typing \
+     anything into a terminal until you allow that request or start a new conversation.";
 
 impl GuardedToolCall {
     /// `raised` plus [`ARMING_TIER`] for the calls an open refusal lifts:
-    /// every interpreter call and `mur pty send`, or only the refused `send`
-    /// itself. Most-restrictive-wins where both apply.
+    /// every `mur pty send`, and every interpreter call unless only a `send`
+    /// was refused. Most-restrictive-wins where both apply.
     pub(super) async fn lift_after_denial(
         &self,
         task_id: &str,
@@ -69,17 +65,10 @@ impl GuardedToolCall {
         }
         let lifts_others = open.iter().any(|r| r.lifts_others);
         for c in calls {
-            // Marked even when the tier is there already: the `--no-hitl`
-            // waiver settles a `Destructive` call, never a raised one, and
-            // must not run what a person refused.
-            let refused_send = is_send(c) && {
-                let key = self.refusal_key(c);
-                let typed = self.typed_commands(c);
-                open.iter().any(|r| {
-                    r.key == key || r.typed.iter().any(|a| typed.iter().any(|b| a.may_be(b)))
-                })
-            };
-            if refused_send
+            // A `send` is marked even when the tier is there already: the
+            // `--no-hitl` waiver settles a `Destructive` call, never a raised
+            // one, and must not type what a person refused.
+            if is_send(c)
                 || (lifts_others
                     && escalates_after_denial(&c.tool_name, Some(&c.input))
                     && classify(&c.tool_name, Some(&c.input)) < ARMING_TIER)
@@ -94,7 +83,7 @@ impl GuardedToolCall {
     /// Record every call `out` refuses whose gated tier is at least
     /// [`ARMING_TIER`], and every refused `mur pty send`; close the record of
     /// each call a person allowed. `intent` is the tiers without the lift
-    /// above, so refusing `send ls` while one is open starts nothing new.
+    /// above, so a `send ls` refused while one is open is no refused delete.
     pub(super) fn arm_denial_escalation(
         &self,
         task_id: &str,
@@ -133,7 +122,6 @@ impl GuardedToolCall {
                 Refusal {
                     key: self.refusal_key(c),
                     lifts_others: arms,
-                    typed: self.typed_commands(c),
                 },
             );
         }
@@ -160,7 +148,7 @@ impl GuardedToolCall {
         open
     }
 
-    /// What an approval of a refused call is matched on. For a command that
+    /// What a refusal and its approval are matched on. For a command that
     /// only types into terminals and looks at them, that is the bytes typed
     /// and which terminal: its name may have changed since. For anything
     /// else, the hash the decision store keys its answers on.
@@ -169,59 +157,26 @@ impl GuardedToolCall {
         let Some(sends) = sends else {
             return chat_action_hash(&c.tool_name, &c.input, &self.agent_name);
         };
-        let terminals = lock_terminals(&self.terminals);
-        let mut parts: Vec<(Terminal, Vec<u8>)> = Vec::new();
-        for s in &sends {
-            let terminal = SessionName::parse(&s.name)
-                .zip(terminals.started_with(&s.name))
-                .map_or_else(
-                    || (s.name.clone(), None),
-                    |(n, cmd)| (n.stem().to_owned(), Some(cmd.to_owned())),
-                );
-            let bytes = keys::encode(&s.keys, s.literal, false);
-            match parts.last_mut() {
-                Some((last, typed)) if *last == terminal => typed.extend(bytes),
-                _ => parts.push((terminal, bytes)),
-            }
-        }
-        self.send_hash(&serde_json::json!({ "pty_send": parts }))
+        let seen = lock_terminals(&self.terminals);
+        let parts: Vec<_> = sends
+            .iter()
+            .map(|s| {
+                let terminal = seen.first_name(&s.name).unwrap_or(&s.name);
+                // `Up` depends on the terminal's mode; the text `^[[A` does not.
+                let bytes = [false, true].map(|mode| encode(&s.keys, s.literal, mode));
+                (terminal, bytes)
+            })
+            .collect();
+        chat_action_hash(
+            SEND_KEY,
+            &serde_json::json!({ "pty_send": parts }),
+            &self.agent_name,
+        )
     }
 
-    /// Every command the `send`s in `c` may run, each `send` read on its own
-    /// and together with the others to that terminal: two may type one line.
-    fn typed_commands(&self, c: &ToolCallResult) -> Vec<TypedCommand> {
-        let mut texts: Vec<(Option<String>, String)> = Vec::new();
-        let mut whole: HashMap<Option<String>, String> = HashMap::new();
-        for args in command(&c.tool_name, Some(&c.input))
-            .map(possible_sends)
-            .unwrap_or_default()
-        {
-            let Some(send) = Send::parse(&args) else {
-                continue;
-            };
-            let terminal = SessionName::parse(&send.name).map(|n| n.stem().to_owned());
-            let text = pty::typed_text(&send);
-            whole.entry(terminal.clone()).or_default().push_str(&text);
-            texts.push((terminal, text));
-        }
-        texts.extend(whole);
-        let mut out: Vec<TypedCommand> = Vec::new();
-        for (terminal, text) in texts {
-            for typed in commands_of(&text) {
-                let t = TypedCommand {
-                    terminal: terminal.clone(),
-                    hash: self.send_hash(&serde_json::json!({ "command": typed })),
-                };
-                if !out.contains(&t) {
-                    out.push(t);
-                }
-            }
-        }
-        out
-    }
-
-    fn send_hash(&self, what: &serde_json::Value) -> String {
-        chat_action_hash(SEND_KEY, what, &self.agent_name)
+    /// Why `c` asks, when that is a refusal still open.
+    pub(super) fn refusal_note(&self, task_id: &str, c: &ToolCallResult) -> Option<&'static str> {
+        (is_send(c) && !self.denial_ledger.open(task_id).is_empty()).then_some(ASKS_AFTER_REFUSAL)
     }
 
     /// The tier the gate asked about for `c` — the same `approval_risk ∨

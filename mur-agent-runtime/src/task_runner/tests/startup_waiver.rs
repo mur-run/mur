@@ -14,7 +14,7 @@ use mur_common::startup_override::ConfirmedBy;
 
 const NONCE: &str = "nonce-1";
 
-fn waiver() -> StartupWaiver {
+pub(super) fn waiver() -> StartupWaiver {
     StartupWaiver::from_record(&OverrideRecord {
         nonce: NONCE.into(),
         flags: OverrideFlags {

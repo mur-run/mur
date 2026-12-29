@@ -412,6 +412,9 @@ pub(super) fn decide_hitl_with_note(
     if let Some(req) = app.hitl.take() {
         if !allow {
             super::reviewer::on::note_human_deny(app, &req.hitl_id);
+            // The runtime asks again too, but only along this thread, and a
+            // turn cancelled after the no is not part of it.
+            app.drop_terminal_grants();
         }
         app.hitl_resolved_at = Some(std::time::Instant::now());
         if let Some(sid) = &req.step_id {

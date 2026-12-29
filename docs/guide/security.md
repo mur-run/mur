@@ -448,7 +448,12 @@
   about which hosts are trusted and, in a terminal not started with `ssh`,
   commands MUR recognises as using the network. Every new `ssh` connection asks
   too. None of these answers is remembered after the window closes, and `/clear`
-  or another conversation drops them. Allowing further input means trusting the
+  or another conversation drops them. After you refuse an input or a destructive
+  command, or the question times out, nothing you allowed earlier covers any
+  terminal: in that conversation every `mur pty send` MUR can see asks until you
+  allow what was refused. For an input, that is the same input to the same
+  terminal.
+  Allowing further input means trusting the
   agent on that host as that user: MUR does not recognise `DROP TABLE`,
   `find -delete`, a script that deletes files, or a command split over several
   inputs. Use a remote account

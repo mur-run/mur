@@ -13,6 +13,7 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) fn call(id: &str) -> PendingCall {
     PendingCall {
         detail: None,
+        prompt: None,
         call_id: id.into(),
         step_id: format!("step-{id}"),
         tool_name: "bash".into(),

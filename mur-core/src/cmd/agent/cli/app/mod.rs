@@ -761,7 +761,7 @@ mod composer;
 mod keys;
 mod msg;
 mod session;
-pub use session::PreparedChannel;
+pub use session::{PreparedChannel, forget_terminal_grants};
 mod slash;
 mod transcript;
 mod usage;
