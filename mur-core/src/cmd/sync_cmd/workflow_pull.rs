@@ -262,6 +262,7 @@ fn apply_one(
     let touched = modified_after(&path, &marker);
 
     if local.as_deref() != Some(content) {
+        let mut backup = None;
         if let Some(local) = &local {
             let local_hash = content_hash(local);
             if server_hash == synced {
@@ -270,11 +271,18 @@ fn apply_one(
             }
             // `touched` catches an edit that put the last synced content back.
             if local_hash != synced || touched {
-                let saved = save_conflict(mur_dir, name, local.as_bytes())?;
-                report.conflicts.push((name.to_string(), saved));
+                backup = Some(save_conflict(mur_dir, name, local.as_bytes())?);
             }
         }
-        if let Some(saved) = replace(mur_dir, name, &path, content, local.as_deref())? {
+        let replaced = replace(mur_dir, name, &path, content, local.as_deref());
+        // A conflict says the server's version is in use, so it is reported
+        // only once that is true. A failure still names the saved copy.
+        let raced = match &backup {
+            Some(saved) => replaced
+                .with_context(|| format!("a copy of your version is at {}", saved.display()))?,
+            None => replaced?,
+        };
+        for saved in backup.into_iter().chain(raced) {
             report.conflicts.push((name.to_string(), saved));
         }
         report.pulled += 1;
