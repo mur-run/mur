@@ -29,6 +29,22 @@ struct Fake {
     loaded: Mutex<usize>,
     /// How the next comments fail (`None`: one that succeeds), then success.
     failures: Mutex<VecDeque<Option<LocalMediaError>>>,
+    /// Frames that cannot be had before the first of `frames`.
+    lost_frames: Mutex<usize>,
+    /// How many of the next messages cannot be said.
+    unsaid: Mutex<usize>,
+    /// The id of every message, said or not.
+    ids: Mutex<Vec<String>>,
+    /// `load` never returns.
+    stuck: bool,
+}
+
+/// Takes one from `left`; false when none is left.
+fn take(left: &Mutex<usize>) -> bool {
+    let mut left = left.lock().unwrap();
+    let any = *left > 0;
+    *left = left.saturating_sub(1);
+    any
 }
 
 fn too_slow() -> LocalMediaError {
@@ -66,9 +82,15 @@ impl World for Fake {
     }
     async fn load(&self) -> Result<(), LocalMediaError> {
         *self.loaded.lock().unwrap() += 1;
+        if self.stuck {
+            std::future::pending::<()>().await;
+        }
         self.loads.lock().unwrap().pop_front().unwrap_or(Ok(()))
     }
     async fn frame(&self) -> Result<Option<Vec<u8>>, String> {
+        if take(&self.lost_frames) {
+            return Err("the VLC broker did not answer in time".into());
+        }
         Ok(self.frames.lock().unwrap().pop_front())
     }
     async fn describe(&self, _: Vec<u8>, prompt: &str) -> Result<String, LocalMediaError> {
@@ -84,7 +106,11 @@ impl World for Fake {
     async fn busy(&self, _: &str) -> bool {
         self.busy.lock().unwrap().pop_front().unwrap_or(false)
     }
-    async fn say(&self, channel: &str, text: &str) -> Result<(), String> {
+    async fn say(&self, channel: &str, text: &str, id: &str) -> Result<(), String> {
+        self.ids.lock().unwrap().push(id.to_owned());
+        if take(&self.unsaid) {
+            return Err("the disk is full".into());
+        }
         let line = (channel.to_owned(), text.to_owned());
         self.said.lock().unwrap().push(line);
         Ok(())
@@ -140,6 +166,132 @@ async fn a_model_that_does_not_load_is_reported_once_and_the_session_ends() {
 }
 
 #[tokio::test]
+async fn a_model_that_breaks_while_muted_ends_the_session_quietly() {
+    let state = WatchState::default();
+    state.start("chat".into(), DEFAULT_INTERVAL, "en".into());
+    let id = state.listening().unwrap().id;
+    let world = Fake::new(&[true, false]);
+    state.mute();
+    tick(&state, &world).await.unwrap();
+    assert!(state.status().active, "a mute alone does not end it");
+    state.loaded(id, Err(too_slow()));
+    tick(&state, &world).await.unwrap();
+    assert_eq!((state.status().active, world.said()), (false, 0));
+}
+
+/// The real model client, with [`Fake`] for the rest.
+struct RealModel {
+    live: LiveWorld,
+    fake: Fake,
+}
+
+#[async_trait::async_trait]
+impl World for RealModel {
+    async fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+    async fn load(&self) -> Result<(), LocalMediaError> {
+        self.live.load().await
+    }
+    async fn frame(&self) -> Result<Option<Vec<u8>>, String> {
+        self.fake.frame().await
+    }
+    async fn describe(&self, png: Vec<u8>, prompt: &str) -> Result<String, LocalMediaError> {
+        self.live.describe(png, prompt).await
+    }
+    async fn busy(&self, channel: &str) -> bool {
+        self.fake.busy(channel).await
+    }
+    async fn say(&self, channel: &str, text: &str, id: &str) -> Result<(), String> {
+        self.fake.say(channel, text, id).await
+    }
+}
+
+/// Read one HTTP request from `conn`, with its body.
+async fn read_request(conn: &mut tokio::net::TcpStream) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut conn = tokio::io::BufReader::new(conn);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        conn.read_line(&mut line).await.unwrap();
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap();
+        }
+    }
+    conn.read_exact(&mut vec![0; length]).await.unwrap();
+}
+
+/// The clock is only moved while the request waits for its answer, so the test
+/// takes no real time.
+#[tokio::test]
+async fn a_first_answer_that_takes_35_seconds_still_leads_to_a_comment() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+    const FIRST_ANSWER: Duration = Duration::from_secs(35);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (server_asked, server_release) = (asked.clone(), release.clone());
+    tokio::spawn(async move {
+        let body = r#"{"choices":[{"message":{"content":"What a view"}}]}"#;
+        let mut loaded = false;
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            read_request(&mut conn).await;
+            if !std::mem::replace(&mut loaded, true) {
+                server_asked.notify_one();
+                server_release.notified().await;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            // The client may have given up.
+            let _ = conn.write_all(format!("{head}{body}").as_bytes()).await;
+            let _ = conn.shutdown().await;
+        }
+    });
+
+    let entry = mur_common::model::ModelEntry {
+        provider: "openai".into(),
+        model: "seer".into(),
+        base_url: Some(base_url),
+        billing: Some(mur_common::model::BillingMode::Local),
+        ..Default::default()
+    };
+    let nowhere = PathBuf::from("/nonexistent");
+    let identity = Arc::new(AgentIdentity::generate());
+    let live = LiveWorld::new(nowhere.clone(), nowhere.clone(), "a".into(), identity, 1);
+    *live.model.lock().unwrap() = Some(LocalMediaModel::from_entry("m", &entry, &nowhere).unwrap());
+    let fake = Fake::new(&[true, false]);
+    let world = RealModel { live, fake };
+    let state = WatchState::default();
+    state.start("chat".into(), DEFAULT_INTERVAL, "en".into());
+
+    let clock = async {
+        asked.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(FIRST_ANSWER).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let (loaded, ()) = tokio::join!(tick(&state, &world), clock);
+    loaded.unwrap();
+    for _ in 0..2 {
+        tick(&state, &world).await.unwrap();
+    }
+    let said = world.fake.said.lock().unwrap();
+    assert_eq!(*said, [("chat".to_owned(), "What a view".to_owned())]);
+}
+
+#[tokio::test]
 async fn a_comment_that_times_out_loads_the_model_again() {
     let (state, world) = (started(), Fake::new(&[true, false, true]));
     *world.failures.lock().unwrap() = [Some(too_slow())].into();
@@ -176,6 +328,128 @@ async fn a_server_that_stops_ends_the_session_and_says_so() {
     let said = world.said.lock().unwrap();
     assert_eq!(said.len(), 1);
     assert!(said[0].1.contains("http://127.0.0.1:8000"), "{said:?}");
+}
+
+/// A session whose model did not load, and a world that cannot say so `unsaid`
+/// times.
+fn ending(unsaid: usize) -> (Arc<WatchState>, Fake) {
+    let (state, world) = (started(), Fake::new(&[]));
+    state.loaded(state.listening().unwrap().id, Err(server_gone()));
+    *world.unsaid.lock().unwrap() = unsaid;
+    (state, world)
+}
+
+#[tokio::test]
+async fn the_reason_for_ending_is_said_again_until_it_is_heard() {
+    let (state, world) = ending(2);
+    for _ in 0..2 {
+        assert!(tick(&state, &world).await.is_err());
+        assert!(state.status().active);
+    }
+    for _ in 0..2 {
+        tick(&state, &world).await.unwrap();
+    }
+    assert!(!state.status().active);
+    assert_eq!(world.said(), 1);
+    // The line may have been written although saying it failed.
+    let ids = world.ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+
+    let (state, other) = ending(0);
+    tick(&state, &other).await.unwrap();
+    assert_ne!(other.ids.lock().unwrap()[0], ids[0]);
+}
+
+#[tokio::test]
+async fn a_conversation_that_is_gone_does_not_keep_the_session_forever() {
+    let (state, world) = ending(usize::MAX);
+    for _ in 0..MAX_END_TRIES + 5 {
+        let _ = tick(&state, &world).await;
+    }
+    assert!(!state.status().active);
+    assert_eq!(world.ids.lock().unwrap().len(), MAX_END_TRIES as usize);
+}
+
+#[tokio::test]
+async fn frames_that_cannot_be_had_end_the_session_and_say_so() {
+    let (state, world) = (started(), Fake::new(&[]));
+    *world.lost_frames.lock().unwrap() = usize::MAX;
+    for _ in 0..MAX_FRAME_FAILURES + 1 {
+        let _ = tick(&state, &world).await;
+    }
+    assert!(!state.status().active);
+    let said = world.said.lock().unwrap();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].1.contains("did not answer in time"), "{said:?}");
+}
+
+#[tokio::test]
+async fn frames_that_are_no_picture_end_the_session_and_say_so() {
+    let (state, world) = (started(), Fake::new(&[]));
+    *world.frames.lock().unwrap() = vec![b"no picture".to_vec(); 99].into();
+    for _ in 0..MAX_FRAME_FAILURES + 1 {
+        let _ = tick(&state, &world).await;
+    }
+    assert!(!state.status().active);
+    assert_eq!(world.said(), 1);
+}
+
+#[tokio::test]
+async fn a_good_frame_or_a_pause_forgets_the_lost_ones() {
+    for good in [Some(true), None] {
+        let (state, world) = (started(), Fake::new(&[]));
+        for _ in 0..2 {
+            *world.lost_frames.lock().unwrap() = MAX_FRAME_FAILURES as usize - 1;
+            world.frames.lock().unwrap().extend(good.map(png));
+            for _ in 0..MAX_FRAME_FAILURES {
+                let _ = tick(&state, &world).await;
+            }
+        }
+        tick(&state, &world).await.unwrap();
+        assert!(state.status().active, "{good:?}");
+        assert_eq!(world.said(), 0, "{good:?}");
+    }
+}
+
+#[test]
+fn a_closed_player_is_not_a_lost_frame() {
+    use mur_vlc::VlcError;
+    // The broker sends its errors as text.
+    let refused = VlcError::Refused(VlcError::NotRunning.to_string());
+    assert!(player_closed(&VlcError::NotRunning) && player_closed(&refused));
+    for e in [
+        VlcError::BrokerDown,
+        VlcError::NoFrame,
+        VlcError::Refused("no".into()),
+    ] {
+        assert!(!player_closed(&e), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_is_stopped_or_restarted_does_not_wait_for_its_model() {
+    for restart in [false, true] {
+        let state = WatchState::default();
+        state.start("chat".into(), DEFAULT_INTERVAL, "en".into());
+        let mut world = Fake::new(&[]);
+        world.stuck = true;
+        let end = async {
+            tokio::task::yield_now().await;
+            if restart {
+                state.start("other".into(), DEFAULT_INTERVAL, "en".into());
+            } else {
+                state.stop();
+            }
+        };
+        let both = async { tokio::join!(tick(&state, &world), end) };
+        let (ticked, ()) = tokio::time::timeout(Duration::from_secs(5), both)
+            .await
+            .expect("the tick still waits for the old model");
+        ticked.unwrap();
+        assert_eq!(state.status().active, restart);
+        assert!(!restart || state.listening().unwrap().model == Model::Unloaded);
+    }
 }
 
 #[tokio::test]

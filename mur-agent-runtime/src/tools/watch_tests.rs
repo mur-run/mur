@@ -22,7 +22,7 @@ impl World for Ready {
     async fn busy(&self, _: &str) -> bool {
         false
     }
-    async fn say(&self, _: &str, _: &str) -> Result<(), String> {
+    async fn say(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
 }

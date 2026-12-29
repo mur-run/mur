@@ -32,7 +32,8 @@ pub enum RoleSubCmd {
         /// force-frontier:<model-id>.
         #[arg(long)]
         route_policy: Option<String>,
-        /// `media` only: do not ask the model about a test picture first.
+        /// `media` only: do not ask the model about a test picture first. That
+        /// it runs on this machine is checked anyway.
         #[arg(long)]
         no_check: bool,
     },
@@ -94,7 +95,8 @@ pub(crate) async fn cmd_role(
 
 /// Save `entry` as `role` in the registry at `path`. A role naming an unknown
 /// model is refused, and so is a `media` or `triage` model that cannot do that
-/// job.
+/// job. For `media` the server is asked too, because the entry does not show
+/// that Ollama runs the model in its cloud.
 /// `ask` = also show the `media` model a picture, which loads it.
 ///
 /// Returns what the user should know although the role was saved.
@@ -110,13 +112,22 @@ pub async fn set_role(
     match role {
         MEDIA_ROLE => {
             let mur_home = path.parent().unwrap_or(Path::new("."));
+            let mut to_test = None;
             for id in ids(&entry) {
-                LocalMediaModel::from_entry(id, &reg.models[id], mur_home)?;
-            }
-            if ask {
-                let id = &entry.primary;
                 let model = LocalMediaModel::from_entry(id, &reg.models[id], mur_home)?;
-                model.check().await?;
+                let test = ask && *id == entry.primary;
+                match model.check().await {
+                    // It is checked again before it is sent anything.
+                    Err(e @ LocalMediaError::Unreachable { .. }) if !test => {
+                        warnings.push(format!("`{id}` was not checked: {e}"));
+                    }
+                    checked => checked?,
+                }
+                if test {
+                    to_test = Some((id, model));
+                }
+            }
+            if let Some((id, model)) = to_test {
                 eprintln!("Asking `{id}` about a test picture. The first time can take a minute.");
                 model.check_vision().await.map_err(|e| match e {
                     // Most servers refuse a picture their model cannot read.
@@ -145,8 +156,15 @@ pub async fn set_role(
         _ => {}
     }
     ModelRegistry::update(path, |fresh| {
-        // The test above can take a minute; the model may be gone by now.
+        // The test above can take a minute; the model may be gone by now, or
+        // no longer be the one that was tested.
         known(fresh, &entry)?;
+        for id in ids(&entry) {
+            anyhow::ensure!(
+                fresh.models[id] == reg.models[id],
+                "model `{id}` was changed in the registry meanwhile. Run the command again"
+            );
+        }
         fresh.roles.insert(role.to_owned(), entry);
         Ok(())
     })?;

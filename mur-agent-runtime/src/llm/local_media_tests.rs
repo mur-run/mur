@@ -70,7 +70,7 @@ fn ollama_is_dialled_at_v1_and_its_cloud_names_are_refused() {
     for base in ["http://127.0.0.1:11434", "http://127.0.0.1:11434/v1/"] {
         let m = model(&entry("ollama", base)).unwrap();
         assert_eq!(m.base_url, "http://127.0.0.1:11434/v1");
-        assert_eq!(m.ollama.as_deref(), Some("http://127.0.0.1:11434"));
+        assert_eq!(m.ollama.get().unwrap(), "http://127.0.0.1:11434");
     }
     for (name, cloud) in [
         ("gpt-oss:20b-cloud", true),
@@ -156,6 +156,90 @@ async fn ollama_is_recognised_whatever_the_entry_calls_it() {
     let mut named = entry("openai", "http://127.0.0.1:11434/v1");
     named.model = "gpt-oss:20b-cloud".into();
     assert!(model(&named).is_err());
+}
+
+/// Only a server that says it has no version page is known not to be Ollama.
+#[tokio::test]
+async fn a_server_that_does_not_say_what_it_is_is_refused() {
+    for (status, refused) in [
+        (404, false),
+        (405, false),
+        (501, false),
+        (302, true),
+        (401, true),
+        (403, true),
+        (500, true),
+        (503, true),
+    ] {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/version");
+            then.status(status);
+        });
+        let m = model(&entry("openai", &server.url("/v1"))).unwrap();
+        let checked = m.check().await;
+        assert_eq!(checked.is_err(), refused, "{status}: {checked:?}");
+        if let Err(e) = checked {
+            assert!(e.to_string().contains(&status.to_string()), "{e}");
+        }
+    }
+}
+
+/// Ollama behind a proxy that wants the entry's key.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_key_is_sent_with_the_check() {
+    let server = MockServer::start();
+    let with_key = |when: httpmock::When| when.header("authorization", "Bearer k");
+    server.mock(|when, then| {
+        with_key(when.method(GET).path("/api/version"));
+        then.status(200).json_body(json!({ "version": "0.9.0" }));
+    });
+    let mut local = server.mock(|when, then| {
+        with_key(when.method(POST).path("/api/show"));
+        then.status(200)
+            .json_body(json!({ "capabilities": ["vision"] }));
+    });
+    server.mock(|when, then| {
+        with_key(when.method(POST).path("/v1/chat/completions"));
+        then.status(200).json_body(answer("a cat"));
+    });
+    let mut keyed = entry("openai", &server.url("/v1"));
+    keyed.secret = Some(mur_common::secret::SecretRef::Cmd("echo k".into()));
+    let m = model(&keyed).unwrap();
+    assert_eq!(m.check().await, Ok(()));
+    assert_eq!(m.ask(question(Some(b"png"))).await.unwrap(), "a cat");
+
+    local.delete();
+    server.mock(|when, then| {
+        with_key(when.method(POST).path("/api/show"));
+        then.status(200)
+            .json_body(json!({ "remote_host": "https://ollama.com:443", "remote_model": "x" }));
+    });
+    let m = model(&keyed).unwrap();
+    let e = m.check().await.unwrap_err();
+    assert!(e.to_string().contains("another machine"), "{e}");
+}
+
+#[tokio::test]
+async fn an_ollama_the_entry_does_not_name_gets_its_own_thinking_switch() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/api/version");
+        then.status(200).json_body(json!({ "version": "0.9.0" }));
+    });
+    server.mock(|when, then| {
+        when.method(POST).path("/api/show");
+        then.status(200)
+            .json_body(json!({ "capabilities": ["vision"] }));
+    });
+    let mut unnamed = entry("openai", &server.url("/v1"));
+    unnamed.model = "qwen3-vl:8b".into();
+    let m = model(&unnamed).unwrap();
+    assert_eq!(m.check().await, Ok(()));
+    let body = m.body(&question(None));
+    assert_eq!(body["reasoning_effort"], "none");
+    assert!(body.get("chat_template_kwargs").is_none());
 }
 
 #[tokio::test]

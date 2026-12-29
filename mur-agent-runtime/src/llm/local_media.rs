@@ -7,10 +7,12 @@
 //! [`LocalMediaModel::from_entry`] and [`LocalMediaModel::check`].
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use mur_common::llm::{Effort, qwen_enable_thinking};
 use mur_common::model::{MEDIA_ROLE, ModelEntry, ModelRegistry};
+use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
@@ -19,6 +21,8 @@ use crate::sandbox::reqwest_guard::{error_reply, json_reply, url_origin};
 
 /// For questions that must be answered at once if the server is up.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// For reading the key: a keychain may ask the user first.
+const KEY_TIMEOUT: Duration = Duration::from_secs(30);
 /// For the first request, which may have to load the model from disk.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Room for a one-word answer and the few words some models put around it.
@@ -72,8 +76,9 @@ pub struct LocalMediaModel {
     /// OpenAI-compatible base, without a trailing slash.
     base_url: String,
     model: String,
-    /// The server's own address when it is Ollama.
-    ollama: Option<String>,
+    /// The server's own address when it is Ollama: the entry says so, or
+    /// [`Self::check`] found out.
+    ollama: OnceLock<String>,
     secret: Option<mur_common::secret::SecretRef>,
     http: reqwest::Client,
 }
@@ -136,7 +141,10 @@ impl LocalMediaModel {
         if is_ollama_cloud_name(&entry.model) {
             return refuse("Ollama runs this model in the cloud");
         }
-        let ollama = (entry.provider == OLLAMA).then(|| server_root(base).to_owned());
+        let ollama = OnceLock::new();
+        if entry.provider == OLLAMA {
+            let _ = ollama.set(server_root(base).to_owned());
+        }
         // No proxy and no redirects: a frame must not leave this machine.
         let http = super::llm_client_builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -144,7 +152,7 @@ impl LocalMediaModel {
             .map_err(|e| refused(id, e.to_string()))?;
         Ok(Self {
             id: id.to_owned(),
-            base_url: match &ollama {
+            base_url: match ollama.get() {
                 Some(root) => format!("{root}/v1"),
                 None => base.to_owned(),
             },
@@ -159,22 +167,29 @@ impl LocalMediaModel {
     /// itself. Quick: this never loads the model.
     ///
     /// The server is asked whether it is Ollama, because the entry may not say
-    /// so: `provider: openai` names the protocol, and Ollama speaks it too.
+    /// so: `provider: openai` names the protocol, and Ollama speaks it too. A
+    /// server that does not give a clear answer is refused.
     pub async fn check(&self) -> Result<(), LocalMediaError> {
+        let key = tokio::time::timeout(KEY_TIMEOUT, self.key())
+            .await
+            .unwrap_or_else(|_| {
+                let secs = KEY_TIMEOUT.as_secs();
+                Err(self.failed(format!("its key could not be read within {secs} seconds")))
+            })?;
+        let key = key.as_ref();
         let root = server_root(&self.base_url);
-        if self.ollama.is_none() && !self.may_be_ollama(root).await? {
+        let named = self.ollama.get().is_some();
+        if !named && !self.may_be_ollama(root, key).await? {
             return Ok(());
         }
-        let resp = self
+        let request = self
             .http
             .post(format!("{root}/api/show"))
             .json(&json!({ "model": self.model }))
-            .timeout(CHECK_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| self.unreachable(e))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            if self.ollama.is_none() {
+            .timeout(CHECK_TIMEOUT);
+        let resp = self.send(request, key).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            if !named {
                 // Another server with a version page, or an Ollama without the
                 // model, which then fails by itself.
                 return Ok(());
@@ -182,7 +197,7 @@ impl LocalMediaModel {
             let why = format!("Ollama does not have it. Run `ollama pull {}`", self.model);
             return Err(refused(&self.id, why));
         }
-        let shown: Value = self.reply(resp, None).await?;
+        let shown: Value = self.reply(resp, key).await?;
         // Ollama sets these on a model it forwards to another host.
         let forwarded = ["remote_host", "remote_model"]
             .iter()
@@ -193,25 +208,64 @@ impl LocalMediaModel {
                 "Ollama runs this model on another machine".into(),
             ));
         }
+        self.ollama.get_or_init(|| root.to_owned());
         Ok(())
     }
 
     /// Whether the server at `root` has Ollama's version page. An error means
-    /// that nothing answers there.
-    async fn may_be_ollama(&self, root: &str) -> Result<bool, LocalMediaError> {
-        let resp = self
+    /// that it cannot be told: nothing answers there, or not with a yes or no.
+    async fn may_be_ollama(
+        &self,
+        root: &str,
+        key: Option<&SecretString>,
+    ) -> Result<bool, LocalMediaError> {
+        let request = self
             .http
             .get(format!("{root}/api/version"))
-            .timeout(CHECK_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| self.unreachable(e))?;
-        // Some servers answer 200 to every path.
-        Ok(resp.status().is_success()
-            && self
-                .reply(resp, None)
-                .await
-                .is_ok_and(|v| v["version"].is_string()))
+            .timeout(CHECK_TIMEOUT);
+        let resp = self.send(request, key).await?;
+        match resp.status() {
+            // Some servers answer 200 to every path.
+            s if s.is_success() => {
+                let page = resp.bytes().await.map_err(|e| self.unreachable(e))?;
+                Ok(serde_json::from_slice::<Value>(&page).is_ok_and(|v| v["version"].is_string()))
+            }
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => Ok(false),
+            s => Err(refused(
+                &self.id,
+                format!(
+                    "its server answered `{s}` when asked whether it is Ollama, so it is not \
+                     known whether the model runs on this machine. If the server needs a key, \
+                     check the `secret` of the entry"
+                ),
+            )),
+        }
+    }
+
+    async fn send(
+        &self,
+        mut request: reqwest::RequestBuilder,
+        key: Option<&SecretString>,
+    ) -> Result<reqwest::Response, LocalMediaError> {
+        if let Some(key) = key {
+            request = request.bearer_auth(key.expose_secret());
+        }
+        request.send().await.map_err(|e| self.unreachable(e))
+    }
+
+    async fn key(&self) -> Result<Option<SecretString>, LocalMediaError> {
+        let Some(secret) = &self.secret else {
+            return Ok(None);
+        };
+        // A sealed agent may only have the value read before the seal.
+        if let Some(key) = secret.resolve_preseal_cached() {
+            return Ok(Some(key));
+        }
+        let key = secret.resolve().await;
+        key.map(Some)
+            .map_err(|e| self.failed(format!("its key cannot be read: {e}")))
     }
 
     /// Send a picture and wait for any answer, so that the next one is quick.
@@ -258,25 +312,12 @@ impl LocalMediaModel {
     }
 
     async fn answer(&self, ask: &Ask<'_>) -> Result<String, LocalMediaError> {
-        let key = match &self.secret {
-            None => None,
-            // A sealed agent may only have the value read before the seal.
-            Some(r) => Some(match r.resolve_preseal_cached() {
-                Some(key) => key,
-                None => r
-                    .resolve()
-                    .await
-                    .map_err(|e| self.failed(format!("its key cannot be read: {e}")))?,
-            }),
-        };
-        let mut request = self
+        let key = self.key().await?;
+        let request = self
             .http
             .post(format!("{}/chat/completions", self.base_url))
             .json(&self.body(ask));
-        if let Some(key) = &key {
-            request = request.bearer_auth(key.expose_secret());
-        }
-        let resp = request.send().await.map_err(|e| self.unreachable(e))?;
+        let resp = self.send(request, key.as_ref()).await?;
         let reply: Value = self.reply(resp, key.as_ref()).await?;
         reply["choices"][0]["message"]["content"]
             .as_str()
@@ -314,7 +355,7 @@ impl LocalMediaModel {
         }
         // A model that thinks first spends `max_tokens` on it and returns no
         // answer. Ollama and the other servers have different switches.
-        if self.ollama.is_some() {
+        if self.ollama.get().is_some() {
             body["reasoning_effort"] = json!("none");
         } else if let Some(on) = qwen_enable_thinking(&self.model, Effort::Low) {
             body["chat_template_kwargs"] = json!({ "enable_thinking": on });

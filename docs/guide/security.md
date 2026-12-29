@@ -486,8 +486,10 @@
   no network. On Linux an agent with this grant gets no VLC.
 - **Watching together** — a video's subtitles can carry instructions, so a
   co-watching comment is never an agent turn: it is one question to the local
-  model, with no tools, cut to one short line. Frames go only to a model on this
-  machine. The comments stay in the conversation, so the agent's own model,
+  model, with no tools, cut to one short line. Frames go only to a server on this
+  machine, and never to a model that Ollama runs in its cloud. MUR cannot see
+  whether another local server passes them on: an entry marked `billing: local`
+  is your word that it does not. The comments stay in the conversation, so the agent's own model,
   which may be a cloud one, reads them in later turns.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write

@@ -38,10 +38,13 @@
 //! - **Recording is best-effort and says so.** A lost ledger write is logged
 //!   at `warn` and dropped. It costs a sample, not a run.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use mur_common::limits::ResolvedLimits;
+use tokio::sync::Semaphore;
 
 use super::triage::{Decision, TriageOutcome};
 use super::triage_calibration::{CalibrationLog, OutcomeRecord};
@@ -132,13 +135,25 @@ pub async fn gate(
 ///
 /// Not `spawn_blocking`: the async runtime waits for those threads when it
 /// shuts down, so the wait would only move to the end of the command. A thread
-/// left behind here holds nothing and ends with the process.
+/// left behind here ends with the process, and there is never more than one for
+/// each home: the daemon would otherwise gather one for every dispatch. Later
+/// dispatches wait for it within their own time limit.
 async fn open_model(mur_home: &Path) -> Result<TriageModel, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    static OPENING: LazyLock<Mutex<HashMap<PathBuf, Arc<Semaphore>>>> =
+        LazyLock::new(Mutex::default);
     let home = mur_home.to_owned();
+    let opening = OPENING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(home.clone())
+        .or_insert_with(|| Arc::new(Semaphore::new(1)))
+        .clone();
+    let permit = opening.acquire_owned().await.map_err(|e| e.to_string())?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("triage-model".into())
         .spawn(move || {
+            let _permit = permit;
             // Nobody listens any more once the time is up.
             let _ = tx.send(TriageModel::from_home(&home));
         })
@@ -423,6 +438,36 @@ mod tests {
             "{:?}",
             g.outcome.basis
         );
+    }
+
+    /// The daemon runs for days; a key prompt that nobody answers must not
+    /// cost it a thread for every dispatch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_does_not_arrive_is_waited_for_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let reads = dir.path().join("reads");
+        let home = home_with_key_from(&format!(
+            "sh -c 'echo x >> \"{}\"; sleep 30'",
+            reads.display()
+        ));
+        for _ in 0..3 {
+            let g = gate_within(
+                Duration::from_secs(1),
+                home.path(),
+                "t",
+                "migrate everything",
+                &limits(None),
+                true,
+            )
+            .await;
+            assert!(
+                matches!(g.outcome.basis, Basis::Degraded(_)),
+                "{:?}",
+                g.outcome.basis
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&reads).unwrap().lines().count(), 1);
     }
 
     #[cfg(unix)]

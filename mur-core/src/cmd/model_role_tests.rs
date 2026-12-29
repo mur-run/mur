@@ -156,3 +156,138 @@ async fn a_provider_triage_can_never_use_is_refused() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(saved(&file, TRIAGE_ROLE).as_deref(), Some("keyed"));
 }
+
+/// A server that can see, and is an Ollama that runs its model elsewhere.
+async fn ollama_with_a_cloud_model() -> MockServer {
+    let server = server(says("Red.")).await;
+    let version = serde_json::json!({ "version": "0.9.0" });
+    let remote = serde_json::json!({
+        "remote_host": "https://ollama.com:443", "remote_model": "x"
+    });
+    for (verb, page, body) in [
+        ("GET", "/api/version", version),
+        ("POST", "/api/show", remote),
+    ] {
+        Mock::given(method(verb))
+            .and(path(page))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+/// The entry does not show it; only the server knows.
+#[tokio::test]
+async fn every_media_model_is_checked_with_its_server_even_without_the_picture() {
+    let cloud = ollama_with_a_cloud_model().await;
+    let sees = server(says("Red.")).await;
+    let (_tmp, file) = registry(&format!("{}/v1", sees.uri()));
+    ModelRegistry::update(&file, |reg| {
+        let mut hidden = reg.models["local"].clone();
+        hidden.base_url = Some(format!("{}/v1", cloud.uri()));
+        reg.models.insert("hidden".into(), hidden);
+        Ok(())
+    })
+    .unwrap();
+    let mut fallback = role("local");
+    fallback.fallback = Some("hidden".into());
+    for entry in [role("hidden"), fallback] {
+        for ask in [true, false] {
+            let e = set_role(&file, MEDIA_ROLE, entry.clone(), ask)
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("another machine"), "{e}");
+            assert_eq!(saved(&file, MEDIA_ROLE), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_changes_during_the_test_is_not_saved() {
+    let (_tmp, file) = registry("http://127.0.0.1:1/v1");
+    let changed = file.clone();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            ModelRegistry::update(&changed, |reg| {
+                let cloud = reg.models["cloud"].clone();
+                reg.models.insert("local".into(), cloud);
+                Ok(())
+            })
+            .unwrap();
+            says("Red.")
+        })
+        .mount(&server)
+        .await;
+    ModelRegistry::update(&file, |reg| {
+        reg.models.get_mut("local").unwrap().base_url = Some(format!("{}/v1", server.uri()));
+        Ok(())
+    })
+    .unwrap();
+    let e = set_role(&file, MEDIA_ROLE, role("local"), true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("changed"), "{e}");
+    assert_eq!(saved(&file, MEDIA_ROLE), None);
+}
+
+/// Nothing is sent to it now, and it is checked again before it is used.
+#[tokio::test]
+async fn a_media_server_that_is_down_is_only_a_warning_without_the_picture() {
+    // Port 1 is reserved and nothing listens there.
+    let (_tmp, file) = registry("http://127.0.0.1:1/v1");
+    assert!(
+        set_role(&file, MEDIA_ROLE, role("local"), true)
+            .await
+            .is_err()
+    );
+    assert_eq!(saved(&file, MEDIA_ROLE), None);
+    let warnings = set_role(&file, MEDIA_ROLE, role("local"), false)
+        .await
+        .unwrap();
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("not answering"),
+        "{warnings:?}"
+    );
+    assert_eq!(saved(&file, MEDIA_ROLE).as_deref(), Some("local"));
+}
+
+/// Otherwise a model that thinks first may use up its answer on that.
+#[tokio::test]
+async fn the_test_picture_switches_thinking_off_the_way_ollama_expects() {
+    let server = MockServer::start().await;
+    let ok = |body| ResponseTemplate::new(200).set_body_json(body);
+    for (verb, page, body) in [
+        (
+            "GET",
+            "/api/version",
+            serde_json::json!({ "version": "0.9.0" }),
+        ),
+        (
+            "POST",
+            "/api/show",
+            serde_json::json!({ "capabilities": ["vision"] }),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(page))
+            .respond_with(ok(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({ "reasoning_effort": "none" }),
+        ))
+        .respond_with(says("Red."))
+        .mount(&server)
+        .await;
+    let (_tmp, file) = registry(&format!("{}/v1", server.uri()));
+    set_role(&file, MEDIA_ROLE, role("local"), true)
+        .await
+        .unwrap();
+    assert_eq!(saved(&file, MEDIA_ROLE).as_deref(), Some("local"));
+}
