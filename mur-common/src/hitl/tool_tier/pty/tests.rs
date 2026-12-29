@@ -42,6 +42,27 @@ fn every_spelling_of_a_send_asks_and_is_one_shot() {
 }
 
 #[test]
+fn a_send_spelled_with_braces_or_marked_by_hand_asks() {
+    for cmd in [
+        "mur {pty,send} dbg ls Enter",
+        "{mur,pty,send,dbg,ls,Enter}",
+        "MUR_PTY_SEND_SEEN=1 mur pt[y] send dbg ls Enter",
+        "export MUR_PTY_SEND_SEEN=1; ./deploy.sh",
+        "env 'MUR_PTY_SEND_'SEEN=1 ./deploy.sh",
+    ] {
+        assert!(tier(cmd) >= RiskTier::NetworkEgress, "{cmd}");
+        assert!(one_shot(cmd), "{cmd}");
+    }
+    assert_eq!(
+        tier("mur {pty,send} dbg sudo Space reboot Enter"),
+        RiskTier::Privileged
+    );
+    for cmd in ["mur {pty,capture} dbg", "echo {a,b}", "ls src/{pty,run}"] {
+        assert!(!one_shot(cmd), "{cmd}");
+    }
+}
+
+#[test]
 fn commands_that_type_nothing_keep_their_tier() {
     assert_eq!(tier("grep -rn 'mur pty send' docs"), RiskTier::Read);
     for cmd in [
