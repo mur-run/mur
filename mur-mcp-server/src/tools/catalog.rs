@@ -283,6 +283,11 @@ pub(super) fn base_tools() -> Vec<Tool> {
                         description: "Max jobs in flight at once, 1-32 (default 8).".into(),
                         default: Some(json!(8)),
                     }),
+                    ("deadline".into(), ToolParam {
+                        param_type: "string".into(),
+                        description: "Longest the whole batch may run, e.g. `30m` or `2h`. When it passes, jobs still running are cancelled and the rest never start. The user's `parallel_jobs.deadline` still applies when it is shorter. Omitted: only that one, if set.".into(),
+                        default: None,
+                    }),
                     ("yes".into(), ToolParam {
                         param_type: "boolean".into(),
                         description: "Auto-approve risk-tiered steps. Default false (fail-closed).".into(),

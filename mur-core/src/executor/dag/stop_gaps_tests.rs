@@ -17,7 +17,7 @@ use std::sync::{Condvar, Mutex};
 /// broken test fails instead of hanging CI.
 const TURN_CEILING: Duration = Duration::from_secs(20);
 
-pub(super) fn sockets_enabled(test: &str) -> bool {
+pub(crate) fn sockets_enabled(test: &str) -> bool {
     let on = std::env::var("MUR_TEST_SOCKETS").as_deref() == Ok("1");
     if !on {
         eprintln!("skipping {test}: set MUR_TEST_SOCKETS=1");
@@ -27,10 +27,10 @@ pub(super) fn sockets_enabled(test: &str) -> bool {
 
 /// A one-way latch a fake member's threads wait on.
 #[derive(Clone, Default)]
-pub(super) struct Gate(Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
 impl Gate {
-    pub(super) fn open(&self) {
+    pub(crate) fn open(&self) {
         let (lock, cv) = &*self.0;
         *lock.lock().unwrap() = true;
         cv.notify_all();
@@ -40,7 +40,7 @@ impl Gate {
     /// it must fail rather than carry on down a path its name does not claim.
     /// Inside a fake member the panic is recorded by [`fake_member`] and
     /// surfaced by [`assert_members_ok`].
-    pub(super) fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let (lock, cv) = &*self.0;
         let g = lock.lock().unwrap();
         let (_g, timed_out) = cv.wait_timeout_while(g, TURN_CEILING, |o| !*o).unwrap();
@@ -133,7 +133,7 @@ fn wait_for_handlers(home: &Path) {
 
 /// Fail the test if any fake member under `home` panicked. Waits for the
 /// member's handlers to finish first, including ones the run abandoned.
-pub(super) fn assert_members_ok(home: &Path) {
+pub(crate) fn assert_members_ok(home: &Path) {
     wait_for_handlers(home);
     let failures = MEMBER_FAILURES
         .lock()
@@ -143,17 +143,17 @@ pub(super) fn assert_members_ok(home: &Path) {
     assert!(failures.is_empty(), "a fake member failed: {failures:?}");
 }
 
-pub(super) fn ok(req: &serde_json::Value, result: serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn ok(req: &serde_json::Value, result: serde_json::Value) -> Option<serde_json::Value> {
     Some(serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
 }
 
-pub(super) fn rpc_err(req: &serde_json::Value, message: &str) -> Option<serde_json::Value> {
+pub(crate) fn rpc_err(req: &serde_json::Value, message: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({"jsonrpc":"2.0","id":req["id"],
         "error":{"code":-32000,"message":message}}))
 }
 
 /// The delegate's answer once its turn was cancelled.
-pub(super) fn canceled_task(req: &serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn canceled_task(req: &serde_json::Value) -> Option<serde_json::Value> {
     ok(
         req,
         serde_json::json!({ "id": req["params"]["task_id"], "status": { "state": "canceled" } }),
@@ -162,7 +162,7 @@ pub(super) fn canceled_task(req: &serde_json::Value) -> Option<serde_json::Value
 
 /// A `tasks/get` answer for an ended turn that reports its usage, so a failed
 /// step's late-usage recovery returns at once instead of waiting out its grace.
-pub(super) fn ended_with_usage(req: &serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn ended_with_usage(req: &serde_json::Value) -> Option<serde_json::Value> {
     ok(
         req,
         serde_json::json!({ "id": req["params"]["id"], "state": "canceled",
@@ -173,7 +173,7 @@ pub(super) fn ended_with_usage(req: &serde_json::Value) -> Option<serde_json::Va
 /// Register a running member `name` on a unix socket under `home`. Every
 /// request is answered by `handler` on its own thread (so it may block);
 /// `None` drops the connection without a reply — a transport failure.
-pub(super) fn fake_member<H>(home: &Path, name: &str, handler: H)
+pub(crate) fn fake_member<H>(home: &Path, name: &str, handler: H)
 where
     H: Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
 {
@@ -271,7 +271,7 @@ async fn run_stoppable(
     (out.status, events)
 }
 
-pub(super) fn delegate(id: &str, member: &str) -> ProcedureStep {
+pub(crate) fn delegate(id: &str, member: &str) -> ProcedureStep {
     ProcedureStep {
         id: Some(id.into()),
         description: format!("{id} research"),

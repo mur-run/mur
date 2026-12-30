@@ -432,6 +432,11 @@ pub fn load(mur_home: &Path, run_id: &str) -> Result<Option<RunState>> {
     load_from(&run_path(mur_home, run_id))
 }
 
+/// [`load`] of the record in `dir` (from [`record_dir`]), no id search.
+pub fn load_dir(dir: &Path) -> Result<Option<RunState>> {
+    load_from(&dir.join(RUN_FILE))
+}
+
 /// [`load`] from the directory [`run_dir_in`] resolves. For reporting; a
 /// decision that trusts the record uses [`load_in_fleet`].
 pub fn load_scoped(mur_home: &Path, fleet: Option<&str>, run_id: &str) -> Result<Option<RunState>> {

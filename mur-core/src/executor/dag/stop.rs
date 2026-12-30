@@ -17,6 +17,7 @@ use anyhow::{Result, anyhow};
 use serde_json::Value;
 
 use super::DagExecOptions;
+use crate::run_status::{RunKind, State, store};
 
 /// "Has the operator asked this run to stop?" MUST be cheap: it is polled
 /// once a second for every in-flight delegate.
@@ -39,6 +40,9 @@ pub const PAUSED_REASON: &str =
 pub const CANCELED_REASON: &str =
     "canceled: `mur fleet cancel` ended this job; the loop continues with the next one";
 
+/// What a step halted by `mur job stop` says about itself.
+pub(crate) const JOB_STOPPED_REASON: &str = "stopped: `mur job stop` ended this run";
+
 /// Why a run was halted from outside. `Stop` is the kill-switch and ends the
 /// run for good; `Pause` halts it the same way but leaves it resumable, so the
 /// executor must close the channel differently (pause/resume design §5.2).
@@ -50,11 +54,13 @@ pub const CANCELED_REASON: &str =
 /// does; it carries the text halted steps report, so a limit is never
 /// mistaken for an operator's `mur fleet stop` (#2130). `Cancel` ends one job
 /// the same way but is not a fleet-wide stop: the run halts as `Stopped` and
-/// its steps carry [`CANCELED_REASON`]. Precedence, highest first: Stop,
-/// Cancel, Limit, PauseNow, Pause.
+/// its steps carry [`CANCELED_REASON`]. `JobStop` is `mur job stop` (#3313),
+/// for the runs that belong to no fleet. Precedence, highest first: Stop,
+/// JobStop, Cancel, Limit, PauseNow, Pause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HaltReason {
     Stop,
+    JobStop,
     Pause,
     PauseNow,
     Cancel,
@@ -85,6 +91,29 @@ impl HaltReason {
 /// of pause when both are set.
 pub type HaltSignal = Arc<dyn Fn() -> Option<HaltReason> + Send + Sync>;
 
+/// `opts` with `mur job stop` on this run as a halt, ahead of the caller's own
+/// (#3313). The run's record is the request: the command marks it `stopped`.
+/// A fleet run is left alone: its kill-switch is `mur fleet stop`, already in
+/// `opts`.
+pub(super) fn with_job_stop<'a>(
+    opts: &DagExecOptions<'a>,
+    recorded: Option<RunKind>,
+    record_dir: &Path,
+) -> DagExecOptions<'a> {
+    let mut opts = opts.clone();
+    if recorded.is_some_and(|kind| kind != RunKind::Fleet) {
+        let (dir, halt) = (record_dir.to_path_buf(), opts.halt.take());
+        opts.halt = Some(Arc::new(move || {
+            let record = store::load_dir(&dir).ok().flatten();
+            if record.is_some_and(|r| r.state == State::Stopped) {
+                return Some(HaltReason::JobStop);
+            }
+            halt.as_ref().and_then(|h| h())
+        }));
+    }
+    opts
+}
+
 /// Why the run should halt right now, if it should. The plain `stop` signal
 /// is always a [`HaltReason::Stop`] and is read first, so a stop outranks a
 /// pause whichever signal carried it.
@@ -112,6 +141,7 @@ pub(super) fn interrupt_requested(opts: &DagExecOptions<'_>) -> bool {
 pub(super) fn halted_reason_text(opts: &DagExecOptions<'_>) -> String {
     match halt_reason(opts) {
         Some(r) if r.is_pause() => PAUSED_REASON.to_string(),
+        Some(HaltReason::JobStop) => JOB_STOPPED_REASON.to_string(),
         Some(HaltReason::Cancel) => CANCELED_REASON.to_string(),
         Some(HaltReason::Limit(why)) => why,
         _ => STOPPED_REASON.to_string(),
