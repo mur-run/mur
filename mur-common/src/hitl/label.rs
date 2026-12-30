@@ -35,6 +35,10 @@ const FILE_PATH_KEY: &str = "path";
 const SHELL_TOOLS: &[&str] = &["bash"];
 const SHELL_COMMAND_KEY: &str = "command";
 
+/// Commands that only prepare the shell for the ones after them. An agent
+/// starts most of its commands with `cd <dir> &&` or `cd <dir> || exit`.
+const SETUP_COMMANDS: &[&str] = &["cd", "pushd", "set", "export", "umask", "exit"];
+
 const ELLIPSIS: char = '…';
 
 /// `tool`, `tool: summary` or `tool [risk]: summary`, redacted and at most
@@ -122,7 +126,8 @@ fn keep_tail(host: &str, max: usize) -> String {
         .collect()
 }
 
-/// The leading command words: skip `NAME=value` env prefixes, then keep
+/// The leading words of the first command that does more than set up the
+/// shell, or of the first one when none does: skip `NAME=value` env prefixes, then keep
 /// unquoted words while they look like a program or subcommand name, at most
 /// [`SHELL_LABEL_MAX_WORDS`]. The first word may be a path (`./x`,
 /// `/usr/bin/x`); later words must be lowercase letters and `-`/`_` only, so
@@ -131,10 +136,14 @@ fn keep_tail(host: &str, max: usize) -> String {
 /// heuristic — the redactors behind it are the backstop, not this filter.
 fn shell_head(command: &str) -> String {
     let commands = shell_words::parse(command);
-    let Some(first) = commands.first() else {
+    let Some(named) = commands
+        .iter()
+        .find(|c| !only_sets_up(c))
+        .or(commands.first())
+    else {
         return String::new();
     };
-    let mut words = ssh_host::without_assignments(&first.words)
+    let mut words = ssh_host::without_assignments(&named.words)
         .iter()
         .take_while(|w| !w.quoted && !w.unknown)
         .map(|w| w.text.as_str());
@@ -146,6 +155,15 @@ fn shell_head(command: &str) -> String {
         .take(SHELL_LABEL_MAX_WORDS)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A setup command that runs another one (`cd "$(…)"`) is not only setup, and
+/// neither is text that could not be split.
+fn only_sets_up(c: &shell_words::Command) -> bool {
+    let word = ssh_host::without_assignments(&c.words).first();
+    !c.misread
+        && c.substitutions.is_empty()
+        && word.is_none_or(|w| !w.quoted && !w.unknown && SETUP_COMMANDS.contains(&w.text.as_str()))
 }
 
 fn is_program(w: &str) -> bool {
@@ -235,6 +253,23 @@ mod tests {
         assert_eq!(l("cargo build"), "bash: cargo build");
         assert_eq!(l("ls"), "bash: ls");
         clean(&l("python3 -c 'os.hunter2.chmod(1)'"), &["hunter2"]);
+    }
+
+    /// An agent's commands mostly start with `cd <dir> &&`, so naming the
+    /// first one said nothing about what was asked.
+    #[test]
+    fn a_command_that_only_sets_up_the_shell_is_passed_over() {
+        let l = |c: &str| decision_label("bash", &json!({ "command": c }));
+        for c in [
+            "cd /x && cargo test -p a",
+            "set -e\ncd /x || exit 1\ncargo test",
+            "A=b; export C=d; umask 077; cargo test",
+        ] {
+            assert_eq!(l(c), "bash: cargo test", "{c:?}");
+        }
+        // Nothing else to name, or it runs a command of its own.
+        assert_eq!(l("cd /x"), "bash: cd");
+        assert_eq!(l("cd \"$(make dir)\" && cargo test"), "bash: cd");
     }
 
     #[test]
@@ -408,6 +443,8 @@ mod tests {
         for (tool, value, secrets) in cases {
             let key = if tool == "bash" { "command" } else { "path" };
             let label = decision_label(tool, &json!({ key: value }));
+            clean(&label, &secrets);
+            let label = decision_label(tool, &json!({ key: format!("cd x && {value}") }));
             clean(&label, &secrets);
         }
     }

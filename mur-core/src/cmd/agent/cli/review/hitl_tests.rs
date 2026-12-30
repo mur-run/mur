@@ -14,6 +14,7 @@ use crate::cmd::agent::cli::ReviewEsc;
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::hitl::expire_stale_hitl;
 use crate::cmd::agent::cli::key_dispatch::handle_event;
+use crate::cmd::agent::cli::notify::take_sent;
 use crate::cmd::agent::cli::stream::{HitlRequest, StreamMsg};
 use crate::cmd::agent::cli::stream_handler::handle_stream;
 use crate::cmd::fleet::review::murmur::bridge::{DriverReq, HitlOrigin};
@@ -266,4 +267,17 @@ async fn a_new_conversation_keeps_the_review_gate() {
     assert_eq!(app.hitl_origin, HitlOrigin::Review);
     handle_event(&mut app, key(KeyCode::Enter), &tx()).await;
     assert_eq!(rx.try_recv(), Ok(true));
+}
+
+#[tokio::test]
+async fn an_unfocused_window_says_whose_call_waits_and_what_it_runs() {
+    let (_h, mut app) = attached_app();
+    app.focused = false;
+    let _rx = gate(&mut app, req("H-1", "cd /x && make install"));
+    let sent = take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].1,
+        "Review approval needed: alpha · bash: make install"
+    );
 }
