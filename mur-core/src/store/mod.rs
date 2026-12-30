@@ -8,6 +8,7 @@ pub mod embedding;
 pub mod entitlements_pin;
 pub mod pipeline_yaml;
 pub mod spot_rate;
+pub mod user_files;
 pub mod vector;
 pub mod versioned;
 pub mod workflow_yaml;

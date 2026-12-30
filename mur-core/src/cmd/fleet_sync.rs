@@ -1,6 +1,7 @@
 //! Fleet-sync (Pro) — manifest management, change builders, apply, push/pull.
 //! See spec: `docs/superpowers/specs/2026-05-29-fleet-sync-pro-design.md`.
 
+use crate::store::user_files;
 use anyhow::{Context, Result, bail};
 use mur_common::model::ModelRegistry;
 use mur_common::sync_types::{FleetChange, FleetEntity, FleetEntityType};
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod apply;
-pub use apply::{ApplyReport, apply_fleet_pull, apply_fleet_skill_pull};
+pub use apply::{ApplyReport, apply_fleet_pull};
 mod conflict;
 pub use conflict::Prefer;
 pub(crate) mod device_local;
@@ -138,7 +139,11 @@ pub fn build_fleet_model_changes(
         }
         let body = serde_yaml_ng::to_string(&entry)?;
         let ch = hash(&body);
-        if manifest.get(key).map(|m| m.content_hash.as_str()) != Some(ch.as_str()) {
+        // A held one counts as changed, so that --force-local can settle it.
+        if manifest
+            .get(key)
+            .is_none_or(|m| m.held || m.content_hash != ch)
+        {
             changes.push(FleetChange {
                 action: "upsert".into(),
                 logical_id: key.clone(),
@@ -188,7 +193,7 @@ pub fn build_fleet_skill_changes(
         let stored = manifest.get(&skill_name);
         let hash_match = stored.map(|m| m.content_hash.as_str()) == Some(content_hash.as_str());
         let tail_match = stored.map(|m| m.events_tail) == Some(events_tail);
-        if hash_match && tail_match {
+        if hash_match && tail_match && !stored.is_some_and(|m| m.held) {
             continue;
         }
 
@@ -272,6 +277,36 @@ fn read_version(mur_dir: &Path, etype: FleetEntityType) -> i64 {
 
 fn manifest_path(mur_dir: &Path, etype: FleetEntityType) -> PathBuf {
     mur_dir.join(format!(".fleet_manifest_{}.json", etype.path_segment()))
+}
+
+/// The manifest, and the version up to which this device has pulled.
+///
+/// A damaged manifest no longer says what is held, and a push would overwrite
+/// that unseen. So this device then starts over from version 0, where the server
+/// refuses a push until a pull has compared everything again.
+fn load_state(mur_dir: &Path, etype: FleetEntityType) -> Result<(FleetManifest, i64)> {
+    let path = manifest_path(mur_dir, etype);
+    let manifest = match read_if_exists(&path) {
+        // Builds before 2.116.2 did not write one on a pull.
+        Ok(None) => Some(FleetManifest::new()),
+        Ok(Some(text)) => serde_json::from_str(&text).ok(),
+        Err(_) => None,
+    };
+    if let Some(manifest) = manifest {
+        return Ok((manifest, read_version(mur_dir, etype)));
+    }
+    eprintln!(
+        "  ⚠ {} cannot be read, so everything is compared with the server again",
+        path.display()
+    );
+    std::fs::write(version_path(mur_dir, etype), "0")?;
+    Ok((FleetManifest::new(), 0))
+}
+
+/// How many entities have a version on the server that is not on this device.
+fn count_held(mur_dir: &Path, etype: FleetEntityType) -> usize {
+    let manifest = load_manifest(&manifest_path(mur_dir, etype));
+    manifest.values().filter(|m| m.held).count()
 }
 
 /// Record the pushed content hash and version for each changed entity.
@@ -385,8 +420,7 @@ pub async fn fleet_pull(
     prefer: Prefer,
 ) -> Result<ApplyReport> {
     let mp = manifest_path(mur_dir, etype);
-    let mut manifest = load_manifest(&mp);
-    let mut stored = read_version(mur_dir, etype);
+    let (mut manifest, mut stored) = load_state(mur_dir, etype)?;
     let mut since = pull_since(&manifest, stored);
     let mut resp = fetch_since(base, token, etype, since).await?;
     if resp.version < stored {
@@ -405,9 +439,13 @@ pub async fn fleet_pull(
     }
     conflict::drop_known(etype, &mut resp.entities, &manifest);
     conflict::forget_refused(&mut manifest);
-    let (apply, clashes) = conflict::resolve(mur_dir, etype, &resp.entities, &manifest, prefer)?;
-    let mut report = apply_fleet_pull(mur_dir, etype, &apply)?;
-    report.skipped.extend(clashes);
+    let resolver = conflict::Resolver {
+        mur_dir,
+        etype,
+        manifest: &manifest,
+        prefer,
+    };
+    let report = apply::apply_pulled(&resp.entities, &resolver)?;
     conflict::print_skipped(etype, &resp.entities, &report.skipped, prefer);
     // Before the version: once that advances, only the hold brings these back.
     update_held(&mut manifest, &resp.entities, &report.skipped);
@@ -452,7 +490,7 @@ pub async fn fleet_push(
 
     for attempt in 0..2 {
         // Built again after a conflict: the pull changed files and manifest.
-        let mut manifest = load_manifest(&mp);
+        let (mut manifest, base_version) = load_state(mur_dir, etype)?;
         conflict::forget_refused(&mut manifest);
         let mut changes = build_changes(mur_dir, etype, &manifest)?;
         if !force_local {
@@ -462,7 +500,6 @@ pub async fn fleet_push(
         if changes.is_empty() {
             return Ok(None);
         }
-        let base_version = read_version(mur_dir, etype);
         let req = FleetPushRequest {
             base_version,
             entity_type: etype,
@@ -508,8 +545,13 @@ pub async fn fleet_push(
     bail!("fleet push exhausted retries")
 }
 
+/// Held during a sync, because two at once would mix up what they record.
+const LOCK_FILE: &str = "fleet-sync.lock";
+
 /// CLI entry point for `mur sync fleet`. Checks Pro entitlement, then
-/// pushes and/or pulls each fleet entity type.
+/// pushes and/or pulls each fleet entity type. An error when the server has a
+/// version that is not on this device, so that a script does not take that for
+/// success.
 pub async fn fleet_sync_cmd(
     direction: DeviceSyncDirection,
     force_local: bool,
@@ -517,6 +559,9 @@ pub async fn fleet_sync_cmd(
 ) -> Result<()> {
     if force_remote && matches!(direction, DeviceSyncDirection::Push) {
         bail!("--force-remote downloads the server's version, so it does not work with `push`");
+    }
+    if force_local && matches!(direction, DeviceSyncDirection::Pull) {
+        bail!("--force-local uploads this device's version, so it does not work with `pull`");
     }
     let prefer = match (force_local, force_remote) {
         (true, _) => Prefer::Local,
@@ -536,6 +581,10 @@ pub async fn fleet_sync_cmd(
         bail!("fleet sync requires a Pro plan (current: {plan}). Upgrade at https://app.mur.run");
     }
     let mur_dir = mur_common::trust::mur_home();
+    let _lock = user_files::lock(&mur_dir.join(LOCK_FILE), || {
+        eprintln!("waiting for another `mur sync fleet` to finish…");
+    })?;
+    let mut not_synced = 0;
     use mur_common::sync_types::FleetEntityType::*;
     for etype in [AgentProfile, ModelBinding, Skill] {
         if matches!(
@@ -564,9 +613,14 @@ pub async fn fleet_sync_cmd(
             .await?;
             match v {
                 Some(v) => eprintln!("  pushed {etype:?} (version {v})"),
+                None if count_held(&mur_dir, etype) > 0 => {}
                 None => eprintln!("  {etype:?}: nothing to push"),
             }
         }
+        not_synced += count_held(&mur_dir, etype);
+    }
+    if not_synced > 0 {
+        bail!("{not_synced} not synced. The lines with ⚠ say why, or `mur sync fleet pull` does");
     }
     Ok(())
 }

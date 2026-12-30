@@ -1,17 +1,19 @@
 //! What a pull does to this device's own edits and to the manifest.
 
 use super::{FleetManifest, device_local, hash, model_url, profile_for_upload, profile_slug};
-use super::{read_if_exists, write_atomic};
 use crate::cmd::sync_cmd::reinstalls_skill;
-use anyhow::{Context, Result};
-use mur_common::model::ModelRegistry;
-use mur_common::sync_types::{FleetEntity, FleetEntityType, SkillFleetPayload};
+use crate::store::user_files;
+use anyhow::Result;
+use mur_common::model::ModelEntry;
+use mur_common::sync_types::{FleetEntity, FleetEntityType};
 use std::path::{Path, PathBuf};
 
 /// Holds the versions of this device that `--force-remote` replaced.
 const CONFLICTS_DIR: &str = "sync-conflicts";
 
 const TWO_VERSIONS: &str = "this device and the server each have their own version";
+
+const LOGIN_LOST: &str = "the server's version would remove a login that only this device has";
 
 const HOW_TO_SETTLE: &str = "    Both are kept until you choose. For all of them at once, \
     `mur sync fleet --force-local` keeps yours and `mur sync fleet --force-remote` takes the \
@@ -28,9 +30,6 @@ pub enum Prefer {
     Server,
 }
 
-/// Entities a pull did not apply, as `(logical_id, reason)`.
-type Skipped = Vec<(String, String)>;
-
 /// Tell the user which of the `pulled` entities were not applied, and why.
 pub(super) fn print_skipped(
     etype: FleetEntityType,
@@ -38,7 +37,7 @@ pub(super) fn print_skipped(
     skipped: &[(String, String)],
     prefer: Prefer,
 ) {
-    let is_clash = |reason: &str| reason == TWO_VERSIONS;
+    let is_clash = |reason: &str| [TWO_VERSIONS, LOGIN_LOST].contains(&reason);
     for (id, reason) in skipped {
         let entity = pulled.iter().find(|e| e.logical_id == *id);
         let label = label(etype, id, entity.and_then(|e| e.payload.as_deref()));
@@ -64,62 +63,117 @@ pub(super) fn label(etype: FleetEntityType, id: &str, payload: Option<&str>) -> 
     }
 }
 
-/// What this device has of an entity.
-struct Local {
+/// What this device has of an entity, read while nobody else can change it.
+pub(super) struct Local {
+    /// All of it, to save a copy.
     text: String,
-    /// Every hash that a build may have recorded for `text`.
+    /// Every hash that a build may have recorded for it.
     hashes: Vec<String>,
 }
 
 impl Local {
-    /// `None` when there is nothing here that `pulled` would replace.
-    fn of(mur_dir: &Path, etype: FleetEntityType, pulled: &FleetEntity) -> Result<Option<Self>> {
-        let (text, hashes) = match etype {
-            FleetEntityType::AgentProfile => {
-                // By name, which decides the path. Ids differ between devices.
-                let Some(name) = pulled.payload.as_deref().map(profile_slug) else {
-                    return Ok(None);
-                };
-                let path = mur_dir.join("agents").join(name).join("profile.yaml");
-                // Applying it reports one that cannot be read or checked, and
-                // leaves it alone.
-                let Ok(Some(text)) = read_if_exists(&path) else {
-                    return Ok(None);
-                };
-                let Ok((shared, _)) = profile_for_upload(text.clone()) else {
-                    return Ok(None);
-                };
-                let hashes = vec![device_local::shared_hash(&shared)?, hash(&shared)];
-                (text, hashes)
-            }
-            FleetEntityType::ModelBinding => {
-                let reg = ModelRegistry::load_from(&mur_dir.join("models.yaml"))?;
-                let Some(entry) = reg.models.get(&pulled.logical_id) else {
-                    return Ok(None);
-                };
-                let text = serde_yaml_ng::to_string(entry)?;
-                let mut shared = entry.clone();
-                shared.base_url = shared
-                    .base_url
-                    .map(|url| model_url::shareable(&url).unwrap_or(url));
-                let hashes = vec![hash(&serde_yaml_ng::to_string(&shared)?), hash(&text)];
-                (text, hashes)
-            }
-            FleetEntityType::Skill => {
-                let dir = mur_dir.join("skills").join(&pulled.logical_id);
-                let Some(text) = read_if_exists(&dir.join("skill.yaml"))? else {
-                    return Ok(None);
-                };
-                let hashes = vec![hash(&text)];
-                (text, hashes)
-            }
-        };
-        Ok(Some(Self { text, hashes }))
+    pub(super) fn profile(text: &str) -> Result<Self> {
+        let (shared, _) = profile_for_upload(text.to_string())?;
+        Ok(Self {
+            text: text.to_string(),
+            hashes: vec![device_local::shared_hash(&shared)?, hash(&shared)],
+        })
+    }
+
+    pub(super) fn model(entry: &ModelEntry) -> Result<Self> {
+        let text = serde_yaml_ng::to_string(entry)?;
+        let mut shared = entry.clone();
+        shared.base_url = shared
+            .base_url
+            .map(|url| model_url::shareable(&url).unwrap_or(url));
+        let hashes = vec![hash(&serde_yaml_ng::to_string(&shared)?), hash(&text)];
+        Ok(Self { text, hashes })
+    }
+
+    pub(super) fn skill(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            hashes: vec![hash(text)],
+        }
     }
 
     fn has(&self, hash: &str) -> bool {
         self.hashes.iter().any(|own| own == hash)
     }
+}
+
+/// What to do with a pulled entity that this device already has.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    /// Replace this device's.
+    Apply,
+    /// The server has nothing new. This device's may be a new edit.
+    Keep,
+    /// Leave both as they are, for this reason.
+    Leave(String),
+}
+
+/// Decides between this device's version of an entity and the server's.
+///
+/// It is asked under the lock of the file that is about to be written. An answer
+/// from before that would not know of an edit saved in between.
+pub(super) struct Resolver<'a> {
+    pub(super) mur_dir: &'a Path,
+    pub(super) etype: FleetEntityType,
+    pub(super) manifest: &'a FleetManifest,
+    pub(super) prefer: Prefer,
+}
+
+impl Resolver<'_> {
+    /// `loses_login` says that applying `e` would remove a login from `local`
+    /// which is not uploaded, so that no other device has it.
+    pub(super) fn decide(
+        &self,
+        e: &FleetEntity,
+        local: &Local,
+        loses_login: bool,
+    ) -> Result<Decision> {
+        // What both sides last agreed on. Empty after `forget_refused`.
+        let base = self.manifest.get(&e.logical_id);
+        let base = base.map(|m| m.content_hash.as_str());
+        let base = base.filter(|hash| !hash.is_empty());
+        let known = local.has(&e.content_hash) || base == Some(e.content_hash.as_str());
+        // A deletion is new, whatever hash it comes with.
+        if known && !e.deleted {
+            return Ok(Decision::Keep);
+        }
+        let reinstalled =
+            self.etype == FleetEntityType::Skill && reinstalls_skill(self.mur_dir, &e.logical_id);
+        let reason = if !reinstalled && !base.is_some_and(|base| local.has(base)) {
+            TWO_VERSIONS
+        } else if loses_login {
+            LOGIN_LOST
+        } else {
+            return Ok(Decision::Apply);
+        };
+        if self.prefer != Prefer::Server {
+            return Ok(Decision::Leave(reason.to_string()));
+        }
+        let label = label(self.etype, &e.logical_id, e.payload.as_deref());
+        let saved = save_copy(self.mur_dir, &label, &local.text)?;
+        eprintln!(
+            "  {label}: taking the server's version, yours is saved at {}",
+            saved.display()
+        );
+        Ok(Decision::Apply)
+    }
+}
+
+/// Private, because a profile or a model can hold a login.
+fn save_copy(mur_dir: &Path, label: &str, text: &str) -> Result<PathBuf> {
+    // A model key such as `qwen3:14b` is not a file name on every system.
+    let name = label.replace(|c: char| !c.is_alphanumeric() && !"-_.".contains(c), "-");
+    user_files::save_copy(
+        &mur_dir.join(CONFLICTS_DIR),
+        &name,
+        ".yaml",
+        text.as_bytes(),
+    )
 }
 
 /// Drop the entities this device already synced in this version. Applying one
@@ -150,80 +204,6 @@ pub(super) fn forget_refused(manifest: &mut FleetManifest) {
     }
 }
 
-/// Split pulled entities into the ones to apply and the ones to leave out,
-/// because this device has an edit of its own that was not uploaded.
-///
-/// With [`Prefer::Server`] those are applied too, after a copy of the edit is saved.
-pub(super) fn resolve(
-    mur_dir: &Path,
-    etype: FleetEntityType,
-    pulled: &[FleetEntity],
-    manifest: &FleetManifest,
-    prefer: Prefer,
-) -> Result<(Vec<FleetEntity>, Skipped)> {
-    let is_skill = etype == FleetEntityType::Skill;
-    let mut apply = Vec::new();
-    let mut skipped = Vec::new();
-    for e in pulled {
-        let Some(local) = Local::of(mur_dir, etype, e)? else {
-            apply.push(e.clone());
-            continue;
-        };
-        // What both sides last agreed on. Empty after `forget_refused`.
-        let base = manifest.get(&e.logical_id).map(|m| m.content_hash.as_str());
-        let base = base.filter(|hash| !hash.is_empty());
-        if local.has(&e.content_hash) || base == Some(e.content_hash.as_str()) {
-            // Nothing new there, except maybe events of a skill.
-            if is_skill {
-                apply.push(with_manifest_of(e, &local)?);
-            }
-        } else if base.is_some_and(|base| local.has(base))
-            || (is_skill && reinstalls_skill(mur_dir, &e.logical_id))
-        {
-            apply.push(e.clone());
-        } else if prefer == Prefer::Server {
-            let label = label(etype, &e.logical_id, e.payload.as_deref());
-            let saved = save_copy(mur_dir, &label, &local.text)?;
-            eprintln!(
-                "  {label}: taking the server's version, yours is saved at {}",
-                saved.display()
-            );
-            apply.push(e.clone());
-        } else {
-            skipped.push((e.logical_id.clone(), TWO_VERSIONS.to_string()));
-        }
-    }
-    Ok((apply, skipped))
-}
-
-/// Named by content, so a later copy never replaces an earlier one.
-fn save_copy(mur_dir: &Path, label: &str, text: &str) -> Result<PathBuf> {
-    let dir = mur_dir.join(CONFLICTS_DIR);
-    // Private, because a profile can hold a secret.
-    mur_common::hitl::approval_token::create_private_dir(&dir)
-        .with_context(|| format!("create {}", dir.display()))?;
-    // A model key such as `qwen3:14b` is not a file name on every system.
-    let name = label.replace(|c: char| !c.is_alphanumeric() && !"-_.".contains(c), "-");
-    let path = dir.join(format!("{name}.{}.yaml", &hash(text)[..12]));
-    write_atomic(&path, text.as_bytes())?;
-    Ok(path)
-}
-
-/// `pulled` with this device's skill.yaml, so that applying it only merges events.
-fn with_manifest_of(pulled: &FleetEntity, local: &Local) -> Result<FleetEntity> {
-    let mut entity = pulled.clone();
-    if let Some(payload) = &pulled.payload {
-        let theirs: SkillFleetPayload =
-            serde_json::from_str(payload).context("parse skill fleet payload")?;
-        entity.payload = Some(serde_json::to_string(&SkillFleetPayload {
-            manifest_yaml: local.text.clone(),
-            content_sha256: hash(&local.text),
-            ..theirs
-        })?);
-    }
-    Ok(entity)
-}
-
 /// Record what the server holds for each entity a pull applied, so the next
 /// push does not send it back as a change of this device.
 pub(super) fn record_pulled(
@@ -247,8 +227,10 @@ pub(super) fn record_pulled(
 
 #[cfg(test)]
 mod tests {
-    use super::super::FleetManifestEntry;
+    use super::super::{FleetManifestEntry, apply};
     use super::*;
+    use mur_common::model::ModelRegistry;
+    use mur_common::sync_types::SkillFleetPayload;
 
     /// Whether a pull applies and whether it skips the server's `theirs`, on a
     /// device that has `ours` and was last in step with the server at `base`.
@@ -294,9 +276,14 @@ mod tests {
             };
             manifest.insert(id.into(), entry);
         }
-        let (apply, skipped) =
-            resolve(mur.path(), etype, &[pulled], &manifest, Prefer::Neither).unwrap();
-        [!apply.is_empty(), !skipped.is_empty()]
+        let resolver = Resolver {
+            mur_dir: mur.path(),
+            etype,
+            manifest: &manifest,
+            prefer: Prefer::Neither,
+        };
+        let report = apply::apply_pulled(&[pulled], &resolver).unwrap();
+        [report.written > 0, !report.skipped.is_empty()]
     }
 
     #[test]
@@ -314,6 +301,47 @@ mod tests {
         ] {
             let got = pull(FleetEntityType::AgentProfile, "x", base, ours, theirs);
             assert_eq!(got, expected, "base {base:?}, ours {ours}, theirs {theirs}");
+        }
+    }
+
+    /// The deletion comes with the hash that both sides know already.
+    #[test]
+    fn a_model_deleted_elsewhere_goes_unless_it_was_edited_here() {
+        let entry = |model: &str| ModelEntry {
+            provider: "openai".into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        let content_hash = hash(&serde_yaml_ng::to_string(&entry("synced")).unwrap());
+        let known = FleetManifestEntry {
+            content_hash: content_hash.clone(),
+            version: 1,
+            ..Default::default()
+        };
+        let manifest = FleetManifest::from([("m".to_string(), known)]);
+        let deletion = [FleetEntity {
+            logical_id: "m".into(),
+            content_hash,
+            version: 2,
+            deleted: true,
+            payload: None,
+        }];
+        for (ours, stays) in [("synced", false), ("edited", true)] {
+            let mur = tempfile::tempdir().unwrap();
+            let path = mur.path().join("models.yaml");
+            let mut reg = ModelRegistry::default();
+            reg.models.insert("m".into(), entry(ours));
+            reg.save_to(&path).unwrap();
+            let resolver = Resolver {
+                mur_dir: mur.path(),
+                etype: FleetEntityType::ModelBinding,
+                manifest: &manifest,
+                prefer: Prefer::Neither,
+            };
+            let report = apply::apply_pulled(&deletion, &resolver).unwrap();
+            let left = ModelRegistry::load_from(&path).unwrap();
+            assert_eq!(left.models.contains_key("m"), stays, "{ours}");
+            assert_eq!(report.skipped.len(), usize::from(stays), "{ours}");
         }
     }
 

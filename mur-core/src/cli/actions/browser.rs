@@ -354,15 +354,16 @@ pub enum TeamAction {
 pub enum SyncAction {
     /// Show sync status (outbox/inbox queue depths, last fetch time)
     Status,
-    /// Sync agent profiles + skills across devices (Pro feature)
+    /// Sync agents, models and skills across devices (Pro feature)
     Fleet {
         #[arg(value_parser = clap::builder::EnumValueParser::<FleetSyncDir>::new())]
         direction: Option<FleetSyncDir>,
-        /// Overwrite the server's version with this device's on conflict
+        /// Keep this device's version on conflict and upload it over the server's.
+        /// Does not work with `pull`
         #[arg(long)]
         force_local: bool,
         /// Take the server's version on conflict. This device's is saved in
-        /// ~/.mur/sync-conflicts first
+        /// ~/.mur/sync-conflicts first. Does not work with `push`
         #[arg(long, conflicts_with = "force_local")]
         force_remote: bool,
     },

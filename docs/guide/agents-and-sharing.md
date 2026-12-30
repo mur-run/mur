@@ -71,10 +71,12 @@ cut is named rather than silently dropped.
   end-to-end-signed envelopes. All AI stays on your Mac.
 - **Two computers** — `mur sync fleet` (Pro) downloads and then uploads your
   agents, models and skills. A download never replaces a change you have not
-  uploaded. If the server has a different version too, both stay where they are
-  and the command says so. `mur sync fleet --force-local` then keeps yours, and
-  `mur sync fleet --force-remote` takes the server's and saves a copy of yours
-  in `~/.mur/sync-conflicts/`. Both apply to every conflict at once.
+  uploaded. If the server has a different version too, both stay where they are,
+  the command says so and fails, so a script notices. `mur sync fleet
+  --force-local` then keeps yours, and `mur sync fleet --force-remote` takes the
+  server's and saves a copy of yours in `~/.mur/sync-conflicts/`. Both apply to
+  every conflict at once. The skills MUR installs itself are the exception: a
+  sync replaces them, so keep your own changes in a skill with another name.
 - **Watch together** — agents open videos in VLC, explain the current scene,
   analyze whole videos with timestamps, and (opt-in) comment on scene changes —
   on a local multimodal model. An agent needs `mur agent perm allow-vlc <agent>`

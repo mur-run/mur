@@ -1,12 +1,23 @@
 //! Writing what a pull downloaded into this device's files.
+//!
+//! Whether an entity may replace what is here is decided under the lock of its
+//! file, on what the file holds at that moment. The download took a while, and an
+//! edit that another command saved meanwhile must not get lost.
 
-use super::profile_secrets::profile_for_device;
-use super::{device_local, hash, model_url, profile_slug, read_if_exists, write_atomic};
+use super::conflict::{Decision, Local, Prefer, Resolver};
+use super::profile_secrets::{loses_fetch_login, profile_for_device};
+use super::{FleetManifest, device_local, model_url, profile_slug, read_if_exists};
+use crate::store::{entitlements_pin, user_files};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mur_common::identity::AgentIdentity;
-use mur_common::model::ModelRegistry;
-use mur_common::sync_types::{FleetEntity, FleetEntityType};
+use mur_common::model::{ModelEntry, ModelRegistry};
+use mur_common::skill::event_log::{
+    apply_new_events_to_stats, event_log_path, parse_events_jsonl, union_events,
+};
+use mur_common::skill::stats::SkillStats;
+use mur_common::sync_types::{FleetEntity, FleetEntityType, SkillFleetPayload};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Default, Debug)]
@@ -19,69 +30,95 @@ pub struct ApplyReport {
     pub skipped: Vec<(String, String)>,
 }
 
-/// Write pulled entities to disk. For agent profiles, ensure a per-device
-/// identity key exists (generate one if absent).
+impl ApplyReport {
+    /// One entity that fails must not stop the others.
+    fn add(&mut self, e: &FleetEntity, decision: Result<Decision>) {
+        match decision.unwrap_or_else(|err| Decision::Leave(format!("{err:#}"))) {
+            Decision::Apply => self.written += 1,
+            Decision::Keep => {}
+            Decision::Leave(reason) => self.skipped.push((e.logical_id.clone(), reason)),
+        }
+    }
+}
+
+/// Write pulled entities to disk. A copy of what they replace is saved.
 pub fn apply_fleet_pull(
     mur_dir: &Path,
     etype: FleetEntityType,
     ents: &[FleetEntity],
 ) -> Result<ApplyReport> {
+    let resolver = Resolver {
+        mur_dir,
+        etype,
+        manifest: &FleetManifest::new(),
+        prefer: Prefer::Server,
+    };
+    apply_pulled(ents, &resolver)
+}
+
+/// Write the pulled entities to disk that `resolver` lets through.
+pub(super) fn apply_pulled(ents: &[FleetEntity], resolver: &Resolver) -> Result<ApplyReport> {
+    if resolver.etype == FleetEntityType::ModelBinding {
+        return apply_models(ents, resolver);
+    }
     let mut report = ApplyReport::default();
-    match etype {
-        FleetEntityType::AgentProfile => {
-            for e in ents {
-                if e.deleted {
-                    continue;
-                }
-                let Some(body) = &e.payload else {
-                    continue;
-                };
-                let slug = profile_slug(body);
-                let dir = mur_dir.join("agents").join(&slug);
-                let path = dir.join("profile.yaml");
-                // Never fall back to the pulled body: it would replace the only
-                // copy of this device's secrets.
-                let _lock = crate::store::entitlements_pin::lock_for_profile(&path)?;
-                let applied = read_if_exists(&path).and_then(|local| {
-                    let body = profile_for_device(body, local.as_deref())?;
-                    let body = device_local::keep_device_keys(&body, local.as_deref())?;
-                    Ok((body, local.is_none()))
-                });
-                let (mut body, new_here) = match applied {
-                    Ok(applied) => applied,
-                    Err(err) => {
-                        report
-                            .skipped
-                            .push((e.logical_id.clone(), format!("{err:#}")));
-                        continue;
-                    }
-                };
-                std::fs::create_dir_all(&dir)?;
-                // The private half moved to `keys/<name>/` (#850 option (c));
-                // checking the old path here would report every migrated agent
-                // as keyless and try to mint a second identity for it.
-                if !mur_common::identity::private_key_dir(&dir)
-                    .join("identity.key")
-                    .exists()
-                {
-                    generate_device_identity_key(&dir)?;
-                    report.keys_generated += 1;
-                }
-                if new_here && let Some(own) = read_if_exists(&dir.join("identity.pub"))? {
-                    body = device_local::with_own_key(&body, &own)?;
-                }
-                write_atomic(&path, body.as_bytes())?;
-                report.written += 1;
-            }
-        }
-        FleetEntityType::ModelBinding => {
-            apply_model_bindings(mur_dir, ents, &mut report)?;
-        }
-        FleetEntityType::Skill => {
-            apply_fleet_skill_pull(mur_dir, ents, &mut report)?;
-        }
+    for e in ents.iter().filter(|e| !e.deleted) {
+        let Some(payload) = &e.payload else {
+            continue;
+        };
+        let decision = match resolver.etype {
+            FleetEntityType::Skill => apply_skill(e, payload, resolver),
+            _ => apply_profile(e, payload, resolver, &mut report),
+        };
+        report.add(e, decision);
     }
     Ok(report)
+}
+
+/// Ensures a per-device identity key exists (generates one if absent).
+fn apply_profile(
+    e: &FleetEntity,
+    body: &str,
+    resolver: &Resolver,
+    report: &mut ApplyReport,
+) -> Result<Decision> {
+    let dir = resolver.mur_dir.join("agents").join(profile_slug(body));
+    let path = dir.join("profile.yaml");
+    let _lock = entitlements_pin::lock_for_profile(&path)?;
+    let mut decision = Decision::Apply;
+    user_files::edit_text(&path, |local| {
+        // Never fall back to the pulled body: it would replace the only copy of
+        // this device's secrets.
+        let new = profile_for_device(body, local)?;
+        let new = device_local::keep_device_keys(&new, local)?;
+        decision = match local {
+            Some(text) => {
+                let loses_login = loses_fetch_login(text, &new)?;
+                resolver.decide(e, &Local::profile(text)?, loses_login)?
+            }
+            None => Decision::Apply,
+        };
+        if decision != Decision::Apply {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&dir)?;
+        // The private half moved to `keys/<name>/` (#850 option (c));
+        // checking the old path here would report every migrated agent
+        // as keyless and try to mint a second identity for it.
+        if !mur_common::identity::private_key_dir(&dir)
+            .join("identity.key")
+            .exists()
+        {
+            generate_device_identity_key(&dir)?;
+            report.keys_generated += 1;
+        }
+        let own_key = read_if_exists(&dir.join("identity.pub"))?;
+        Ok(Some(match own_key.filter(|_| local.is_none()) {
+            Some(own) => device_local::with_own_key(&new, &own)?,
+            None => new,
+        }))
+    })?;
+    Ok(decision)
 }
 
 fn generate_device_identity_key(dir: &Path) -> Result<()> {
@@ -92,118 +129,124 @@ fn generate_device_identity_key(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_model_bindings(
-    mur_dir: &Path,
-    ents: &[FleetEntity],
-    report: &mut ApplyReport,
-) -> Result<()> {
-    let reg_path = mur_dir.join("models.yaml");
-    let guard = ModelRegistry::lock(&reg_path)?;
-    // Missing and empty files already load as default; anything else is a
-    // real error, and defaulting it would save the pull over every local model.
-    let mut reg = guard.load()?;
-    for e in ents {
-        if e.deleted {
-            reg.models.remove(&e.logical_id);
-            report.written += 1;
-            continue;
-        }
-        let Some(body) = &e.payload else {
-            continue;
+fn apply_models(ents: &[FleetEntity], resolver: &Resolver) -> Result<ApplyReport> {
+    let path = resolver.mur_dir.join("models.yaml");
+    let _lock = ModelRegistry::lock(&path)?;
+    let mut report = ApplyReport::default();
+    user_files::edit_text(&path, |text| {
+        report = ApplyReport::default();
+        // A missing or empty file has no models. Any other that does not parse is
+        // an error, or the pull would be saved over every local model.
+        let mut reg = match text.filter(|text| !text.trim().is_empty()) {
+            Some(text) => serde_yaml_ng::from_str(text)?,
+            None => ModelRegistry::default(),
         };
-        let mut entry: mur_common::model::ModelEntry = serde_yaml_ng::from_str(body)?;
-        let local = reg.models.get(&e.logical_id);
-        entry.base_url =
-            model_url::keep_local(entry.base_url, local.and_then(|l| l.base_url.as_deref()));
-        // Best-effort check: flag env-var refs that don't resolve locally.
-        if let Some(mur_common::secret::SecretRef::Env(var)) = &entry.secret
-            && std::env::var(var).is_err()
-        {
-            report.unresolved_secrets.push(e.logical_id.clone());
+        for e in ents {
+            let decision = apply_model(&mut reg, e, resolver, &mut report);
+            report.add(e, decision);
         }
-        reg.models.insert(e.logical_id.clone(), entry);
-        report.written += 1;
-    }
-    guard.save(&reg)?;
-    Ok(())
+        if report.written == 0 {
+            return Ok(None);
+        }
+        Ok(Some(serde_yaml_ng::to_string(&reg)?))
+    })?;
+    Ok(report)
 }
 
-/// Apply pulled skill entities: LWW on skill.yaml, set-union on events.jsonl,
-/// incremental counter update on stats.json.
-pub fn apply_fleet_skill_pull(
-    mur_dir: &Path,
-    ents: &[FleetEntity],
+fn apply_model(
+    reg: &mut ModelRegistry,
+    e: &FleetEntity,
+    resolver: &Resolver,
     report: &mut ApplyReport,
-) -> Result<()> {
-    use mur_common::skill::event_log::{
-        apply_new_events_to_stats, event_log_path, parse_events_jsonl, read_events, union_events,
+) -> Result<Decision> {
+    let local = reg.models.get(&e.logical_id);
+    let own_url = local.and_then(|l| l.base_url.as_deref());
+    let new = match &e.payload {
+        _ if e.deleted => None,
+        None => return Ok(Decision::Keep),
+        Some(body) => {
+            let mut entry: ModelEntry = serde_yaml_ng::from_str(body)?;
+            entry.base_url = model_url::keep_local(entry.base_url, own_url);
+            Some(entry)
+        }
     };
-    use mur_common::skill::stats::SkillStats;
-    use mur_common::sync_types::SkillFleetPayload;
-
-    for e in ents {
-        if e.deleted {
-            continue;
+    if let Some(local) = local {
+        let new_url = new.as_ref().and_then(|new| new.base_url.as_deref());
+        let loses_login = model_url::loses_login(own_url, new_url);
+        let decision = resolver.decide(e, &Local::model(local)?, loses_login)?;
+        if decision != Decision::Apply {
+            return Ok(decision);
         }
-        let Some(payload_str) = &e.payload else {
-            continue;
-        };
-        let payload: SkillFleetPayload =
-            serde_json::from_str(payload_str).context("parse skill fleet payload")?;
-
-        let skill_dir = mur_dir.join("skills").join(&e.logical_id);
-        std::fs::create_dir_all(&skill_dir)?;
-
-        // skill.yaml: LWW — remote wins (server holds latest committed version).
-        let skill_yaml_path = skill_dir.join("skill.yaml");
-        let local_sha = if skill_yaml_path.exists() {
-            hash(&std::fs::read_to_string(&skill_yaml_path)?)
-        } else {
-            String::new()
-        };
-        if local_sha != payload.content_sha256 {
-            write_atomic(&skill_yaml_path, payload.manifest_yaml.as_bytes())?;
-        }
-
-        // events.jsonl: set-union of local and remote.
-        let events_path = event_log_path(mur_dir, &e.logical_id);
-        let local_events = read_events(&events_path)?;
-        let remote_events = parse_events_jsonl(&payload.events_jsonl)?;
-        let merged = union_events(local_events.clone(), remote_events.clone());
-
-        // Write merged events.jsonl (atomic via temp file).
-        let merged_content: String = merged
-            .iter()
-            .map(|ev| serde_json::to_string(ev).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-            + if merged.is_empty() { "" } else { "\n" };
-        write_atomic(&events_path, merged_content.as_bytes())?;
-
-        // Apply only the net-new remote events to stats.json.
-        let local_keys: std::collections::HashSet<String> =
-            local_events.iter().map(|ev| ev.dedup_key()).collect();
-        let new_events: Vec<_> = remote_events
-            .into_iter()
-            .filter(|ev| !local_keys.contains(&ev.dedup_key()))
-            .collect();
-        if !new_events.is_empty() {
-            let version = extract_skill_version(&payload.manifest_yaml);
-            let digest = payload.content_sha256.clone();
-            let name = e.logical_id.clone();
-            let stats_path = SkillStats::path(mur_dir, &name);
-            SkillStats::merge_in_place(
-                &stats_path,
-                || SkillStats::new(&name, &version, &digest, Utc::now()),
-                |s| {
-                    apply_new_events_to_stats(s, &new_events);
-                    Ok(())
-                },
-            )?;
-        }
-        report.written += 1;
     }
-    Ok(())
+    let Some(entry) = new else {
+        reg.models.remove(&e.logical_id);
+        return Ok(Decision::Apply);
+    };
+    // Best-effort check: flag env-var refs that don't resolve locally.
+    if let Some(mur_common::secret::SecretRef::Env(var)) = &entry.secret
+        && std::env::var(var).is_err()
+    {
+        report.unresolved_secrets.push(e.logical_id.clone());
+    }
+    reg.models.insert(e.logical_id.clone(), entry);
+    Ok(Decision::Apply)
+}
+
+/// The events of both devices are merged, also when skill.yaml stays.
+fn apply_skill(e: &FleetEntity, payload: &str, resolver: &Resolver) -> Result<Decision> {
+    let payload: SkillFleetPayload =
+        serde_json::from_str(payload).context("parse skill fleet payload")?;
+    let dir = resolver.mur_dir.join("skills").join(&e.logical_id);
+    let mut decision = Decision::Apply;
+    user_files::edit_text(&dir.join("skill.yaml"), |local| {
+        decision = match local {
+            Some(text) => resolver.decide(e, &Local::skill(text), false)?,
+            None => Decision::Apply,
+        };
+        if matches!(decision, Decision::Leave(_)) {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&dir)?;
+        // First, so that skill.yaml stays when this fails.
+        merge_events(resolver.mur_dir, &e.logical_id, &payload)?;
+        Ok((decision == Decision::Apply).then(|| payload.manifest_yaml.clone()))
+    })?;
+    Ok(decision)
+}
+
+/// Add the events in `payload` that this device does not have to its log, and
+/// count them in the skill's stats.
+fn merge_events(mur_dir: &Path, name: &str, payload: &SkillFleetPayload) -> Result<()> {
+    let theirs = parse_events_jsonl(&payload.events_jsonl)?;
+    let mut added = Vec::new();
+    user_files::edit_text(&event_log_path(mur_dir, name), |text| {
+        let ours = parse_events_jsonl(text.unwrap_or_default())?;
+        let known: HashSet<String> = ours.iter().map(|ev| ev.dedup_key()).collect();
+        let is_new =
+            |ev: &&_| !known.contains(&mur_common::skill::event_log::SkillEvent::dedup_key(ev));
+        added = theirs.iter().filter(is_new).cloned().collect();
+        if added.is_empty() {
+            return Ok(None);
+        }
+        let mut merged = String::new();
+        for event in union_events(ours, theirs.clone()) {
+            merged += &serde_json::to_string(&event)?;
+            merged.push('\n');
+        }
+        Ok(Some(merged))
+    })?;
+    if added.is_empty() {
+        return Ok(());
+    }
+    let version = extract_skill_version(&payload.manifest_yaml);
+    SkillStats::merge_in_place(
+        &SkillStats::path(mur_dir, name),
+        || SkillStats::new(name, &version, &payload.content_sha256, Utc::now()),
+        |stats| {
+            apply_new_events_to_stats(stats, &added);
+            Ok(())
+        },
+    )
 }
 
 fn extract_skill_version(yaml: &str) -> String {
