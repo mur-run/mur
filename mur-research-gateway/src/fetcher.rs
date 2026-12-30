@@ -116,6 +116,7 @@ pub(crate) mod cache;
 mod markup;
 mod page;
 pub(crate) mod paging;
+pub(crate) mod pdf;
 mod providers;
 
 pub use page::fetch_tier1;

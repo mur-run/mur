@@ -31,6 +31,10 @@ base64 = "0.22.1"
 encoding_rs = "0.8"
 htmlescape = "0.3"
 sha2 = "0.10"
+# Parses untrusted input, only ever in the reader process (`fetcher::pdf`).
+# Pinned: it is young and moves fast. `legacy-crypto` reads the many PDFs that
+# are encrypted with an empty password.
+pdf_oxide = { version = "=0.3.82", default-features = false, features = ["legacy-crypto"] }
 
 # The sealed-worker test applies the runtime's real sandbox. Dev-only: the
 # runtime does not depend on this crate, so no cycle.
