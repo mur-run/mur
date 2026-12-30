@@ -1,9 +1,8 @@
 //! Where the chat log goes while approvals wait, and which of them still do.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { HitlRequest } from "../types";
-import { groupBatches } from "./hitlModel";
 import { useSwapGuard } from "./useSwapGuard";
 
 /** How often open cards are checked for an answer given somewhere else. */
@@ -16,9 +15,16 @@ interface HitlAnswer {
   allow: boolean;
 }
 
-/** `content` is what the log shows besides the cards. */
+/** Where `card` is in the visible part of the log. */
+function place(card: Element, log: Element) {
+  const [c, l] = [card.getBoundingClientRect(), log.getBoundingClientRect()];
+  return { top: c.top - l.top, whole: c.top >= l.top && c.bottom <= l.bottom, any: c.bottom > l.top && c.top < l.bottom };
+}
+
+/** `chat` names the conversation; `content` is what the log shows besides the cards. */
 export function useChatApprovals(
   agentName: string,
+  chat: string,
   requests: HitlRequest[],
   content: { messages: unknown; busy: boolean; streaming: string | null },
 ) {
@@ -30,13 +36,16 @@ export function useChatApprovals(
   const [elsewhere, setElsewhere] = useState<ReadonlyMap<string, boolean>>(new Map());
 
   const waits = (r: HitlRequest) => !r.auto_allowed && !settled.has(r.hitl_id);
-  const holds = (r: HitlRequest) => waits(r) && !released.has(r.hitl_id);
-  // The batch the log stays on: the oldest that still holds it.
-  const heldId = groupBatches(requests).find((g) => g.some(holds))?.[0].hitl_id ?? null;
+  // The card the log stays on: the oldest that still holds it.
+  const heldId = requests.find((r) => waits(r) && !released.has(r.hitl_id))?.hitl_id ?? null;
 
   const open = requests.some(waits);
+  const wasOpen = useRef(false);
   useEffect(() => {
-    if (!open) return;
+    // One more look after the last card closed: an answer given just before the
+    // time ran out must not stay shown as "no answer".
+    if (!open && !wasOpen.current) return;
+    wasOpen.current = open;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     // One at a time: calls to an agent that does not respond must not pile up.
@@ -54,40 +63,68 @@ export function useChatApprovals(
         })
         // An agent that cannot be asked says nothing about any card.
         .catch(() => {})
-        .finally(next);
+        .finally(() => {
+          if (open) next();
+        });
     };
-    next();
+    if (open) next();
+    else check();
     return () => {
       live = false;
       clearTimeout(timer);
     };
   }, [open, agentName]);
 
+  const logRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
-  const batches = useRef(new Map<string, HTMLElement>());
+  const cards = useRef(new Map<string, HTMLElement>());
   const shownRef = useRef<string | null>(null);
+  // Where the held card was when the log last came to rest; null when out of sight.
+  const restRef = useRef<number | null>(null);
   const { moved, onClickCapture } = useSwapGuard();
   const { messages, busy, streaming } = content;
+  const rest = useCallback(() => {
+    const card = cards.current.get(shownRef.current ?? "");
+    const at = card && logRef.current ? place(card, logRef.current) : null;
+    // The log scrolls in whole pixels. Taking the remainder for a move by the
+    // reader would let the card creep away as the text grows.
+    if (at?.any && restRef.current !== null && Math.abs(at.top - restRef.current) < 1) return;
+    restRef.current = at?.any ? at.top : null;
+  }, []);
   // An approval has a countdown, so it must not land off-screen. Show it from its
-  // top, since a long command must be read from the start, and then leave it
-  // there. Once nothing holds the log, follow the latest content again.
-  useEffect(() => {
+  // top, since a long command must be read from the start, and then keep it
+  // there, also when a reply grows above it. Once nothing holds the log, follow
+  // the latest content again.
+  useLayoutEffect(() => {
+    const log = logRef.current;
+    if (!log) return;
     if (heldId === null) {
-      if (shownRef.current !== null) moved();
+      if (shownRef.current !== null) moved(log);
       shownRef.current = null;
       endRef.current?.scrollIntoView({ behavior: window.matchMedia?.(REDUCED_MOTION).matches ? "auto" : "smooth" });
-    } else if (heldId !== shownRef.current) {
-      shownRef.current = heldId;
-      batches.current.get(heldId)?.scrollIntoView({ block: "start" });
-      moved();
+      return;
     }
-  }, [heldId, moved, requests, messages, busy, streaming]);
+    const card = cards.current.get(heldId);
+    if (!card) return;
+    const at = place(card, log);
+    if (heldId !== shownRef.current) {
+      shownRef.current = heldId;
+      if (!at.whole) {
+        card.scrollIntoView({ block: "start" });
+        moved(log);
+      }
+      rest();
+    } else if (restRef.current !== null) {
+      log.scrollTop += at.top - restRef.current;
+    }
+  }, [heldId, moved, rest, requests, messages, busy, streaming]);
 
-  const requestsRef = useRef(requests);
-  requestsRef.current = requests;
-  /** The conversation moved on (a new message, or the turn is over). */
-  const release = useCallback(() => {
-    setReleased(new Set(requestsRef.current.map((r) => r.hitl_id)));
+  const latest = useRef({ chat, requests });
+  latest.current = { chat, requests };
+  /** The conversation `of` moved on: a new message, or its turn is over. */
+  const release = useCallback((of: string) => {
+    if (of !== latest.current.chat) return;
+    setReleased(new Set(latest.current.requests.map((r) => r.hitl_id)));
   }, []);
   const settle = useCallback((hitlId: string) => {
     setSettled((s) => (s.has(hitlId) ? s : new Set(s).add(hitlId)));
@@ -95,11 +132,12 @@ export function useChatApprovals(
 
   return {
     endRef,
-    onClickCapture,
     release,
-    batchRef: (id: string) => (el: HTMLElement | null) => {
-      if (el) batches.current.set(id, el);
-      else batches.current.delete(id);
+    /** For the log itself. */
+    logProps: { ref: logRef, onClickCapture, onScroll: rest },
+    cardRef: (id: string) => (el: HTMLElement | null) => {
+      if (el) cards.current.set(id, el);
+      else cards.current.delete(id);
     },
     /** What `HitlCard` needs to know from the rest of the log. */
     cardProps: (req: HitlRequest) => ({

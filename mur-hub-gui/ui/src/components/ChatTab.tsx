@@ -272,7 +272,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
   // state without re-subscribing (a stale closure would skip the guard).
   const busyRef = useRef(false);
   const thinkRef = useRef<HTMLDivElement>(null);
-  const approvals = useChatApprovals(agentName, hitlRequests, { messages, busy, streaming });
+  const chat = `${agentName}/${channelId ?? ""}`;
+  const approvals = useChatApprovals(agentName, chat, hitlRequests, { messages, busy, streaming });
 
   // Keep the busy mirror in sync for the channel-updated listener's guard.
   useEffect(() => {
@@ -373,7 +374,7 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
     // Sending moves the conversation on; the old proposal no longer applies, and
     // an approval left open by a stopped turn must not hold the log.
     chipDispatch({ type: "dismiss" });
-    approvals.release();
+    approvals.release(chat);
     setMessages((m) => [...m, { role: "user", text }]);
     setBusy(true);
     streamingRef.current = "";
@@ -414,8 +415,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
       thinkingRef.current = "";
       currentTaskIdRef.current = null;
       setBusy(false);
-      // Nor may what a finished turn left open.
-      approvals.release();
+      // Nor may what a finished turn left open, in the conversation it was in.
+      approvals.release(chat);
     }
   }
 
@@ -471,7 +472,7 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
 
   return (
     <div className="chat">
-      <div className="chat__log" onClickCapture={approvals.onClickCapture}>
+      <div className="chat__log" {...approvals.logProps}>
         {idle && (
           <div className="chat__empty-wrap">
             <p className="chat__empty">{t("chat.empty", { name: displayName })}</p>
@@ -525,14 +526,16 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
           </div>
         )}
         {groupBatches(hitlRequests).map((group) => (
-          <div key={group[0].hitl_id} ref={approvals.batchRef(group[0].hitl_id)} className="hitl-batch">
+          <div key={group[0].hitl_id} className="hitl-batch">
             {group.length > 1 && (
               <div className="hitl-batch__title">{t("hitl.batchTitle", { n: group.length })}</div>
             )}
             {group.map((req) => (
               // A chat is only open against a running agent, so a profile write
               // made from here always needs the restart to land.
-              <HitlCard key={req.hitl_id} request={req} perms={perms} isRunning={true} {...approvals.cardProps(req)} />
+              <div key={req.hitl_id} ref={approvals.cardRef(req.hitl_id)}>
+                <HitlCard request={req} perms={perms} isRunning={true} {...approvals.cardProps(req)} />
+              </div>
             ))}
           </div>
         ))}

@@ -56,10 +56,10 @@ export function HitlCard({ request, perms, isRunning, answeredElsewhere, othersW
     return () => clearInterval(intervalRef.current!);
   }, [request.auto_allowed]);
 
-  // This window's own answer is reported back too; it is already on the card,
-  // or on its way (`busy`).
+  // This window's own answer is reported back too; it is already on the card, or
+  // on its way (`busy`). Time running out here is only this card's own guess.
   useEffect(() => {
-    if (answeredElsewhere === undefined || responded || busy) return;
+    if (answeredElsewhere === undefined || busy || (responded && responded !== "timeout")) return;
     clearInterval(intervalRef.current!);
     setResponded(answeredElsewhere ? "allowedElsewhere" : "deniedElsewhere");
   }, [answeredElsewhere, responded, busy]);

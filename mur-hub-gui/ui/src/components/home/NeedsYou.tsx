@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../../i18n";
 import type { InboxItem } from "./inbox";
@@ -36,16 +36,22 @@ interface Props {
 export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
   const { t } = useT();
   const { moved, onClickCapture } = useSwapGuard();
-  // An answered card leaves the list, and the next one takes its place.
-  const order = items.map((it) => `${it.kind}:${it.id}`).join("\n");
-  useLayoutEffect(moved, [moved, order]);
+  // An answered card leaves the list and the next ones take its place; a new one
+  // pushes those below it down. A card that stayed where it is keeps working.
+  const listRef = useRef<HTMLDivElement>(null);
+  const tops = useRef<Map<Element, number> | null>(null);
+  useLayoutEffect(() => {
+    const now = new Map([...(listRef.current?.children ?? [])].map((el) => [el, (el as HTMLElement).offsetTop]));
+    for (const [el, top] of now) if (tops.current && tops.current.get(el) !== top) moved(el);
+    tops.current = now;
+  }, [moved, items]);
 
   if (items.length === 0) return null;
 
   return (
     <section className="home-section home-needs-you" onClickCapture={onClickCapture}>
       <h2 className="home-section__title">{t("home.needsYou")}</h2>
-      <div className="home-cards">
+      <div className="home-cards" ref={listRef}>
         {items.map((it) => {
           switch (it.kind) {
             case "hitl":

@@ -282,6 +282,8 @@
 .hitl-card--held .hitl-card__label { position: absolute; top: 5px; left: 0; }
 .hitl-card--held :is(.hitl-card__timer, .hitl-card__actions, .hitl-card__reason-form, .hitl-card__grant) { visibility: hidden; }
 .hitl-batch { margin-bottom: 8px; }
+/* Scrolled to its top, a call still shows the title of its batch. */
+.hitl-batch > div { scroll-margin-top: 28px; }
 .hitl-batch__title { font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
 
 /* `propose` chip above the composer (#1566). */
