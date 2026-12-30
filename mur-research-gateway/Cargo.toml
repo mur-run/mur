@@ -29,6 +29,7 @@ url = "2"
 tempfile = "3"
 base64 = "0.22.1"
 encoding_rs = "0.8"
+htmlescape = "0.3"
 sha2 = "0.10"
 
 # The sealed-worker test applies the runtime's real sandbox. Dev-only: the

@@ -512,9 +512,35 @@ fn a_message_continues_the_failed_turn_the_runtime_kept() {
     let continued = continued.lock().unwrap();
     let continued: Vec<_> = continued.iter().map(Option::as_deref).collect();
     assert_eq!(
-        continued,
-        [None, Some("task-1"), Some("task-2"), Some("task-2")]
+        continued[1..],
+        [Some("task-1"), Some("task-2"), Some("task-2")]
     );
+}
+
+/// Until a turn is kept, each message names the chat itself, so the runtime
+/// still finds what was refused in a first turn that got lost.
+#[test]
+fn messages_name_their_chat_until_a_turn_is_kept() {
+    let chat = || {
+        let tmp = TempDir::new().unwrap();
+        let mur_home = tmp.path().join(".mur");
+        let bin_dir = TempDir::new().unwrap();
+        mur_create(&mur_home, tmp.path(), bin_dir.path());
+        let sock = tmp.path().join("agent.sock");
+        write_running_lock(&mur_home, &sock);
+        let lost = Turn {
+            deltas: &[],
+            usage: serde_json::Value::Null,
+            error: Some("the connection was lost"),
+        };
+        let continued = spawn_scripted(sock, vec![lost, Turn::plain(usage_of("some-model"))]);
+        run_plain(&mur_home, tmp.path(), bin_dir.path(), b"a\nb\n");
+        let continued = continued.lock().unwrap().clone();
+        assert_eq!(continued.len(), 2);
+        assert_eq!(continued[0], continued[1]);
+        continued[0].clone().expect("the chat's own id")
+    };
+    assert_ne!(chat(), chat(), "two chats are two conversations");
 }
 
 /// #3089: a message held back because the permanent instructions are over

@@ -215,6 +215,34 @@ async fn over_the_cap_goes_to_the_human() {
     r.run(d).await.expect_err("the human denied it");
     assert!(r.w.rx.try_recv().is_ok(), "asked again");
     assert!(r.w.runner.releases().get(&id).is_none());
+    let open = r.w.runner.denial_ledger.open("t1");
+    assert!(open.iter().any(|r| r.lifts_others), "that no counts");
+}
+
+/// A no to another call of the response came after the reviewer's yes.
+#[tokio::test]
+async fn a_no_to_another_call_goes_to_the_human() {
+    let mut r = rig(CAP).await;
+    let (id, d) = r.released().await;
+    r.w.runner.denial_ledger.hold_reviewer("t1");
+    r.run(d).await.expect_err("the human denied it");
+    assert!(r.w.rx.try_recv().is_ok(), "asked again");
+    assert!(r.w.runner.releases().get(&id).is_none());
+}
+
+/// Stopping the turn while it asks again is a no as well.
+#[tokio::test]
+async fn stopping_a_turn_that_asks_again_counts_as_a_no() {
+    let mut r = rig(1).await;
+    let (_, d) = r.released().await;
+    let call = bash("c1", INSIDE);
+    let asking = r.w.runner.handle_tool_call("t1", &call, Some(d), None);
+    tokio::select! {
+        out = asking => panic!("nobody answered: {out:?}"),
+        asked = r.w.rx.recv() => assert!(asked.is_some()),
+    }
+    assert_eq!(r.w.runner.denial_ledger.open("t1").len(), 1);
+    assert!(r.w.runner.denial_ledger.reviewer_held("t1"));
 }
 
 /// Once the turn is over only the turn undo is left, and it skips this file.

@@ -10,17 +10,14 @@
 //! The scan is not a full HTML parser and need not be: a script it misses does
 //! not run, and nothing it returns can be rules, wherever the text came from.
 
+use crate::charset::decode_markup;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use encoding_rs::{Encoding, UTF_8};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// More distinct inline scripts than any real page has. Bounds the header.
 const MAX_SCRIPTS: usize = 2000;
-
-/// How far into a document browsers look for its declared encoding.
-const META_SCAN_BYTES: usize = 1024;
 
 /// Keys of an import map, the one JSON script the page itself needs.
 const IMPORT_MAP_KEYS: [&str; 3] = ["imports", "scopes", "integrity"];
@@ -33,28 +30,12 @@ pub(super) fn policy(content_type: &str, body: &[u8]) -> String {
         "script-src {sources} 'unsafe-eval'; script-src-attr 'unsafe-inline'; \
          script-src-elem {sources}"
     );
-    for hash in hashes(&decode(content_type, body)) {
+    // Chrome hashes the script as decoded text, so a Big5 page has to be decoded
+    // the same way. A wrong guess only costs scripts with non-ASCII text.
+    for hash in hashes(&decode_markup(content_type, body).0) {
         policy.push_str(&format!(" 'sha256-{hash}'"));
     }
     policy
-}
-
-/// Chrome hashes the script as decoded text, so a Big5 page has to be decoded
-/// the same way. A wrong guess only costs scripts with non-ASCII text.
-fn decode(content_type: &str, body: &[u8]) -> String {
-    let head = String::from_utf8_lossy(&body[..body.len().min(META_SCAN_BYTES)]);
-    let encoding = charset(content_type)
-        .or_else(|| charset(&head))
-        .unwrap_or(UTF_8);
-    encoding.decode(body).0.into_owned()
-}
-
-fn charset(text: &str) -> Option<&'static Encoding> {
-    let text = text.to_ascii_lowercase();
-    let label = text.split_once("charset=")?.1;
-    let label = label.trim_start_matches(['"', '\'', ' ']);
-    let end = label.find(|c: char| !c.is_ascii_alphanumeric() && !"-_:.".contains(c));
-    Encoding::for_label(&label.as_bytes()[..end.unwrap_or(label.len())])
 }
 
 fn hashes(html: &str) -> BTreeSet<String> {
@@ -175,5 +156,12 @@ mod tests {
         assert!(policy("text/html; charset=Big5", &body).contains(&hash));
         assert!(policy("text/html", &body).contains(&hash));
         assert!(!policy("text/html; charset=utf-8", &body).contains(&hash));
+    }
+
+    #[test]
+    fn another_scripts_charset_is_not_the_pages() {
+        let html = "<script src=a.js charset=big5></script><script>x='中文'</script>";
+        let hash = STANDARD.encode(Sha256::digest("x='中文'"));
+        assert!(policy("text/html", html.as_bytes()).contains(&hash));
     }
 }
