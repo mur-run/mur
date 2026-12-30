@@ -71,6 +71,9 @@ impl<A: Allocator> Broker<A> {
         loop {
             let received = match fdpass::recv(self.sock.as_fd(), &mut buf) {
                 Ok(r) => r,
+                // `IDLE_CHECK` passed. Linux sets no timeout, so there this
+                // stays an error: retrying a non-blocking socket would spin.
+                #[cfg(not(target_os = "linux"))]
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) if is_hangup(&e) => return Ok(()),
                 Err(e) => return Err(e),

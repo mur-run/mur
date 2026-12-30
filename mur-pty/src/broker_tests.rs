@@ -191,6 +191,19 @@ fn broker_exits_when_the_client_leaves_while_it_waits() {
     assert_exits(handle);
 }
 
+/// The idle check only looks for clients: one that asks for nothing for longer
+/// than that is still served.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_client_that_stays_idle_past_the_check_is_still_served() {
+    let (client, handle) = spawn(FakeAlloc::default(), 8);
+    client.open(24, 80).unwrap();
+    std::thread::sleep(IDLE_CHECK + std::time::Duration::from_millis(300));
+    assert!(client.open(24, 80).is_ok());
+    drop(client);
+    assert_exits(handle);
+}
+
 #[test]
 fn client_reports_a_broker_that_never_answers() {
     // The "broker" end is held but never read: no reply socket ever answers,
