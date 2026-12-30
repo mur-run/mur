@@ -804,7 +804,7 @@ LanceDB vector index is always rebuildable via `mur internals reindex`.
   - `/secret <KEY> [--delete]` — hand the running agent a credential through a hidden prompt, never typed into the chat. Dual-write: the keychain plus `profile.secrets` for restarts, and the `secret/set` A2A method for the live process, because the runtime resolves secrets BEFORE the sandbox seals and a keychain write alone would not reach it until a restart. The model only ever sees `$KEY` — the value is injected into the bash tool's child environment and masked out of every tool result. See `docs/superpowers/specs/2026-09-07-murmur-secret-handoff-design.md`.
   - Multiple names open one multiplexer pane per agent (tmux primary; zellij/WezTerm/kitty auto-detected).
 - `dial <name> <method> [json]` calls any A2A method on a running agent and prints the raw result — the escape hatch for the methods `send`/`card` do not cover (`memory/reload`, `tasks/list`, `turn/steer`, `turn/background`, …). Passthrough by design: the unix socket is the trust boundary, so the agent's own handler decides what it answers, and there is no allowlist here to go stale.
-- The `murmur` symlink is the quick form: `murmur a1 a2 a3` ≡ `mur agent cli a1 a2 a3`; bare `murmur` opens the concierge.
+- The `murmur` symlink is the quick form: `murmur a1 a2 a3` ≡ `mur agent cli a1 a2 a3`; bare `murmur` opens the concierge. With no agent at all it prints the commands that create one.
 - `mcp` also includes `add-remote`, `login`, and `registry-add` for remote (Streamable HTTP) servers with static bearer or OAuth 2.1 auth — see the Remote MCP section above.
 
 ## `mur fleet` — full surface notes
