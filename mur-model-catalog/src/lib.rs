@@ -9,6 +9,8 @@ use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Cache filename under `~/.mur/cache/`.
 pub const CACHE_FILE: &str = "model-prices.json";
@@ -24,6 +26,15 @@ pub struct PriceInfo {
     pub cache_read_per_1k: Option<f64>,
     pub cache_write_per_1k: Option<f64>,
     pub context_window: Option<u64>,
+}
+
+/// Token limits the catalog lists for one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelLimits {
+    /// Context window: input and output together.
+    pub context: Option<u64>,
+    /// The most tokens one response may have, thinking included.
+    pub output: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +67,8 @@ struct RawCost {
 struct RawLimit {
     #[serde(default)]
     context: Option<u64>,
+    #[serde(default)]
+    output: Option<u64>,
 }
 
 /// Parsed catalog: provider → (model → raw). Lookups apply unit conversion.
@@ -91,13 +104,26 @@ impl Catalog {
     /// difference: "the provider has never heard of this id" is a renamed or
     /// retired model, while "listed but unpriced" is only a display gap.
     pub fn knows(&self, provider: &str, model: &str) -> bool {
-        if self.raw_of(provider, model).is_some() {
-            return true;
-        }
-        match model.split_once('/') {
-            Some((vendor, sub)) => self.raw_of(vendor, sub).is_some(),
-            None => false,
-        }
+        self.find(provider, model).is_some()
+    }
+
+    /// Token limits for `(provider, model)`, whether or not it is priced.
+    /// A limit of `0` counts as unknown.
+    pub fn limits(&self, provider: &str, model: &str) -> Option<ModelLimits> {
+        let limit = self.find(provider, model)?.limit.as_ref();
+        Some(ModelLimits {
+            context: limit.and_then(|l| l.context).filter(|n| *n > 0),
+            output: limit.and_then(|l| l.output).filter(|n| *n > 0),
+        })
+    }
+
+    /// The listing for `(provider, model)`, also trying a namespaced id
+    /// (`vendor/model`) under the vendor it names.
+    fn find(&self, provider: &str, model: &str) -> Option<&RawModel> {
+        self.raw_of(provider, model).or_else(|| {
+            let (vendor, sub) = model.split_once('/')?;
+            self.raw_of(vendor, sub)
+        })
     }
 
     fn raw_of(&self, provider: &str, model: &str) -> Option<&RawModel> {
@@ -148,6 +174,53 @@ pub fn load_cached(mur_home: &Path, ttl_hours: u64) -> Option<Catalog> {
     }
     let body = std::fs::read_to_string(&path).ok()?;
     parse_catalog(&body).ok()
+}
+
+/// One process's copy of the cached catalog, parsed again only when the file
+/// changes: it is several megabytes, and agents ask on every model call.
+///
+/// A file that can no longer be read or parsed keeps the last good copy, so an
+/// agent that read it before its sandbox closed still has it afterwards.
+#[derive(Default)]
+pub struct CatalogCache(Mutex<Option<Loaded>>);
+
+struct Loaded {
+    path: PathBuf,
+    /// Modification time and size of the file this copy came from.
+    stamp: (SystemTime, u64),
+    catalog: Option<Arc<Catalog>>,
+}
+
+impl CatalogCache {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub fn get(&self, mur_home: &Path) -> Option<Arc<Catalog>> {
+        let path = cache_path(mur_home);
+        let stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let held = slot.take().filter(|l| l.path == path);
+        let last_good = held.as_ref().and_then(|l| l.catalog.clone());
+        let changed = stamp.filter(|s| held.as_ref().is_none_or(|l| l.stamp != *s));
+        let Some(stamp) = changed else {
+            *slot = held;
+            return last_good;
+        };
+        let catalog = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|body| parse_catalog(&body).ok())
+            .map(Arc::new)
+            .or(last_good);
+        *slot = Some(Loaded {
+            path,
+            stamp,
+            catalog: catalog.clone(),
+        });
+        catalog
+    }
 }
 
 #[cfg(test)]
@@ -257,5 +330,47 @@ mod tests {
         assert!(cat.is_some(), "stale-cache fallback must return Some");
         let p = cat.unwrap().lookup("anthropic", "claude-opus-4-8").unwrap();
         assert!((p.input_per_1k - 0.005).abs() < 1e-12);
+    }
+
+    #[test]
+    fn limits_cover_unpriced_models_and_zero_is_unknown() {
+        let cat = parse_catalog(
+            r#"{"v":{"models":{
+                "a": {"limit": {"context": 1000000, "output": 128000}},
+                "b": {"limit": {"context": 8192, "output": 0}},
+                "c": {}
+            }}}"#,
+        )
+        .unwrap();
+        let limits = |m: &str| cat.limits("v", m).map(|l| (l.context, l.output));
+        assert_eq!(limits("a"), Some((Some(1_000_000), Some(128_000))));
+        assert_eq!(limits("b"), Some((Some(8192), None)));
+        assert_eq!(limits("c"), Some((None, None)));
+        assert_eq!(limits("d"), None);
+        assert_eq!(cat.limits("router", "v/a"), cat.limits("v", "a"));
+    }
+
+    #[test]
+    fn cache_rereads_a_changed_file_and_keeps_the_last_good_copy() {
+        let tmp = TempDir::new().unwrap();
+        let path = cache_path(tmp.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let cache = CatalogCache::new();
+        assert!(cache.get(tmp.path()).is_none());
+
+        fs::write(&path, FIXTURE).unwrap();
+        let first = cache.get(tmp.path()).unwrap();
+        let again = cache.get(tmp.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "unchanged file is not re-read");
+
+        fs::write(&path, r#"{"new":{"models":{"m":{}}}}"#).unwrap();
+        assert!(cache.get(tmp.path()).unwrap().knows("new", "m"));
+        fs::write(&path, "{ not json").unwrap();
+        assert!(cache.get(tmp.path()).unwrap().knows("new", "m"));
+        fs::remove_file(&path).unwrap();
+        assert!(cache.get(tmp.path()).unwrap().knows("new", "m"));
+
+        let other = TempDir::new().unwrap();
+        assert!(cache.get(other.path()).is_none(), "another home's copy");
     }
 }
