@@ -37,9 +37,11 @@ const press = (key: string, init: KeyboardEventInit) =>
 
 it.each([
   ["while composing", { isComposing: true, keyCode: 229 }],
+  ["while composing, from an engine that keeps the key's own code", { isComposing: true, keyCode: 13 }],
   ["on the key that ended it, as WebKit sends it", { isComposing: false, keyCode: 229 }],
+  ["with a modifier, when it took the key", { isComposing: true, keyCode: 229, metaKey: true, ctrlKey: true }],
 ])("hides the input method's keys from the app %s", (_, init) => {
-  for (const key of ["Enter", "Escape", "ArrowDown"]) {
+  for (const key of ["Enter", "Escape", "ArrowDown", "k"]) {
     // Not cancelled: the input method and the field still need the key.
     expect(press(key, init)).toBe(true);
   }
@@ -53,3 +55,17 @@ it("lets the same keys through when nothing is being composed", () => {
   expect(onReact).toHaveBeenCalledTimes(2);
   expect(onWindow).toHaveBeenCalledTimes(2);
 });
+
+it.each([["metaKey", { metaKey: true }], ["ctrlKey", { ctrlKey: true }]])(
+  "lets a shortcut through while composing, when the input method left it alone (%s)",
+  (_, modifier) => {
+    // Korean keeps the last syllable open, so this is every shortcut after typing.
+    press("k", { isComposing: true, keyCode: 75, ...modifier });
+    expect(onReact).toHaveBeenCalledTimes(1);
+    expect(onWindow).toHaveBeenCalledTimes(1);
+    // These would send the message, or close a form, with the text half written.
+    press("Enter", { isComposing: true, keyCode: 13, ...modifier });
+    press("Escape", { isComposing: true, keyCode: 27, ...modifier });
+    expect(onReact).toHaveBeenCalledTimes(1);
+  },
+);
