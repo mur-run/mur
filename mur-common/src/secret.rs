@@ -52,15 +52,28 @@ pub enum SecretError {
 }
 
 impl SecretError {
-    /// The failure reason, safe to log. `Display` for a `cmd:` failure (and
-    /// for a `cmd:` spec that does not parse) carries the full command line,
-    /// which is where an inline credential lives; those lose the text here.
+    /// The failure reason, safe to log or to put in a conversation. It never
+    /// quotes the reference, which `Display` does: a `cmd:` line can hold a
+    /// token, and a key can be pasted after any prefix (`env:sk-...`). The
+    /// caller says which entry the reference belongs to.
     pub fn log_reason(&self) -> String {
         match self {
             SecretError::Cmd { status, .. } => format!("cmd failed with status {status}"),
             SecretError::CmdFailed { reason, .. } => format!("cmd failed: {reason}"),
             SecretError::Parse(_) => "invalid SecretRef syntax".into(),
-            other => other.to_string(),
+            SecretError::EnvNotSet(_) => {
+                "the environment variable named after `env:` is not set".into()
+            }
+            SecretError::KeychainNotFound { .. } => "keychain item not found".into(),
+            SecretError::FileRead { source, .. } => {
+                format!("the file named after `file:` could not be read: {source}")
+            }
+            SecretError::FileMode(_) => {
+                "the file named after `file:` can be read by other users; its mode must be 0600"
+                    .into()
+            }
+            // These carry the backend's own words, not the reference.
+            SecretError::KeychainBackend(_) | SecretError::AgeDecrypt(_) => self.to_string(),
         }
     }
 }

@@ -92,3 +92,41 @@ fn round_trip_serde() {
         assert_eq!(parsed, reparsed, "round-trip drift for {s}");
     }
 }
+
+/// A key pasted after a valid prefix parses as a reference, so it is the
+/// failure to resolve it that must not quote it.
+#[tokio::test]
+async fn log_reason_never_quotes_the_reference() {
+    for text in [
+        "env:sk-hunter2",
+        "file:/nonexistent/sk-hunter2",
+        "file:sk-hunter2",
+        "cmd:/nonexistent/sk-hunter2",
+    ] {
+        let secret: SecretRef = text.parse().unwrap();
+        let reason = secret.resolve().await.unwrap_err().log_reason();
+        assert!(!reason.contains("hunter2"), "{text}: {reason}");
+    }
+    let missing = SecretError::KeychainNotFound {
+        service: "mur".into(),
+        account: "sk-hunter2".into(),
+    };
+    assert_eq!(missing.log_reason(), "keychain item not found");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_reason_for_an_open_file_mode_says_what_to_set() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sk-hunter2");
+    std::fs::write(&path, "x").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let reason = SecretRef::File(path)
+        .resolve()
+        .await
+        .unwrap_err()
+        .log_reason();
+    assert!(!reason.contains("hunter2"), "{reason}");
+    assert!(reason.contains("0600"), "{reason}");
+}
