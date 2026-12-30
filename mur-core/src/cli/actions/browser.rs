@@ -361,6 +361,10 @@ pub enum SyncAction {
         /// Overwrite the server's version with this device's on conflict
         #[arg(long)]
         force_local: bool,
+        /// Take the server's version on conflict. This device's is saved in
+        /// ~/.mur/sync-conflicts first
+        #[arg(long, conflicts_with = "force_local")]
+        force_remote: bool,
     },
 }
 

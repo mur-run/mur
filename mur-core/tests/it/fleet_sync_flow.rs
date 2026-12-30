@@ -1,7 +1,8 @@
 //! `mur sync fleet` against a server that answers like mur-server does.
 
+use mur_common::model::{ModelEntry, ModelRegistry};
 use mur_common::sync_types::{FleetEntity, FleetEntityType, FleetPushRequest, SkillFleetPayload};
-use mur_core::cmd::fleet_sync::{fleet_pull, fleet_push};
+use mur_core::cmd::fleet_sync::{Prefer, fleet_pull, fleet_push};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
@@ -72,7 +73,10 @@ impl Device {
         self.try_push(false).await.unwrap()
     }
     async fn pull(&self) {
-        fleet_pull(&self.1, "tok", self.home(), self.2)
+        self.pull_with(Prefer::Neither).await;
+    }
+    async fn pull_with(&self, prefer: Prefer) {
+        fleet_pull(&self.1, "tok", self.home(), self.2, prefer)
             .await
             .unwrap();
     }
@@ -102,6 +106,19 @@ impl Device {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("skill.yaml"), yaml).unwrap();
         std::fs::write(dir.join("events.jsonl"), events).unwrap();
+    }
+    fn write_model(&self, base_url: &str) {
+        let entry = ModelEntry {
+            base_url: Some(base_url.into()),
+            ..Default::default()
+        };
+        let mut reg = ModelRegistry::default();
+        reg.models.insert("m".into(), entry);
+        reg.save_to(&self.home().join("models.yaml")).unwrap();
+    }
+    fn model_url(&self) -> Option<String> {
+        let reg = ModelRegistry::load_from(&self.home().join("models.yaml")).unwrap();
+        reg.models["m"].base_url.clone()
     }
 }
 
@@ -190,17 +207,117 @@ async fn a_push_never_overwrites_an_edit_made_on_both_devices() {
 }
 
 #[tokio::test]
-async fn a_pull_settles_a_held_edit_with_the_servers_version() {
+async fn a_conflict_is_settled_with_the_servers_version_only_on_request() {
     let (_server, _store, a, b) = two_devices().await;
     a.edit("x", "from a");
     a.push().await;
     b.edit("x", "from b");
-    assert_eq!(b.push().await, None);
-    assert_eq!(b.read("x"), profile("x", "from b"));
+    for prefer in [Prefer::Neither, Prefer::Local] {
+        assert_eq!(b.push().await, None);
+        b.pull_with(prefer).await;
+        assert_eq!(b.read("x"), profile("x", "from b"));
+    }
 
-    b.pull().await;
+    b.pull_with(Prefer::Server).await;
     assert_eq!(b.read("x"), profile("x", "from a"));
     assert_eq!(b.push().await, None);
+    let mut saved = std::fs::read_dir(b.home().join("sync-conflicts")).unwrap();
+    let copy = saved.next().unwrap().unwrap().path();
+    let text = std::fs::read_to_string(copy).unwrap();
+    assert!(text.contains("note: from b"), "{text}");
+    assert!(saved.next().is_none());
+}
+
+#[tokio::test]
+async fn a_pull_keeps_an_edit_that_was_not_uploaded() {
+    let (_server, store, a, b) = two_devices().await;
+    a.edit("x", "from a");
+    a.push().await;
+    b.edit("x", "from b");
+    b.edit("y", "from b");
+
+    b.pull().await;
+
+    assert_eq!(b.read("x"), profile("x", "from b"));
+    assert_eq!(b.read("y"), profile("y", "from b"));
+    // The other device's edit stays as well: only `y` is uploaded.
+    assert_eq!(b.push().await, Some(3));
+    assert_eq!(store.payload("id-x"), profile("x", "from a"));
+    assert_eq!(store.payload("id-y"), profile("y", "from b"));
+}
+
+/// Both devices made an agent `x` on their own, so its ids differ too.
+#[tokio::test]
+async fn a_device_that_never_synced_keeps_its_own_agent() {
+    let (server, store, _a, _b) = two_devices().await;
+    for push_first in [false, true] {
+        let c = Device::new(&server, FleetEntityType::AgentProfile);
+        c.edit("x", "");
+        let path = c.home().join("agents/x/profile.yaml");
+        let own = "id: id-of-c\nname: x\nnote: from c\n";
+        std::fs::write(&path, own).unwrap();
+
+        if push_first {
+            assert_eq!(c.push().await, None);
+        }
+        c.pull().await;
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        assert_eq!(c.read("y"), profile("y", "old"), "the rest still arrives");
+        assert_eq!(c.push().await, None);
+        assert_eq!(store.payload("id-x"), profile("x", "old"));
+    }
+}
+
+#[tokio::test]
+async fn a_pull_keeps_a_skill_that_was_not_uploaded() {
+    let (server, _store) = serve().await;
+    let [a, b] = [(); 2].map(|_| Device::new(&server, FleetEntityType::Skill));
+    a.write_skill("name: s\nversion: 1.0.0\n", "");
+    a.push().await;
+    let own = "name: s\nversion: 2.0.0\n";
+    b.write_skill(own, "");
+
+    b.pull().await;
+
+    let skill = b.home().join("skills/s/skill.yaml");
+    assert_eq!(std::fs::read_to_string(skill).unwrap(), own);
+}
+
+#[tokio::test]
+async fn a_pull_keeps_a_model_that_was_not_uploaded() {
+    // The second URL cannot be uploaded, so no push ever mentions that entry.
+    for own in ["https://b/v1", "bob:s3cret@b/v1"] {
+        let (server, _store) = serve().await;
+        let [a, b] = [(); 2].map(|_| Device::new(&server, FleetEntityType::ModelBinding));
+        a.write_model("https://a/v1");
+        a.push().await;
+        b.write_model(own);
+
+        b.pull().await;
+
+        assert_eq!(b.model_url().as_deref(), Some(own));
+    }
+}
+
+/// The other way out, here for agents that only have their name in common.
+#[tokio::test]
+async fn a_forced_push_settles_a_conflict_on_both_devices() {
+    let (server, _store, a, _b) = two_devices().await;
+    let c = Device::new(&server, FleetEntityType::AgentProfile);
+    c.edit("x", "");
+    let path = c.home().join("agents/x/profile.yaml");
+    let own = "id: id-of-c\nname: x\nnote: from c\n";
+    std::fs::write(&path, own).unwrap();
+    c.pull().await;
+
+    assert_eq!(c.try_push(true).await.unwrap(), Some(2));
+    a.pull().await;
+    c.pull().await;
+
+    assert_eq!(a.read("x"), profile("x", "from c"), "with its own id");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+    assert_eq!((a.push().await, c.push().await), (None, None));
 }
 
 #[tokio::test]

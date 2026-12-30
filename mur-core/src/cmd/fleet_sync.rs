@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod conflict;
+pub use conflict::Prefer;
 pub(crate) mod device_local;
 mod profile_secrets;
 use profile_secrets::{profile_for_device, profile_for_upload};
@@ -238,7 +239,7 @@ pub struct ApplyReport {
     pub keys_generated: usize,
     /// logical_ids whose model-binding secret-ref does not resolve locally.
     pub unresolved_secrets: Vec<String>,
-    /// Profiles left as they were on this device, as `(logical_id, reason)`.
+    /// Entities left as they were on this device, as `(logical_id, reason)`.
     pub skipped: Vec<(String, String)>,
 }
 
@@ -548,27 +549,18 @@ fn update_held(manifest: &mut FleetManifest, ents: &[FleetEntity], skipped: &[(S
     }
 }
 
-fn drop_held(changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
+fn drop_held(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
     changes.retain(|c| {
         let held = manifest.get(&c.logical_id).is_some_and(|m| m.held);
         if held {
             eprintln!(
-                "  ⚠ {}: not pushed, the server has a version this device did not apply \
-                 (--force-local overwrites it)",
-                c.logical_id
+                "  ⚠ {}: not uploaded, the server has a version that is not on this device \
+                 (--force-local replaces it)",
+                conflict::label(etype, &c.logical_id, c.payload.as_deref())
             );
         }
         !held
     });
-}
-
-pub async fn fleet_pull(
-    base: &str,
-    token: &str,
-    mur_dir: &Path,
-    etype: FleetEntityType,
-) -> Result<ApplyReport> {
-    pull_around(base, token, mur_dir, etype, &[]).await
 }
 
 async fn fetch_since(
@@ -591,13 +583,14 @@ async fn fetch_since(
         .await?)
 }
 
-/// Pull without overwriting the edits in `local`, which a push is about to send.
-async fn pull_around(
+/// Download what changed on the server. An edit made here and not uploaded yet
+/// stays, unless `prefer` asks for the server's version instead.
+pub async fn fleet_pull(
     base: &str,
     token: &str,
     mur_dir: &Path,
     etype: FleetEntityType,
-    local: &[FleetChange],
+    prefer: Prefer,
 ) -> Result<ApplyReport> {
     let mp = manifest_path(mur_dir, etype);
     let mut manifest = load_manifest(&mp);
@@ -620,14 +613,10 @@ async fn pull_around(
     }
     conflict::drop_known(etype, &mut resp.entities, &manifest);
     conflict::forget_refused(&mut manifest);
-    let (apply, clashes) = conflict::split_for_push(etype, &resp.entities, local, &manifest)?;
+    let (apply, clashes) = conflict::resolve(mur_dir, etype, &resp.entities, &manifest, prefer)?;
     let mut report = apply_fleet_pull(mur_dir, etype, &apply)?;
     report.skipped.extend(clashes);
-    for (id, reason) in &report.skipped {
-        eprintln!(
-            "  ⚠ {id}: pulled version not applied, this device's files are unchanged: {reason}"
-        );
-    }
+    conflict::print_skipped(etype, &resp.entities, &report.skipped, prefer);
     // Before the version: once that advances, only the hold brings these back.
     update_held(&mut manifest, &resp.entities, &report.skipped);
     conflict::record_pulled(&mut manifest, &resp.entities, &report.skipped);
@@ -673,10 +662,9 @@ pub async fn fleet_push(
         // Built again after a conflict: the pull changed files and manifest.
         let mut manifest = load_manifest(&mp);
         conflict::forget_refused(&mut manifest);
-        let local = build_changes(mur_dir, etype, &manifest)?;
-        let mut changes = local.clone();
+        let mut changes = build_changes(mur_dir, etype, &manifest)?;
         if !force_local {
-            drop_held(&mut changes, &manifest);
+            drop_held(etype, &mut changes, &manifest);
         }
         // The server answers an empty push with a version it does not store.
         if changes.is_empty() {
@@ -701,7 +689,7 @@ pub async fn fleet_push(
         // Before the version: the server sends `version: 0` with a conflict.
         if resp.conflict.unwrap_or(false) {
             if attempt == 0 && !force_local {
-                pull_around(base, token, mur_dir, etype, &local).await?;
+                fleet_pull(base, token, mur_dir, etype, Prefer::Neither).await?;
                 continue;
             }
             bail!("fleet push failed: the server changed again meanwhile, run the sync again");
@@ -730,7 +718,19 @@ pub async fn fleet_push(
 
 /// CLI entry point for `mur sync fleet`. Checks Pro entitlement, then
 /// pushes and/or pulls each fleet entity type.
-pub async fn fleet_sync_cmd(direction: DeviceSyncDirection, force_local: bool) -> Result<()> {
+pub async fn fleet_sync_cmd(
+    direction: DeviceSyncDirection,
+    force_local: bool,
+    force_remote: bool,
+) -> Result<()> {
+    if force_remote && matches!(direction, DeviceSyncDirection::Push) {
+        bail!("--force-remote downloads the server's version, so it does not work with `push`");
+    }
+    let prefer = match (force_local, force_remote) {
+        (true, _) => Prefer::Local,
+        (_, true) => Prefer::Server,
+        _ => Prefer::Neither,
+    };
     let server_url = crate::auth::server_url();
     let tokens =
         crate::auth::load_tokens().context("not signed in — run `mur auth login` first")?;
@@ -750,7 +750,8 @@ pub async fn fleet_sync_cmd(direction: DeviceSyncDirection, force_local: bool) -
             direction,
             DeviceSyncDirection::Pull | DeviceSyncDirection::Both
         ) {
-            let r = fleet_pull(&server_url, &tokens.access_token, &mur_dir, etype).await?;
+            let token = &tokens.access_token;
+            let r = fleet_pull(&server_url, token, &mur_dir, etype, prefer).await?;
             for id in &r.unresolved_secrets {
                 eprintln!(
                     "  ⚠ {id}: secret not resolvable on this device (agent will run unbound)"

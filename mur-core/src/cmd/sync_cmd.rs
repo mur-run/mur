@@ -11,7 +11,7 @@ mod workflow_pull;
 
 pub use device::DeviceSyncDirection;
 pub(crate) use device::device_sync;
-pub(crate) use skill_install::ensure_mur_skill;
+pub(crate) use skill_install::{ensure_mur_skill, reinstalls_skill};
 use transport::*;
 
 pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str>) -> Result<()> {

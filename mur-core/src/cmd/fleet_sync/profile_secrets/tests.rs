@@ -374,7 +374,7 @@ fn a_skipped_profile_is_held_until_a_pull_applies_it() {
     assert_eq!(offered.len(), 1);
 
     let mut changes = vec![change("held"), change("applied")];
-    drop_held(&mut changes, &manifest);
+    drop_held(FleetEntityType::AgentProfile, &mut changes, &manifest);
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].logical_id, "applied");
 
