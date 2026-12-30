@@ -83,6 +83,7 @@ pub mod redact;
 pub mod reindex_request;
 pub mod removable_volume;
 pub mod repo_walk;
+pub mod research_gateway;
 pub mod research_keys;
 pub mod research_provider;
 pub mod route;

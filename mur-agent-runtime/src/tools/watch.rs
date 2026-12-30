@@ -113,8 +113,10 @@ impl ToolExecutor for WatchStart {
         self.0.state.start(channel, interval, language);
         let secs = self.0.state.status().interval_secs.unwrap_or_default();
         Ok(format!(
-            "Watching. Comments appear in this conversation, at least {secs} seconds apart. \
-             Tell the user, in their language, that asking you to be quiet mutes them."
+            "Watching. Comments appear in this conversation when the scene changes, at least \
+             {secs} seconds apart. The local model is loading, so the first one can take a \
+             minute or more. Tell the user both things in their language, and that asking you \
+             to be quiet mutes the comments."
         )
         .into())
     }

@@ -55,3 +55,4 @@ mod fs_grants;
 mod network;
 mod resolve;
 mod spawn_install_dir;
+mod vlc_grant;

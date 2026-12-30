@@ -205,3 +205,22 @@ fn ordinary_bash_output_is_still_compressed() {
         );
     }
 }
+
+#[test]
+fn globally_exempt_tool_is_not_compressed() {
+    let (_dir, eng) = engine();
+    let cfg = AutoCfg {
+        exempt_tools: vec!["mcp__research__fetch".into()],
+        ..auto_cfg()
+    };
+    let raw = json!({
+        "tool_name": "mcp__research__fetch",
+        "tool_response": big_tool_response(),
+    });
+    assert!(compress_tool_response(&raw, &cfg, &eng).is_none());
+    let raw_other = json!({
+        "tool_name": "mcp__other__fetch",
+        "tool_response": big_tool_response(),
+    });
+    assert!(compress_tool_response(&raw_other, &cfg, &eng).is_some());
+}

@@ -43,6 +43,10 @@ impl SwitchableLlmClient {
 
 #[async_trait]
 impl LlmClient for SwitchableLlmClient {
+    fn output_ceiling(&self) -> Option<u32> {
+        self.current().output_ceiling()
+    }
+
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.current().generate(req).await
     }

@@ -41,6 +41,7 @@ mur-vlc = { path = "../mur-vlc" }
 mur-common = { path = "../mur-common" }
 mur-mcp-proto = { path = "../mur-mcp-proto" }
 mur-compress = { path = "../mur-compress" }
+mur-model-catalog = { path = "../mur-model-catalog" }
 mur-channel = { path = "../mur-channel" }
 mur-open-items = { path = "../mur-open-items" }
 mur-ssh-request = { path = "../mur-ssh-request" }

@@ -130,30 +130,27 @@ async fn chain_switch_swaps_the_primary_and_keeps_the_chain() {
         },
         ..ModelSwitchConfig::default()
     };
-    let build_one: RefClientBuilder = Arc::new(|r: &str| match r {
-        "boot" => Ok(Arc::new(Fixed {
-            name: "boot",
-            down: false,
-        }) as Arc<dyn LlmClient>),
-        "next" => Ok(Arc::new(Fixed {
-            name: "next",
-            down: true,
-        })),
-        "net" => Ok(Arc::new(Fixed {
-            name: "net",
-            down: false,
-        })),
-        other => anyhow::bail!("model_ref {other:?} not in registry"),
+    let build_one: RefClientBuilder = Arc::new(|r: &str| {
+        let r = r.to_string();
+        Box::pin(async move {
+            let (name, down) = match r.as_str() {
+                "boot" => ("boot", false),
+                "next" => ("next", true),
+                "net" => ("net", false),
+                other => anyhow::bail!("model_ref {other:?} not in registry"),
+            };
+            Ok(Arc::new(Fixed { name, down }) as Arc<dyn LlmClient>)
+        })
     });
     let (sw, build) = chain_switch_handle(profile, cfg, None, build_one);
     assert_eq!(sw.generate(req()).await.unwrap().text, "boot");
 
     assert!(
-        build("nope").is_err(),
+        build("nope").await.is_err(),
         "unknown ref must not become a primary"
     );
 
-    sw.swap(build("next").unwrap());
+    sw.swap(build("next").await.unwrap());
     // The new primary is down, so the reply comes from the chain: the
     // switch changed the primary and nothing else.
     assert_eq!(sw.generate(req()).await.unwrap().text, "net");

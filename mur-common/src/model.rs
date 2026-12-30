@@ -130,11 +130,9 @@ pub struct ModelEntry {
     ///
     /// On models with extended thinking this budget covers thinking AND the
     /// visible reply together, so a high `effort` can spend all of it before
-    /// any text is produced. `None` leaves the provider client's own default
-    /// in place (the Anthropic client's built-in constant; nothing at all for
-    /// OpenAI-protocol clients, which then get the server's default). A
-    /// request that names its own `max_tokens` keeps it — this is a default,
-    /// not a clamp.
+    /// any text is produced. `None` lets the runtime choose from what the
+    /// model can do (`llm::max_tokens` in `mur-agent-runtime`). A request that
+    /// names its own `max_tokens` keeps it — this is a default, not a clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// When the rates above were recorded.
@@ -199,6 +197,18 @@ pub fn inferred_billing_for_provider(provider: &str) -> BillingMode {
 }
 
 impl ModelEntry {
+    /// Whether the model itself runs on this machine.
+    ///
+    /// `provider` alone cannot answer this: it is the wire protocol, so an MLX
+    /// or LM Studio server is recorded as `provider: openai` and only `billing`
+    /// or `vendor` says it is local. `tier` is not consulted — it is a routing
+    /// choice, and a small hosted model may be routed as `local`. Nor is a
+    /// loopback `base_url`, which is just as often the model gateway.
+    pub fn runs_on_this_machine(&self) -> bool {
+        self.billing_or_inferred() == BillingMode::Local
+            || self.vendor.as_deref().is_some_and(provider_is_local)
+    }
+
     /// How this model is paid for, for the cost gates. An explicit `billing:`
     /// is the answer; without one the provider decides what it can:
     /// `ollama` runs on this machine, `codex` and `claude` ride a flat
@@ -312,6 +322,18 @@ impl ModelEntry {
         out
     }
 
+    /// [`Self::vendor_candidates`] for a models.dev lookup. `claude` and
+    /// `codex` name a login, not a vendor, so the vendor behind them is added.
+    pub fn catalog_vendors(&self) -> Vec<String> {
+        let mut out = self.vendor_candidates();
+        match self.provider.as_str() {
+            "claude" => out.push("anthropic".into()),
+            "codex" => out.push("openai".into()),
+            _ => {}
+        }
+        out
+    }
+
     /// Whether this entry carries any rate at all.
     pub fn is_priced(&self) -> bool {
         let (input, output) = self.effective_costs();
@@ -351,6 +373,12 @@ pub fn default_endpoint(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Role of the model behind co-watching, screen explanation and video analysis.
+/// It must run on this machine.
+pub const MEDIA_ROLE: &str = "media";
+/// Role of the model behind fleet pre-dispatch triage.
+pub const TRIAGE_ROLE: &str = "triage";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct RoleEntry {
     /// Registry model ID (key in `models:`) to use as primary.
@@ -361,7 +389,8 @@ pub struct RoleEntry {
     /// Optional daily cost cap in USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_budget_per_day_usd: Option<f64>,
-    /// If true, only use local models when handling sensitive data.
+    /// If true, refuse a model that does not run on this machine. Only
+    /// `triage` reads it; `media` is always local.
     #[serde(default)]
     pub privacy_local_only: bool,
     /// Per-role routing policy override.

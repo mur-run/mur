@@ -326,6 +326,20 @@ models:
 }
 
 #[test]
+fn catalog_vendors_name_the_vendor_behind_a_subscription() {
+    let vendors = |provider: &str| {
+        let e = ModelEntry {
+            provider: provider.into(),
+            ..Default::default()
+        };
+        e.catalog_vendors()
+    };
+    assert_eq!(vendors("claude"), ["claude", "anthropic"]);
+    assert_eq!(vendors("codex"), ["codex", "openai"]);
+    assert_eq!(vendors("deepseek"), ["deepseek"]);
+}
+
+#[test]
 fn max_tokens_parses_and_is_omitted_when_unset() {
     let yaml = r#"
 schema_version: 1

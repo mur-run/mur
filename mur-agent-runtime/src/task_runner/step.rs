@@ -42,7 +42,7 @@ impl TaskRunner {
         let system = match self.prompt_submit(task_id, &system, input).await {
             Some(patch) => super::system_prompt::apply_system_patch(system, &patch),
             None => system,
-        };
+        } + &crate::prompt_rules::output_limit_rule(client.output_ceiling());
 
         // Seed with prior conversation threaded via `context.task_id` so the
         // model has multi-turn memory (was: system + this message only).
@@ -566,6 +566,9 @@ impl TaskRunner {
                  it will not come back before the turn ends"
                     .to_string()
             }
+            LoopStop::OutputLimit => {
+                "your responses keep reaching the output limit before they are usable".to_string()
+            }
         };
         let nudge = format!(
             "Stop calling tools: {why}. Summarize what you completed, the current \
@@ -595,7 +598,7 @@ impl TaskRunner {
             retrievable: self.turn_retrievable(task_id, &[]),
             ..Default::default()
         };
-        let text = match client.generate(req).await {
+        let summary = match client.generate(req).await {
             Ok(resp) => {
                 super::turn_models::record(&resp);
                 self.cumulative_input_tokens
@@ -604,14 +607,14 @@ impl TaskRunner {
                     .store(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
                 self.cumulative_output_tokens
                     .fetch_add(resp.output_tokens, std::sync::atomic::Ordering::Relaxed);
-                resp.text
+                Some(resp.text).filter(|t| !t.trim().is_empty())
             }
-            Err(_) => {
-                // Never lose work: return the last assistant text from history.
-                last_assistant_text(history)
-                    .unwrap_or_else(|| format!("Stopped: {}.", reason.as_str()))
-            }
+            Err(_) => None,
         };
+        // Never lose work: return the last assistant text from history.
+        let text = summary
+            .or_else(|| last_assistant_text(history))
+            .unwrap_or_else(|| format!("Stopped: {}.", reason.as_str()));
         // #595: mark output that ended early so partial execution is visible
         // instead of silently reported as clean. This used to be a string
         // appended after whatever the model had just claimed, which let the two
@@ -626,6 +629,7 @@ impl TaskRunner {
                     last_calls: progress.last_calls(),
                 },
                 LoopStop::ToolWithdrawn => crate::turn_ledger::StopKind::ToolWithdrawn,
+                LoopStop::OutputLimit => crate::turn_ledger::StopKind::MaxTokens,
             },
             // Use the live counter passed in, not `ledger.iterations`: on the
             // early-exit paths the caller's ledger was never updated with the

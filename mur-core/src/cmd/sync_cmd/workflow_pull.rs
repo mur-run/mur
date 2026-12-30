@@ -5,6 +5,7 @@
 //! one made elsewhere, so a pull never discards an edit that was not uploaded.
 
 use super::transport::md5_simple;
+use super::workflow_base::{ensure_base, mark_synced};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -153,6 +154,19 @@ pub(super) fn synced_path(workflows_dir: &Path, name: &str) -> PathBuf {
     workflows_dir.join(format!("{name}.synced"))
 }
 
+/// The name a pull stores the server's workflow `name` under here, or `None`
+/// if it skips it. Prevents path traversal.
+fn local_name(name: &str) -> Option<String> {
+    let name = name.replace(['/', '\\', '~'], "_");
+    (!name.contains("..") && !name.starts_with('-')).then_some(name)
+}
+
+/// Whether a pull can update the local workflow `name`. If not, `mur sync`
+/// cannot settle a refused upload of it.
+pub(super) fn can_be_pulled(name: &str) -> bool {
+    local_name(name).as_deref() == Some(name)
+}
+
 /// Apply every entry of `GET /api/v1/workflows`.
 ///
 /// The list also holds workflows that teammates shared, so a name can occur
@@ -186,11 +200,9 @@ pub(super) fn apply_pulled(
             continue;
         }
         let ambiguous = user_id.is_none() && owners(name) > 1;
-        // Sanitize name to prevent path traversal
-        let name = name.replace(['/', '\\', '~'], "_");
-        if name.contains("..") || name.starts_with('-') {
+        let Some(name) = local_name(name) else {
             continue;
-        }
+        };
         if !workflows_dir
             .join(format!("{name}.yaml"))
             .starts_with(&workflows_dir)
@@ -212,6 +224,7 @@ pub(super) fn apply_pulled(
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
             // Last synced from here and edited since, so the edit is the fix.
             if edited_since_synced(&workflows_dir, &name, content) {
+                ensure_base(&workflows_dir, &name, content);
                 report.kept.push(name);
                 continue;
             }
@@ -266,6 +279,7 @@ fn apply_one(
         if let Some(local) = &local {
             let local_hash = content_hash(local);
             if server_hash == synced {
+                ensure_base(workflows_dir, name, content);
                 report.kept.push(name.to_string());
                 return Ok(());
             }
@@ -290,8 +304,9 @@ fn apply_one(
     // Identical content is not rewritten: a new mtime makes the index look
     // stale and every sync would reindex (#2326).
     if synced != server_hash || touched {
-        std::fs::write(&marker, &server_hash)
-            .with_context(|| format!("write {}", marker.display()))?;
+        mark_synced(workflows_dir, name, content)?;
+    } else {
+        ensure_base(workflows_dir, name, content);
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../../i18n";
 import type { InboxItem } from "./inbox";
@@ -8,6 +8,9 @@ import type {
   RawCompanionEvent,
   RawBlockedItem,
 } from "./useInbox";
+import { InboxIcon } from "./InboxIcon";
+import { isHighRisk, riskLabel } from "./risk";
+import { useSwapGuard } from "../useSwapGuard";
 import { SshInboxCard } from "../ssh/SshInboxCard";
 import { BrowserInboxCard } from "../browser/BrowserInboxCard";
 import type { PendingView as BrowserPendingView } from "../browser/browserApi";
@@ -32,13 +35,23 @@ interface Props {
  */
 export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
   const { t } = useT();
+  const { moved, onClickCapture } = useSwapGuard();
+  // An answered card leaves the list and the next ones take its place; a new one
+  // pushes those below it down. A card that stayed where it is keeps working.
+  const listRef = useRef<HTMLDivElement>(null);
+  const tops = useRef<Map<Element, number> | null>(null);
+  useLayoutEffect(() => {
+    const now = new Map([...(listRef.current?.children ?? [])].map((el) => [el, (el as HTMLElement).offsetTop]));
+    for (const [el, top] of now) if (tops.current && tops.current.get(el) !== top) moved(el);
+    tops.current = now;
+  }, [moved, items]);
 
   if (items.length === 0) return null;
 
   return (
-    <section className="home-section home-needs-you">
+    <section className="home-section home-needs-you" onClickCapture={onClickCapture}>
       <h2 className="home-section__title">{t("home.needsYou")}</h2>
-      <div className="home-cards">
+      <div className="home-cards" ref={listRef}>
         {items.map((it) => {
           switch (it.kind) {
             case "hitl":
@@ -149,30 +162,30 @@ function HitlInboxCard({
   return (
     <div className="home-card hitl-card">
       <div className="hitl-card__header">
-        <span className="hitl-card__icon">⏸</span>
+        <InboxIcon kind="approval" />
         <span className="hitl-card__title">{item.title}</span>
-        {raw.risk && <span className="home-card__tag">{raw.risk}</span>}
+        {raw.risk && <span className={`home-card__tag${isHighRisk(raw.risk) ? " home-card__tag--danger" : ""}`}>{riskLabel(raw.risk, t)}</span>}
         {agent && (
           <button type="button" className="home-card__peek" onClick={() => onPeekAgent(agent)}>
             {t("peek.viewConversation")}
           </button>
         )}
       </div>
-      <div className="hitl-card__prompt">{item.subtitle}</div>
+      <pre className="hitl-args">{item.subtitle}</pre>
       <div className="hitl-card__actions">
         <button
-          className="hitl-card__btn hitl-card__btn--allow"
+          className="btn btn--primary hitl-card__btn--allow"
           onClick={() => respond(true)}
           disabled={busy}
         >
-          ✅ {t("home.hitl.approve")}
+          {t("home.hitl.approve")}
         </button>
         <button
-          className="hitl-card__btn hitl-card__btn--deny"
+          className="btn btn--danger hitl-card__btn--deny"
           onClick={() => respond(false)}
           disabled={busy}
         >
-          ⛔ {t("home.hitl.deny")}
+          {t("home.hitl.deny")}
         </button>
       </div>
       {err && <p className="home-card__err">{err}</p>}
@@ -189,7 +202,7 @@ function InstallInboxCard({ item, raw }: { item: InboxItem; raw: RawInstall }) {
   return (
     <div className="home-card home-card--install">
       <div className="home-card__head">
-        <span className="home-card__icon">📦</span>
+        <InboxIcon kind="install" />
         <span className="home-card__title">{item.title}</span>
         {raw.is_official && (
           <span className="home-card__tag home-card__tag--official">MUR</span>
@@ -214,9 +227,9 @@ function CompanionInboxCard({
   const { t } = useT();
   const agent = item.agent;
   return (
-    <div className="home-card inbox-msg inbox-msg--unread">
-      <div className="inbox-msg-header">
-        <span className="inbox-situation">{item.title}</span>
+    <div className="home-card">
+      <div className="home-card__head">
+        <span className="home-card__title home-card__title--situation">{item.title}</span>
         {agent && (
           <button type="button" className="home-card__peek" onClick={() => onPeekAgent(agent)}>
             {t("peek.viewConversation")}
@@ -229,7 +242,7 @@ function CompanionInboxCard({
           })}
         </span>
       </div>
-      <p className="inbox-body">{item.subtitle}</p>
+      <p className="home-card__body">{item.subtitle}</p>
     </div>
   );
 }
@@ -253,7 +266,7 @@ function UpgradeBlockedCard({
   return (
     <div className="home-card home-card--upgrade">
       <div className="home-card__head">
-        <span className="home-card__icon">⚠️</span>
+        <InboxIcon kind="upgrade" />
         <span className="home-card__title">{item.title}</span>
       </div>
       <p className="home-card__body">{item.subtitle}</p>
