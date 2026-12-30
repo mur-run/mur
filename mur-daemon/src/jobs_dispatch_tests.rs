@@ -50,6 +50,7 @@ fn dispatch(agent: &str) -> JobsDispatch {
         max_concurrency: 2,
         cwd: Some(WORK.into()),
         cwd_inferred: false,
+        deadline_secs: None,
         run_id: format!("run-{}", uuid::Uuid::now_v7()),
         channel_id: uuid::Uuid::now_v7().to_string(),
     }

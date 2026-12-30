@@ -7,7 +7,6 @@ use mur_agent_runtime::skills::trigger_matcher::{format_layer3, layer3_body, mat
 use mur_common::config::SkillsConfig;
 use mur_common::skill::loader::load_all;
 use mur_common::skill::{McpInventory, parse_canonical, write_to_dir};
-use std::collections::HashSet;
 use tempfile::tempdir;
 
 #[test]
@@ -65,7 +64,6 @@ triggers:
         &SkillsConfig::default(),
         &mur_common::config::MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,

@@ -166,6 +166,18 @@
   Only agents in `parallel_jobs.targets` can be named; set
   `parallel_jobs.requesters` in `~/.mur/config.yaml` to limit who may ask
   (empty = any agent). An agent's `yes: true` is ignored: approvals go to you.
+  A batch can carry a `deadline` (`30m`, `2h`): when it passes, jobs still
+  running are cancelled and the rest never start. Set
+  `parallel_jobs.deadline` in `~/.mur/config.yaml` to cap every batch; an agent
+  can ask for less, never for more. There is no built-in cap. Each member's own
+  limit still applies.
+- **`mur job stop <run-id>` stops the run** — for a `parallel_jobs` batch or a
+  workflow, no further step starts and member turns in flight are cancelled,
+  within about a second. The run ends `stopped`, or `failed` if a member
+  refused the cancel, because its turn may still be running. A shell step that
+  is already running finishes first. A fleet's run is stopped with `mur fleet
+  stop <name>`; `mur job stop` says so and changes nothing. A run started by a
+  MUR older than this release only gets its record marked.
 - **One agent can ask another a question** — the `ask` tool posts a signed
   `Ask` to a channel and the other agent answers in a restricted turn: it has
   `read_file` and nothing else, and it can read only the paths **both** agents
@@ -428,6 +440,19 @@ mur deep-research setup        # one-time wizard: model, workers, budget, egress
 mur deep-research              # status panel
 mur deep-research "question"   # preflight (start workers, re-pin gateway) + guarded run
 ```
+
+Rerun `mur deep-research setup` after upgrading MUR: it brings existing workers to
+the current settings and tells you which ones need a restart. Workers read whole
+pages in bounded chunks because the gateway's `fetch` results are exempt from
+compression. `mur agent mcp add --force research-gateway` drops that exemption
+until you rerun `setup`.
+
+A long page arrives in parts of 20,000 characters by default. When the result
+carries `next_start_index`, the worker is told to call `fetch` again from there
+and pass the previous `content_digest` as `expect_digest`; `content_changed`
+means the page changed between reads, and the worker is told to start over. `MUR_RESEARCH_MAX_FETCH_CHARS` sets
+the part size (`0` removes the cap). `search` results are not exempt: large ones
+are compressed, and the worker opens them with `mur_retrieve`.
 
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 

@@ -17,9 +17,7 @@ use mur_core::monitor::drain_outbox;
 use mur_core::monitor::service::{self, TICK_INTERVAL};
 
 pub fn spawn(mur_home: PathBuf, handle: tokio::runtime::Handle) {
-    std::thread::Builder::new()
-        .name("mur-monitor".into())
-        .spawn(move || run_loop(&mur_home, &handle))
+    mur_daemon::supervise::spawn_thread("mur-monitor", move || run_loop(&mur_home, &handle))
         .expect("spawn mur-monitor thread");
 }
 

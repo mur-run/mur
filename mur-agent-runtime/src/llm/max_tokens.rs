@@ -211,6 +211,7 @@ pub(super) mod wire_tests {
             system_prompt: None,
         };
         let client = build_client_from_entry(&entry, &profile, std::path::Path::new("/tmp"))
+            .await
             .expect("loopback subscription entry builds");
         let server = tokio::spawn(capture_body(listener));
         // The server answers 400 on purpose, so the client's result is not

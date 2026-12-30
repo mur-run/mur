@@ -217,6 +217,7 @@ async fn over_the_cap_goes_to_the_human() {
     assert!(r.w.runner.releases().get(&id).is_none());
     let open = r.w.runner.denial_ledger.open("t1");
     assert!(open.iter().any(|r| r.lifts_others), "that no counts");
+    assert!(r.w.runner.denial_ledger.reviewer_held("t1"));
 }
 
 /// A no to another call of the response came after the reviewer's yes.

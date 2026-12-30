@@ -273,7 +273,6 @@ pub struct TaskRunner {
     skills: Option<Arc<RuntimeSkills>>,
     skills_cfg: SkillsConfig,
     memory_cfg: mur_common::config::MemoryConfig,
-    recently_fired: Mutex<VecDeque<(u64, String)>>,
     turn_counter: AtomicU64,
     cumulative_input_tokens: AtomicU64,
     /// Runner-lifetime output twin of the above; `Task.usage` reads per-turn ledgers.

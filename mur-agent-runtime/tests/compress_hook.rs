@@ -24,7 +24,11 @@ fn big_output() -> serde_json::Value {
 #[tokio::test]
 async fn large_output_is_compressed_into_envelope() {
     let dir = TempDir::new().unwrap();
-    let hook = CompressHook::new(dir.path().join("compress"), cfg_with_min(50));
+    let hook = CompressHook::new(
+        dir.path().join("compress"),
+        cfg_with_min(50),
+        bare_profile(),
+    );
     let ctx = HookCtx::for_test_with_home(dir.path().to_path_buf(), 1);
     let call = ToolCall::test("project.search", json!({"query": "item"}));
     let result = ToolResult {
@@ -47,7 +51,11 @@ async fn large_output_is_compressed_into_envelope() {
 #[tokio::test]
 async fn small_output_passes_through() {
     let dir = TempDir::new().unwrap();
-    let hook = CompressHook::new(dir.path().join("compress"), cfg_with_min(1500));
+    let hook = CompressHook::new(
+        dir.path().join("compress"),
+        cfg_with_min(1500),
+        bare_profile(),
+    );
     let ctx = HookCtx::for_test_with_home(dir.path().to_path_buf(), 1);
     let call = ToolCall::test("project.search", json!({}));
     let result = ToolResult {
@@ -72,7 +80,7 @@ async fn disabled_when_agent_runtime_flag_off() {
     let dir = TempDir::new().unwrap();
     let mut cfg = cfg_with_min(50);
     cfg.auto.agent_runtime = false;
-    let hook = CompressHook::new(dir.path().join("compress"), cfg);
+    let hook = CompressHook::new(dir.path().join("compress"), cfg, bare_profile());
     let ctx = HookCtx::for_test_with_home(dir.path().to_path_buf(), 1);
     let call = ToolCall::test("project.search", json!({}));
     let result = ToolResult {
@@ -107,8 +115,12 @@ async fn the_models_window_decides_whether_a_mid_size_output_is_offloaded() {
     let cancel = CancellationToken::new();
     for (window, offloads) in [(None, false), (Some(SMALL_WINDOW), true)] {
         let dir = TempDir::new().unwrap();
-        let hook = CompressHook::new(dir.path().join("compress"), CompressConfig::default())
-            .with_context_window(window);
+        let hook = CompressHook::new(
+            dir.path().join("compress"),
+            CompressConfig::default(),
+            bare_profile(),
+        )
+        .with_context_window(window);
         let ctx = HookCtx::for_test_with_home(dir.path().to_path_buf(), 1);
         let patch = hook
             .post_tool_use(&ctx, &call, &result, &cancel)
@@ -116,4 +128,17 @@ async fn the_models_window_decides_whether_a_mid_size_output_is_offloaded() {
             .unwrap();
         assert_eq!(patch.replace_output.is_some(), offloads, "{window:?}");
     }
+}
+
+fn bare_profile() -> mur_agent_runtime::hooks::compress::ProfileSource {
+    let p: mur_common::agent::AgentProfile = serde_yaml_ng::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/bare_profile.yaml"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let p = std::sync::Arc::new(p);
+    std::sync::Arc::new(move || p.clone())
 }

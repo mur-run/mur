@@ -24,6 +24,7 @@ fn skips_compression_tools() {
         mcp: true,
         agent_runtime: true,
         claude_hook: true,
+        exempt_tools: Vec::new(),
     };
     let big = big_search_output();
     let out = apply_auto_compress(&eng, &auto, "mur_compress", &json!({}), big.clone());
@@ -54,6 +55,7 @@ fn large_search_output_compressed_with_query() {
         mcp: true,
         agent_runtime: true,
         claude_hook: true,
+        exempt_tools: Vec::new(),
     };
     let out = apply_auto_compress(
         &eng,
@@ -83,4 +85,19 @@ fn disabled_auto_passes_through() {
     let big = big_search_output();
     let out = apply_auto_compress(&eng, &auto, "mur_project_search", &json!({}), big.clone());
     assert_eq!(out, big);
+}
+
+#[test]
+fn globally_exempt_tool_passes_through() {
+    let (_dir, eng) = engine();
+    let auto = AutoCfg {
+        min_tokens: 1,
+        exempt_tools: vec!["research_fetch".into()],
+        ..AutoCfg::default()
+    };
+    let big = big_search_output();
+    let out = apply_auto_compress(&eng, &auto, "research_fetch", &json!({}), big.clone());
+    assert_eq!(out, big, "exempt_tools must pass through");
+    let other = apply_auto_compress(&eng, &auto, "other_tool", &json!({}), big.clone());
+    assert_ne!(other, big, "a tool not listed is still compressed");
 }

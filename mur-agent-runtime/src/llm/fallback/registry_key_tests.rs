@@ -48,11 +48,12 @@ fn retry0() -> RetryConfig {
 /// Every ref but `down` builds a client answering as `claude-sonnet-4`.
 fn factory(down: &'static str) -> ClientFactory {
     Box::new(move |r: &str| {
-        if r == down {
+        let built = if r == down {
             Err(anyhow::anyhow!("{r} unavailable"))
         } else {
             Ok(Arc::new(Named("claude-sonnet-4", AtomicUsize::new(0))) as Arc<dyn LlmClient>)
-        }
+        };
+        Box::pin(async move { built })
     })
 }
 

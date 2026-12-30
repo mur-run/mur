@@ -21,6 +21,10 @@ pub fn read_inbox(path: &Path, max_age_secs: u64) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+/// Age at which the `murmurd.lock` heartbeat stops vouching for the daemon, which rewrites it
+/// every 10 s. Unrelated to `fleet_dispatch.heartbeat_stale_secs`, which is about another file.
+pub(crate) const LOCK_HEARTBEAT_STALE_SECS: i64 = 30;
+
 /// True if murmurd is running: its lock names a pid that is alive, OR the
 /// heartbeat is fresh (< 30 s).
 ///
@@ -59,7 +63,7 @@ fn daemon_healthy_for_lock(lock_path: &std::path::Path) -> bool {
         return false;
     };
     let age = chrono::Utc::now().signed_duration_since(hb.with_timezone(&chrono::Utc));
-    age.num_seconds() < 30
+    age.num_seconds() < LOCK_HEARTBEAT_STALE_SECS
 }
 
 /// Attempt to spawn murmurd as a detached background process.
