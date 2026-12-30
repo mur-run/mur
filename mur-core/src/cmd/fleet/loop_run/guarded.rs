@@ -100,7 +100,7 @@ async fn run_guarded_inner(
     crate::cmd::deep_research::setup::default_run_done_when(&mut fleet);
     // Kept for the checkpoint: `fleet.goal` is overwritten below, and a resume
     // must carry the run-scoped goal, never `fleet.yaml`'s.
-    let goal_override_text = goal_override.clone();
+    let mut goal_override_text = goal_override.clone();
     let target_cwd_text = cwd
         .as_ref()
         .and_then(|c| c.path.as_ref())
@@ -111,6 +111,10 @@ async fn run_guarded_inner(
     if fleet.members.is_empty() {
         anyhow::bail!("fleet '{name}' has no members");
     }
+    let queue_fed = fleet
+        .loop_cfg
+        .as_ref()
+        .is_some_and(|l| done_policy(&l.done_when) == DonePolicy::QueueEmpty);
 
     // Best-effort program-deps preflight — informational only, never blocks
     // the loop. A load/aggregate error is swallowed.
@@ -394,15 +398,13 @@ async fn run_guarded_inner(
         });
 
         // `done_when: queue-empty` — a drained queue IS the completion
-        // condition. Checked here, ahead of `plan_via_router` and every other
+        // condition, once the run's own goal, which the queue does not hold,
+        // has run. Checked here, ahead of `plan_via_router` and every other
         // model call, so a cron tick that wakes to an empty queue costs nothing
         // rather than costing a full iteration. Stuck-detection cannot stand in
         // for this: a member replying "what should I run?" counts as progress,
         // so `stuck` resets and the loop runs to the iteration cap.
-        if active_job.is_none()
-            && let Some(lc) = fleet.loop_cfg.as_ref()
-            && done_policy(&lc.done_when) == DonePolicy::QueueEmpty
-        {
+        if queue_fed && active_job.is_none() && goal_override_text.is_none() {
             println!("── fleet '{name}': job queue empty — nothing to do ──");
             break LoopStop::QueueDrained;
         }
@@ -714,6 +716,10 @@ async fn run_guarded_inner(
             job.status = JobStatus::Done;
             job.result = out.output_text.clone().filter(|t| !t.is_empty());
             let _ = super::cancel_recovery::save_outcome(mur_home, name, job);
+        } else if queue_fed {
+            // The run's own goal is done once, like a job. Cleared here so the
+            // checkpoint stops carrying it and a resume does not repeat it.
+            goal_override_text = None;
         }
 
         // Stuck-detection (§3.5, fleet half): an agent-authored channel event

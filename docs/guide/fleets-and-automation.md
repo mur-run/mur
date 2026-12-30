@@ -155,7 +155,8 @@
   one-line remedy.
 - **A goal for one run, without editing the fleet** — `mur fleet run <name>
   --loop --goal "<text>"` loops toward that goal instead of the standing one
-  in `fleet.yaml`, which is left untouched. An agent's `fleet_run` tool does
+  in `fleet.yaml`, which is left untouched. A `done_when: queue-empty` fleet
+  runs it once, after the queued jobs. An agent's `fleet_run` tool does
   the same with `goal`; its new `job` field is the one-shot task (passing
   `goal` alone used to run it as a one-shot job).
 - **`parallel_jobs` from a sandboxed agent goes through the daemon** — the
