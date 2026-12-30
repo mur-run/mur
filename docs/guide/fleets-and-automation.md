@@ -165,6 +165,18 @@
   Only agents in `parallel_jobs.targets` can be named; set
   `parallel_jobs.requesters` in `~/.mur/config.yaml` to limit who may ask
   (empty = any agent). An agent's `yes: true` is ignored: approvals go to you.
+  A batch can carry a `deadline` (`30m`, `2h`): when it passes, jobs still
+  running are cancelled and the rest never start. Set
+  `parallel_jobs.deadline` in `~/.mur/config.yaml` to cap every batch; an agent
+  can ask for less, never for more. There is no built-in cap. Each member's own
+  limit still applies.
+- **`mur job stop <run-id>` stops the run** — for a `parallel_jobs` batch or a
+  workflow, no further step starts and member turns in flight are cancelled,
+  within about a second. The run ends `stopped`, or `failed` if a member
+  refused the cancel, because its turn may still be running. A shell step that
+  is already running finishes first. A fleet's run is stopped with `mur fleet
+  stop <name>`; `mur job stop` says so and changes nothing. A run started by a
+  MUR older than this release only gets its record marked.
 - **One agent can ask another a question** — the `ask` tool posts a signed
   `Ask` to a channel and the other agent answers in a restricted turn: it has
   `read_file` and nothing else, and it can read only the paths **both** agents

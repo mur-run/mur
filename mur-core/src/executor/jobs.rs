@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use mur_channel::ChannelService;
@@ -15,7 +17,7 @@ use mur_common::pipeline::PipelineOutput;
 use mur_common::skill::manifest::{Procedure, ProcedureStep};
 
 use crate::a2a_dial::canonicalize_agent_name;
-use crate::executor::dag::{DagExecOptions, execute_dag};
+use crate::executor::dag::{DagExecOptions, HaltReason, HaltSignal, execute_dag};
 pub use crate::executor::delegation::cwd::RunCwd;
 use crate::executor::delegation::cwd::{routing_note, routing_target};
 use crate::executor::delegation::grant::{
@@ -192,6 +194,22 @@ pub struct DispatchAs {
     /// daemon's child exists only to host the run, so it waits instead and
     /// the run carries on under the handle the agent already has.
     pub unanswered: Unanswered,
+    /// Longest the whole batch may run, as the caller asked. The user's
+    /// `parallel_jobs.deadline` can only shorten it (#3313).
+    pub deadline: Option<Duration>,
+}
+
+/// A halt that trips once `limit` has passed since this call (#3313).
+///
+/// Not `DagExecOptions::deadline_at`: that clock is handed to each member and
+/// replaces the member's own limit, so a longer batch would raise it.
+fn deadline_halt(limit: Duration) -> HaltSignal {
+    let started = Instant::now();
+    let why = format!(
+        "stopped: the batch deadline ({}) was reached",
+        crate::cmd::limits::fmt_dur(limit)
+    );
+    Arc::new(move || (started.elapsed() >= limit).then(|| HaltReason::Limit(why.clone())))
 }
 
 /// [`dispatch_parallel_jobs`] with [`DispatchAs`] options.
@@ -204,6 +222,10 @@ pub async fn dispatch_parallel_jobs_as(
     opts: DispatchAs,
 ) -> Result<Dispatched> {
     authorize_targets(mur_home, jobs)?;
+    let deadline = Config::load_or_default(&mur_home.join("config.yaml"))
+        .parallel_jobs
+        .batch_deadline(opts.deadline)
+        .map_err(anyhow::Error::msg)?;
     let dir = cwd.resolve()?;
     let routing = routing_note(&dir, cwd.inferred);
     let proc = build_jobs_procedure(jobs, Some(&routing));
@@ -265,6 +287,8 @@ pub async fn dispatch_parallel_jobs_as(
             max_concurrency,
             // The gated directory: each job's turn opens its own track there.
             cwd: Some(routed),
+            // The clock starts with the run, not while a grant was waited for.
+            halt: deadline.map(deadline_halt),
             ..Default::default()
         };
         // `job:` keeps the run ledger out of the skill store — this fan-out is
@@ -295,6 +319,10 @@ pub async fn run_parallel_jobs(
         .map_err(|e| anyhow::anyhow!("parallel_jobs task panicked: {e}"))??;
     Ok((d.channel_id, out))
 }
+
+#[cfg(all(test, unix))]
+#[path = "jobs_stop_tests.rs"]
+mod stop_tests;
 
 #[cfg(test)]
 mod tests {
@@ -531,7 +559,10 @@ mod tests {
 
     /// A home with `member` allowlisted for parallel_jobs, a real profile that
     /// may write `write`, and a `project` dir to route to.
-    fn grant_home(member: &str, grant_project: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(super) fn grant_home(
+        member: &str,
+        grant_project: bool,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path();
         crate::channel_writer::plant_writer_identity(home);
@@ -557,7 +588,7 @@ mod tests {
         (tmp, project)
     }
 
-    fn explicit(dir: &Path) -> RunCwd {
+    pub(super) fn explicit(dir: &Path) -> RunCwd {
         RunCwd {
             path: Some(dir.to_path_buf()),
             inferred: false,

@@ -80,6 +80,12 @@ pub struct JobsDispatch {
     pub cwd: Option<String>,
     #[serde(default)]
     pub cwd_inferred: bool,
+    /// Seconds the whole batch may run (#3313). Signed like the rest, so a
+    /// daemon older than this field refuses the request instead of running it
+    /// without the limit. Omitted when unset, which keeps such a daemon
+    /// working for every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u64>,
     /// `run-<uuidv7>`, minted by the requester and already handed back to its
     /// caller, so the handle it returned is the one the run is polled under.
     pub run_id: String,
@@ -117,6 +123,9 @@ impl JobsDispatch {
         }
         if self.max_concurrency == 0 || self.max_concurrency as usize > MAX_JOBS {
             return Err(format!("max_concurrency must be 1..={MAX_JOBS}"));
+        }
+        if self.deadline_secs == Some(0) {
+            return Err("deadline must be longer than zero".into());
         }
         if let Some(dir) = &self.cwd
             && !std::path::Path::new(dir).is_absolute()
