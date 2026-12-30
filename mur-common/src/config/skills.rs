@@ -154,7 +154,6 @@ impl Default for SkillLifecycleConfig {
 pub struct AdaptiveSkillsConfig {
     pub context_fill_decay: f64,
     pub min_remaining_context_ratio: f64,
-    pub recent_fire_boost_turns: usize,
     /// Model max context window in tokens. Used to compute
     /// `context_fill_ratio = cumulative_input_tokens / model_max_context_tokens`.
     /// Default 200_000 (Claude 3.5/4.x).
@@ -166,7 +165,6 @@ impl Default for AdaptiveSkillsConfig {
         Self {
             context_fill_decay: 1.5,
             min_remaining_context_ratio: 0.20,
-            recent_fire_boost_turns: 5,
             model_max_context_tokens: 200_000,
         }
     }
@@ -468,5 +466,17 @@ mod skills_config_tests {
         let cfg: Config =
             serde_yaml_ng::from_str("skills:\n  dev_discipline_index: always\n").unwrap();
         assert_eq!(cfg.skills.dev_discipline_index, DevDisciplineIndex::Always);
+    }
+
+    /// `recent_fire_boost_turns` is gone (#3290). A config that still sets it
+    /// must load, with the settings next to it intact.
+    #[test]
+    fn a_config_that_still_sets_the_removed_fire_boost_loads() {
+        let cfg: Config = serde_yaml_ng::from_str(
+            "skills:\n  adaptive:\n    recent_fire_boost_turns: 5\n    min_remaining_context_ratio: 0.3\n",
+        )
+        .unwrap();
+        let adaptive = cfg.skills.adaptive.unwrap();
+        assert_eq!(adaptive.min_remaining_context_ratio, 0.3);
     }
 }

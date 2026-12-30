@@ -3,8 +3,10 @@ name: CI edit-run refresh
 # A `CI (title/body edit)` run (see ci.yml) mirrors the PR's real CI run once
 # and then stops. If that real run failed and is later re-run to success, the
 # edit run's red `CI pass` stays on the PR, because nothing triggers the edit
-# run again (#2539). This workflow re-runs the failed edit runs for the same
-# commit whenever a real CI run attempt succeeds.
+# run again (#2539). The same happens when the real run outlasts the edit run's
+# own job timeout: GitHub then ends the edit run as `cancelled`, not `failure`.
+# This workflow re-runs the failed, cancelled or timed-out edit runs for the
+# same commit whenever a real CI run attempt succeeds.
 #
 # It never sets a result itself. The re-run edit run goes through the same
 # `Mirror the PR's real CI run` step and reads the real run's state again, so
@@ -35,7 +37,7 @@ jobs:
       github.event.workflow_run.display_title != 'CI (title/body edit)'
     runs-on: ubuntu-latest
     steps:
-      - name: Re-run failed edit runs for this commit
+      - name: Re-run stale edit runs for this commit
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -46,17 +48,22 @@ jobs:
         run: |
           set -euo pipefail
           echo "real run $REAL_RUN_ID succeeded for $HEAD_SHA"
+          # Oldest first: edit runs share a concurrency group that keeps only the
+          # last one queued, and that must be the newest run.
           ids=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
             | jq -r --arg name "$EDIT_RUN_NAME" \
-                '.workflow_runs[]
+                '.workflow_runs | sort_by(.created_at) | .[]
                  | select(.display_title == $name and .status == "completed"
-                          and .conclusion == "failure")
+                          and (.conclusion | IN("failure", "cancelled", "timed_out")))
                  | .id')
           if [ -z "$ids" ]; then
             echo "No stale edit run for $HEAD_SHA."
             exit 0
           fi
+          # One refused re-run must not stop the others, but still fails the job.
+          rc=0
           for id in $ids; do
             echo "re-run failed jobs of edit run $id"
-            gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs"
+            gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" || rc=1
           done
+          exit "$rc"

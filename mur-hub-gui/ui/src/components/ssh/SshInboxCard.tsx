@@ -5,6 +5,7 @@
 import { useState } from "react";
 import { useT } from "../../i18n";
 import type { InboxItem } from "../home/inbox";
+import { InboxIcon } from "../home/InboxIcon";
 import { type PendingView, sshApi } from "./sshApi";
 import { SshCard } from "./SshCard";
 
@@ -25,7 +26,7 @@ export function SshInboxCard({
   return (
     <div className="home-card hitl-card">
       <div className="hitl-card__header">
-        <span className="hitl-card__icon">🔑</span>
+        <InboxIcon kind="ssh" />
         <span className="hitl-card__title">{item.title}</span>
         <button type="button" className="home-card__peek" onClick={() => onPeekAgent(raw.agent)}>
           {t("peek.viewConversation")}
@@ -33,12 +34,12 @@ export function SshInboxCard({
       </div>
       <blockquote className="ssh-reason">{raw.reason}</blockquote>
       <div className="hitl-card__actions">
-        <button type="button" className="hitl-card__btn hitl-card__btn--allow" onClick={() => setOpen(true)}>
+        <button type="button" className="btn btn--primary" onClick={() => setOpen(true)}>
           {t("ssh.setUp")}
         </button>
         <button
           type="button"
-          className="hitl-card__btn hitl-card__btn--deny"
+          className="btn btn--secondary"
           onClick={() => void sshApi.dismiss(raw.agent, raw.host, raw.port).then(onResolved).catch((e) => setErr(String(e)))}
         >
           {t("ssh.dismiss")}

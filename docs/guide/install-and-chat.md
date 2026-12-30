@@ -247,17 +247,25 @@ exactly which refs still need a key on the new machine.
 
 Providers rename and retire model ids constantly. The registry key is the stable name your agents point at, so a rename is **one edit to `models.yaml`** and every agent using that key follows — no per-agent migration. `mur model doctor` reports where that indirection has come apart; it is read-only and never rewrites a model id for you, because which model an agent runs is a cost and behaviour decision that shouldn't change silently.
 
-**Output ceiling per model.** An entry can carry `max_tokens:` — the output-token ceiling sent on every request to that model that does not set its own:
+**Output ceiling per model.** Thinking, tool calls and the visible reply share one token budget per response. MUR sets it from what each model can do, so normally there is nothing to configure. The first of these that applies is used:
+
+1. `max_tokens:` on the model's entry, if you set one.
+2. The model's maximum in the cached models.dev catalog, up to 128,000.
+3. 32,768 for a model the catalog does not list, raised to 128,000 once a reply hits it.
+
+Steps 2 and 3 apply to Claude and DeepSeek. Other providers are sent no ceiling unless you set `max_tokens:`, so their own default applies. If a provider refuses a value, MUR uses the maximum it names. `mur model show <key>` prints the ceiling and where it comes from.
+
+Set it yourself to limit what one response can cost, or to go past 128,000 on a model that allows it:
 
 ```yaml
 models:
   claude_opus:
     provider: claude
     model: claude-opus-5-5
-    max_tokens: 128000   # thinking + reply share this budget
+    max_tokens: 64000
 ```
 
-Unset, Anthropic-protocol models get the runtime's built-in 32768 and OpenAI-protocol models send no ceiling at all (the server's default applies). Raise it when a thinking model at high `effort` hits `[output truncated: max_tokens reached]` — that budget covers thinking *and* the visible reply, so it can run out before any text appears. A higher ceiling also raises the most one call can cost, so check the agent's `cost_usd` limit (`mur limits <agent>`) alongside it.
+The agent is told its ceiling. When a response is cut off before it is usable, MUR asks the model to redo it in smaller pieces, and ends the turn after three in a row. A final answer that was cut off is kept and marked `[output truncated: max_tokens reached]`.
 
 API keys are stored as `SecretRef`s (`env:`, `keychain:`, `file:`, `cmd:`) — never written to config in plaintext. The **MUR Hub** desktop app has a **Model Library** that connects cloud providers (key saved to the macOS Keychain), auto-detects local runtimes (Ollama / MLX / LM Studio), discovers their models via `/v1/models`, and adds them to the registry — no YAML editing required.
 

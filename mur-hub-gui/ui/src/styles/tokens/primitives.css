@@ -1,7 +1,7 @@
 /* Raw scales. Never referenced directly by components — only by semantic.css. */
 :root {
   /* brand blue */
-  --blue-700:#2F6FB0; --blue-500:#4A90D9; --blue-400:#5B9CE0; --blue-300:#8FC1EC;
+  --blue-800:#285F98; --blue-700:#2F6FB0; --blue-600:#3678C0; --blue-500:#4A90D9; --blue-400:#5B9CE0; --blue-300:#8FC1EC;
   --blue-soft:rgba(74,144,217,.14); --blue-soft-dark:rgba(91,156,224,.18);
   /* accent coral */
   --coral-600:#F0563D; --coral-500:#FB6B53; --coral-300:#FFA290; --coral-soft:#FFF1EE; --coral-soft-dark:rgba(251,107,83,.20);
@@ -11,16 +11,19 @@
   /* status */
   --green-500:#22C55E; --green-600:#16A34A; --amber-500:#F59E0B; --amber-600:#D97706;
   --red-500:#EF4444; --red-600:#DC2626; --slate-400:#94A3B8; --slate-500:#7C8798;
+  /* status as text: readable on every surface and on its own 14% tint */
+  --green-text:#166534; --green-text-dark:#4ADE80; --amber-text:#92400E; --amber-text-dark:#FBBF24;
+  --red-text:#B91C1C; --red-text-dark:#FCA5A5;
   /* neutral light — cool-biased greys, no blue tint (spec §5.1) */
   --n-bg:#F4F5F8; --n-sidebar:#EEF0F4; --n-list:#F9FAFC; --n-detail:#FFFFFF;
   --n-secondary:#F4F5F8; --n-card:#FFFFFF; --n-hover:#ECEEF2;
   --n-line:rgba(22,36,59,.10); --n-line-subtle:rgba(22,36,59,.06);
-  --n-text:#16243B; --n-text2:#5F6C80; --n-text3:#98A3B3;
+  --n-text:#16243B; --n-text2:#4F5B6E; --n-text3:#5F6C80;
   /* neutral dark */
   --d-bg:#0F1117; --d-sidebar:#0F1117; --d-list:#13161E; --d-detail:#161922;
   --d-secondary:#20263A; --d-card:#1B2030; --d-hover:#232838;
   --d-line:rgba(255,255,255,.08); --d-line-subtle:rgba(255,255,255,.05);
-  --d-text:#EEF2F7; --d-text2:#94A3B8; --d-text3:#6B7688;
+  --d-text:#EEF2F7; --d-text2:#AFBBCB; --d-text3:#94A3B8;
   /* space (4px base) */
   --space-1:2px; --space-2:4px; --space-3:6px; --space-4:8px; --space-5:12px;
   --space-6:16px; --space-7:20px; --space-8:24px; --space-9:32px; --space-10:40px;
@@ -36,8 +39,7 @@
   /* shadow */
   --shadow-sm:0 1px 2px rgba(16,40,80,.06);
   --shadow-card:0 1px 3px rgba(16,40,80,.08),0 1px 2px rgba(16,40,80,.04);
-  --shadow-pop:0 16px 40px rgba(16,40,80,.16); --z-peek:900; --scrim-light:rgba(16,24,40,.32); --scrim-dark:rgba(0,0,0,.5);
-  --shadow-focus:0 0 0 3px rgba(74,144,217,.18);
+  --elev-pop-light:0 16px 40px rgba(16,40,80,.16); --elev-pop-dark:0 16px 40px rgba(0,0,0,.55); --z-peek:900; --scrim-light:rgba(16,24,40,.32); --scrim-dark:rgba(0,0,0,.5);
   /* motion */
   --dur-fast:130ms; --dur-base:180ms; --dur-slow:280ms;
   --ease-out:cubic-bezier(.2,.85,.25,1);

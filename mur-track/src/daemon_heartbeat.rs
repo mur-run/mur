@@ -36,6 +36,12 @@ pub struct DaemonHeartbeat {
     /// `None` / old while the config is unreadable: up, but not serving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sweep_ok_at: Option<DateTime<Utc>>,
+    /// Does this daemon know `JobsDispatch::deadline_secs` (#3313)? An older
+    /// one refuses a request that carries it, and only its log says so. Not a
+    /// protocol bump: that would cut off every agent not restarted yet, over
+    /// an optional field.
+    #[serde(default)]
+    pub jobs_deadline: bool,
 }
 
 /// What a requester may conclude from the heartbeat, worst first.
@@ -67,7 +73,15 @@ impl DaemonHeartbeat {
             protocol: Some(DAEMON_PROTOCOL),
             heartbeat_at: now,
             last_sweep_ok_at,
+            jobs_deadline: true,
         }
+    }
+
+    /// Will the daemon that wrote `body` accept a `parallel_jobs` request with
+    /// a deadline?
+    pub fn takes_jobs_deadline(body: Option<&str>) -> bool {
+        body.and_then(|b| serde_json::from_str::<Self>(b).ok())
+            .is_some_and(|hb| hb.jobs_deadline)
     }
 
     /// Classify a heartbeat file body (`None` = no file) at `now`.
