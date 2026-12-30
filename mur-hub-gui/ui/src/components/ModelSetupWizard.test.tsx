@@ -20,20 +20,34 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
-it("starts on no button, so a stray Enter does not skip the setup", async () => {
-  const host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-  expect(modalOpen()).toBe(false);
+async function open() {
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  const onClose = vi.fn();
   await act(async () =>
     root.render(
       <LanguageProvider>
-        <ModelSetupWizard open onClose={() => {}} onCustomize={() => {}} />
+        <ModelSetupWizard open onClose={onClose} onCustomize={() => {}} />
       </LanguageProvider>,
     ),
   );
+  return onClose;
+}
+
+it("starts on no button, so a stray Enter does not skip the setup", async () => {
+  expect(modalOpen()).toBe(false);
+  await open();
   expect(document.activeElement).toBe(document.querySelector('[role="dialog"]'));
   expect(document.querySelector(".modal__footer button")).not.toBeNull();
   // What keeps the command palette from opening behind the dialog.
   expect(modalOpen()).toBe(true);
+});
+
+it("closes through its buttons only, not by Esc or a click outside", async () => {
+  const onClose = await open();
+  const fire = (target: EventTarget, e: Event) => act(async () => void target.dispatchEvent(e));
+  await fire(window, new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await fire(document.querySelector(".modal__overlay")!, new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => document.querySelector<HTMLButtonElement>(".modal__footer button")!.click());
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

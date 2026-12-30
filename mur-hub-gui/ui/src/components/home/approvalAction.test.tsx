@@ -46,6 +46,7 @@ const button = (text: string) => [...host.querySelectorAll("button")].find((b) =
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.useRealTimers();
   invoke.mockClear();
   gates = [gate];
 });
@@ -58,9 +59,11 @@ it("Home shows what Approve runs, apart from what the workflow calls it", async 
 });
 
 it("Home offers only Deny when the request does not say what it runs", async () => {
+  vi.useFakeTimers();
   await home({ ...gate, action: null });
   expect(button("Approve").disabled).toBe(true);
   expect(host.textContent).toContain("can only be denied");
+  vi.advanceTimersByTime(1000); // a card that has just appeared takes no answer
   await act(async () => button("Deny").click());
   expect(invoke).toHaveBeenCalledWith("channel_hitl_respond", expect.objectContaining({ hitlId: "h1", allow: false }));
 });
