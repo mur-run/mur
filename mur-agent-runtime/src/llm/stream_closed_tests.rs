@@ -74,6 +74,39 @@ async fn anthropic_a_stream_closed_mid_tool_arguments_is_interrupted() {
     assert_eq!(resp.stop_reason, StopReason::Interrupted);
 }
 
+/// A tool call that was complete when the socket closed is the model's own
+/// call and is kept. Marked `Interrupted`, the task runner runs it, as it
+/// does after an idle interruption. It used to come back as `EndTurn`, and
+/// the loop ends an `EndTurn` turn without running its calls.
+#[tokio::test]
+async fn anthropic_a_stream_closed_after_a_complete_tool_call_keeps_it() {
+    let _bounds = set_bounds(30, 30);
+    let addr = serve(vec![
+        Step::Send(TEXT_HALF),
+        Step::Send(
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":\
+             {\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+        ),
+        Step::Send(
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":\
+             {\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+        ),
+        Step::Send("data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"),
+    ])
+    .await;
+    let (tx, _rx) = sink();
+    let resp = anthropic(addr)
+        .generate_stream(req(), tx)
+        .await
+        .expect("ok");
+    assert_eq!(resp.tool_calls.len(), 1, "{:?}", resp.tool_calls);
+    assert_eq!(
+        resp.tool_calls[0].input,
+        serde_json::json!({"command": "ls"})
+    );
+    assert_eq!(resp.stop_reason, StopReason::Interrupted);
+}
+
 /// The provider reported an error inside the stream after some text, then
 /// closed. Same rule: what arrived is kept and marked cut.
 #[tokio::test]
@@ -170,8 +203,8 @@ async fn openai_a_stream_closed_before_its_finish_reason_is_interrupted() {
 }
 
 /// A call whose arguments were still arriving when the socket closed is
-/// dropped, as it is when the stream goes idle: `{}` in its place would run a
-/// tool with arguments the model never chose.
+/// dropped, as it is when the stream goes idle. It used to come back with
+/// `{}` as its input, on a reply marked `EndTurn`.
 #[tokio::test]
 async fn openai_a_stream_closed_mid_tool_arguments_drops_the_call() {
     let _bounds = set_bounds(30, 30);
@@ -191,6 +224,25 @@ async fn openai_a_stream_closed_mid_tool_arguments_drops_the_call() {
         .expect("the partial text is kept");
     assert!(resp.tool_calls.is_empty(), "{:?}", resp.tool_calls);
     assert_eq!(resp.stop_reason, StopReason::Interrupted);
+}
+
+/// Nothing assembled: not changed. It stays the empty-stream error, which the
+/// task runner retries once; a server that answered with a body that is not an
+/// event stream also lands here and should not be reported as a timeout.
+#[tokio::test]
+async fn openai_a_stream_closed_before_any_content_is_still_an_empty_stream() {
+    let _bounds = set_bounds(30, 30);
+    let addr = serve(vec![Step::Send(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+    )])
+    .await;
+    let (tx, mut rx) = sink();
+    let err = openai(addr).generate_stream(req(), tx).await.unwrap_err();
+    assert!(
+        matches!(&err, LlmError::InvalidResponse(m) if m.starts_with("empty streamed response")),
+        "{err:?}"
+    );
+    assert!(drain(&mut rx).is_empty());
 }
 
 /// The controls: either terminator alone finishes the reply. Some servers
@@ -227,6 +279,20 @@ async fn ollama_a_stream_closed_before_done_is_interrupted() {
     assert_eq!(resp.text, "half an answer");
     assert_eq!(resp.stop_reason, StopReason::Interrupted);
     assert_eq!(drain(&mut rx).len(), 1);
+}
+
+/// Nothing assembled: not changed, as for the other two clients.
+#[tokio::test]
+async fn ollama_a_stream_closed_before_any_content_is_still_an_empty_stream() {
+    let _bounds = set_bounds(30, 30);
+    let addr = serve(vec![Step::Send("{\"message\":{\"content\":\"\"}}\n")]).await;
+    let (tx, mut rx) = sink();
+    let err = ollama(addr).generate_stream(req(), tx).await.unwrap_err();
+    assert!(
+        matches!(&err, LlmError::InvalidResponse(m) if m.starts_with("empty streamed response")),
+        "{err:?}"
+    );
+    assert!(drain(&mut rx).is_empty());
 }
 
 /// The control, including the case the reader already allows for: a server

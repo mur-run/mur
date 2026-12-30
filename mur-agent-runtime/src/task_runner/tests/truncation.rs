@@ -250,9 +250,11 @@ async fn agentic_path_marks_a_stream_interruption() {
 
 /// A stream can be cut after a tool call's arguments were already complete,
 /// so the cut reply still carries that call. It is the model's finished call:
-/// it runs, the loop goes on, and the model is called again. Only the turn's
-/// text is marked. (A call whose arguments were still arriving never reaches
-/// the runner; see `llm::stream_closed_tests`.)
+/// it runs, the loop goes on, and the model is called again (spec
+/// 2026-09-13 D6). This is why a cut reply must not be `EndTurn`: the loop
+/// ends an `EndTurn` turn without running its calls. (A call whose arguments
+/// were still arriving never reaches the runner; see
+/// `llm::stream_closed_tests`.)
 #[tokio::test]
 async fn a_complete_tool_call_in_a_cut_reply_still_runs_and_the_turn_goes_on() {
     use crate::llm::stub::SequenceLlm;

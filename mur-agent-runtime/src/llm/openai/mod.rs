@@ -654,18 +654,23 @@ impl LlmClient for OpenAiClient {
                 }
             }
         }
-        // Ended without either terminator: cut off, exactly as if it had gone
-        // quiet. Set before the calls are assembled, so a call whose arguments
-        // stopped mid-JSON is dropped rather than run with `{}`.
-        if !finished && !interrupted {
+        // Ended without either terminator: cut off. Decided before the calls
+        // are assembled, so a call whose arguments stopped mid-JSON is dropped
+        // rather than run with `{}`.
+        let unfinished = !finished && !interrupted;
+        if unfinished {
             tracing::warn!(
                 model = %self.model,
                 text_chars = text.chars().count(),
                 open_tool_calls = partial.len(),
                 "openai stream ended without finish_reason or [DONE]; the reply is cut off"
             );
-            interrupted = true;
         }
+        // An idle interruption with nothing assembled is a `Timeout` below.
+        // A closed stream with nothing assembled is not: it keeps the
+        // empty-stream error it always had, which the task runner retries.
+        let idle = interrupted;
+        let interrupted = interrupted || unfinished;
         // A fragment set with no name never became a usable call (a server that
         // opened an index and then said nothing more about it); dropping it is
         // safer than inventing a nameless tool.
@@ -700,9 +705,12 @@ impl LlmClient for OpenAiClient {
             .collect();
         if interrupted {
             if text.is_empty() && tool_calls.is_empty() {
-                return Err(LlmError::Timeout);
+                if idle {
+                    return Err(LlmError::Timeout);
+                }
+            } else {
+                stop_reason = StopReason::Interrupted;
             }
-            stop_reason = StopReason::Interrupted;
         }
         // A turn that goes straight to a tool call carries no text at all, and
         // that is a complete, correct response — only a turn with neither text

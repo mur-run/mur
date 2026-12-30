@@ -299,14 +299,16 @@ impl LlmClient for OllamaClient {
                 break;
             }
         }
-        // Ended without `done`: cut off, exactly as if it had gone quiet.
-        if !finished && !interrupted {
+        // Ended without `done`, with text: cut off, as if it had gone quiet.
+        // With no text it stays the empty-stream error below, which the task
+        // runner retries; only an idle stream is a `Timeout`.
+        if !finished && !interrupted && !text.is_empty() {
             tracing::warn!(
                 model = %self.model,
                 text_chars = text.chars().count(),
                 "ollama stream ended without done; the reply is cut off"
             );
-            interrupted = true;
+            stop_reason = StopReason::Interrupted;
         }
         if interrupted {
             // Nothing assembled means nothing reached the sink either, so a
