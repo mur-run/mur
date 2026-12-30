@@ -591,7 +591,13 @@ fn a_quoted_refusal_hides_multiline_secrets_and_is_short() {
         ] {
             let q = quoted(cmd);
             assert!(!q.contains(part), "{q}");
+            assert_eq!(q.contains("part of it is hidden"), secret == PEM, "{q}");
         }
+    }
+    let rm = "rm \"-----BEGIN PRIVATE KEY-----\" /srv/data \"-----END PRIVATE KEY-----\"";
+    for cmd in [send(PROD, &format!("'{rm}' Enter")), rm.to_owned()] {
+        let q = quoted(cmd);
+        assert!(q.contains("part of it is hidden"), "{q}");
     }
     let long = "é".repeat(MAX * 2);
     for cmd in [send(PROD, &format!("{long} Enter")), format!("rm {long}")] {

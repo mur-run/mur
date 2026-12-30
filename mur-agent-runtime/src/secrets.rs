@@ -49,6 +49,31 @@ pub fn valid_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// How a line break in a value may be written where the value shows up again.
+const LINE_BREAKS: &[&str] = &["\n", "\r\n", "\r", "\\n", "\\r\\n"];
+
+/// What to look for to find `value`: each way to write its line breaks. Not
+/// the one at its end: it is often lost on the way (`$(cat key)`), and in typed
+/// text it is the Enter that separates the value from the next command.
+fn spellings(value: &str) -> Vec<Cow<'_, str>> {
+    let body = value.trim_end_matches(['\r', '\n']);
+    if body.chars().count() < MIN_LEN {
+        return vec![Cow::Borrowed(value)];
+    }
+    let mut out = vec![Cow::Borrowed(body)];
+    if body.contains(['\r', '\n']) {
+        let lines = body.replace("\r\n", "\n").replace('\r', "\n");
+        out.extend(
+            LINE_BREAKS
+                .iter()
+                .map(|nl| Cow::Owned(lines.replace('\n', nl))),
+        );
+        out.sort();
+        out.dedup();
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct SecretVault {
     inner: Mutex<BTreeMap<String, SecretString>>,
@@ -98,17 +123,24 @@ impl SecretVault {
             .map(|v| v.expose_secret().to_string())
     }
 
-    /// Replace every stored value in `text` with `[SECRET:<NAME>]`. Longest
-    /// value first so a value that is a prefix of another cannot split it.
+    /// Replace every stored value in `text` with `[SECRET:<NAME>]`, however
+    /// its line breaks are written ([`spellings`]). Longest first so a value
+    /// that is a prefix of another cannot split it.
     pub fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let guard = self.lock();
-        let mut ordered: Vec<(&String, &SecretString)> = guard.iter().collect();
-        ordered.sort_by_key(|(_, v)| std::cmp::Reverse(v.expose_secret().len()));
+        let mut ordered: Vec<(&String, Cow<'_, str>)> = guard
+            .iter()
+            .flat_map(|(n, v)| {
+                spellings(v.expose_secret())
+                    .into_iter()
+                    .map(move |s| (n, s))
+            })
+            .collect();
+        ordered.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
         let mut out = Cow::Borrowed(text);
-        for (name, value) in ordered {
-            let raw = value.expose_secret();
-            if out.contains(raw) {
-                out = Cow::Owned(out.replace(raw, &format!("[SECRET:{name}]")));
+        for (name, spelling) in ordered {
+            if out.contains(&*spelling) {
+                out = Cow::Owned(out.replace(&*spelling, &format!("[SECRET:{name}]")));
             }
         }
         out
@@ -124,12 +156,13 @@ impl SecretVault {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Longest stored value in bytes; 0 when the vault is empty. The streaming
-    /// masker holds back one less than this between reads.
+    /// Longest spelling of a stored value in bytes; 0 when the vault is empty.
+    /// The streaming masker holds back one less than this between reads.
     pub fn longest_value_len(&self) -> usize {
         self.lock()
             .values()
-            .map(|v| v.expose_secret().len())
+            .flat_map(|v| spellings(v.expose_secret()))
+            .map(|s| s.len())
             .max()
             .unwrap_or(0)
     }
@@ -148,10 +181,14 @@ impl SecretVault {
     /// is a char boundary because every value is a `str`.
     fn safe_split(&self, buf: &[u8], mut split: usize) -> usize {
         let guard = self.lock();
+        let needles: Vec<Cow<'_, str>> = guard
+            .values()
+            .flat_map(|v| spellings(v.expose_secret()))
+            .collect();
         loop {
             let mut moved = false;
-            for v in guard.values() {
-                let needle = v.expose_secret().as_bytes();
+            for needle in &needles {
+                let needle = needle.as_bytes();
                 if needle.is_empty() || needle.len() > buf.len() {
                     continue;
                 }
@@ -286,6 +323,34 @@ mod tests {
             out,
             "token=[SECRET:GITEA_TOKEN] pw=[SECRET:OTHER] again [SECRET:GITEA_TOKEN]"
         );
+    }
+
+    #[test]
+    fn a_value_of_several_lines_is_found_however_its_breaks_are_written() {
+        for stored in ["line-one\nline-two\n", "line-one\r\nline-two"] {
+            let v = Arc::new(SecretVault::new());
+            v.set("KEY", stored).unwrap();
+            for nl in LINE_BREAKS {
+                let text = format!("a line-one{nl}line-two b");
+                assert_eq!(v.mask(&text), "a [SECRET:KEY] b", "{text:?}");
+                // The same through a stream cut anywhere.
+                for at in 0..=text.len() {
+                    let mut m = v.masker();
+                    let mut out = m.push(&text.as_bytes()[..at]);
+                    out.extend(m.push(&text.as_bytes()[at..]));
+                    out.extend(m.finish());
+                    assert_eq!(out, b"a [SECRET:KEY] b", "{text:?} at {at}");
+                }
+            }
+        }
+        // The line break after a value is not part of it.
+        let v = SecretVault::new();
+        v.set("KEY", "longvalue\n").unwrap();
+        assert_eq!(v.mask("a longvalue\nls"), "a [SECRET:KEY]\nls");
+        // What is left without the line break is too short to look for.
+        let v = SecretVault::new();
+        v.set("SHORT", "1234\n\n\n\n").unwrap();
+        assert_eq!(v.mask("x 1234 y"), "x 1234 y");
     }
 
     #[test]

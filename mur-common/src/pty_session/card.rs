@@ -5,12 +5,13 @@
 //! and it says when masking hid something that may run.
 
 use super::command::Send;
-use super::terminals::{Terminals, show_typed, typed_text, visible};
+use super::keys;
+use super::terminals::{Terminals, show_enters, show_typed, typed_text, visible};
 use crate::hitl::RiskTier;
 use crate::hitl::intent::command;
 use crate::hitl::pty_grant::{only_send, only_start};
 use crate::hitl::tool_tier::pty;
-use crate::redact::{redact_credentials, redact_secrets};
+use crate::redact::{hides_key_body, redact_credentials, redact_secrets};
 use serde_json::Value;
 
 /// Starts the line that says where the input goes.
@@ -29,6 +30,12 @@ const MASKED: &str = "secrets are masked";
 /// What can start a command inside a value that was masked as a credential.
 /// `⏎` is how a card writes a newline.
 const RUNS_SOMETHING: &[&str] = &["$(", "`", ";", "|", "&", "\n", "\r", "⏎"];
+
+/// How a vault value shows, and the same while credentials are looked for.
+const VAULT_TAG: &str = "[SECRET:";
+const HELD_TAG: &str = "[SECRET\u{e000}";
+/// What [`redact_credentials`] puts in place of a value.
+const VALUE_GONE: &str = "[REDACTED]";
 
 /// A variable set on the same line can point the host-key check elsewhere, and
 /// nothing in the agent's own process could tell.
@@ -111,10 +118,26 @@ fn summary(send: &Send, show: &mut dyn FnMut(&str) -> String) -> String {
     format!("{name} ▸ {}", show(&typed_text(send)))
 }
 
-/// What `send` types, masked and safe to show. `mask` replaces the vault's
-/// values.
-pub fn masked_line(send: &Send, mask: impl Fn(&str) -> String) -> String {
-    Masker::new(mask).typed(&typed_text(send))
+/// The agent's text, masked and safe to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Masked {
+    pub text: String,
+    /// Masking took out something that may run: see [`HIDDEN_CODE`].
+    pub hides_code: bool,
+}
+
+/// What `send` types. `mask` replaces the vault's values.
+pub fn masked_line(send: &Send, mask: impl Fn(&str) -> String) -> Masked {
+    let mut m = Masker::new(mask);
+    let text = m.typed(&typed_text(send));
+    m.done(text)
+}
+
+/// Any other command, or a part of one. `mask` replaces the vault's values.
+pub fn masked_command(cmd: &str, mask: impl Fn(&str) -> String) -> Masked {
+    let mut m = Masker::new(mask);
+    let text = m.command(cmd);
+    m.done(text)
 }
 
 /// Masks text for a [`detail`], and remembers what that hid.
@@ -122,6 +145,8 @@ struct Masker<F> {
     mask: F,
     masked: bool,
     hides_code: bool,
+    /// Every vault tag in the text was put there by `mask`.
+    own_tags: bool,
 }
 
 impl<F: Fn(&str) -> String> Masker<F> {
@@ -130,6 +155,7 @@ impl<F: Fn(&str) -> String> Masker<F> {
             mask,
             masked: false,
             hides_code: false,
+            own_tags: false,
         }
     }
 
@@ -137,18 +163,28 @@ impl<F: Fn(&str) -> String> Masker<F> {
     /// needs the text as written. The vault goes first: its values show as
     /// their names, and a person who sees a name knows what it stands for.
     fn secrets(&mut self, text: &str) -> String {
+        self.own_tags = ![VAULT_TAG, HELD_TAG].iter().any(|t| text.contains(t));
         let named = (self.mask)(text);
         let clean = redact_secrets(&named).into_owned();
         self.masked |= clean != text;
-        self.hides_code |= lost_code(&named, &clean);
+        self.hides_code |= lost_code(&named, &clean) || hides_key_body(&named);
         clean
     }
 
     /// Values known by the name before them.
     fn credentials(&mut self, text: &str) -> String {
-        let clean = redact_credentials(text).into_owned();
+        // The name in a vault tag is there to be read. Its `SECRET:` looks like
+        // a credential field, which would also hide what is typed after it. A
+        // tag the agent wrote itself gets no such treatment.
+        let clean = if self.own_tags {
+            redact_credentials(&text.replace(VAULT_TAG, HELD_TAG)).replace(HELD_TAG, VAULT_TAG)
+        } else {
+            redact_credentials(text).into_owned()
+        };
         self.masked |= clean != text;
-        self.hides_code |= lost_code(text, &clean);
+        self.hides_code |= lost_code(text, &clean)
+            || keys::mentioned(&clean) < keys::mentioned(text)
+            || (clean != text && masks_next_word(&clean));
         clean
     }
 
@@ -156,13 +192,20 @@ impl<F: Fn(&str) -> String> Masker<F> {
     /// just space between a name and its value, so for `--password`, Enter,
     /// `rm` the `rm` would be hidden without a warning.
     fn typed(&mut self, text: &str) -> String {
-        let shown = show_typed(&self.secrets(text));
-        self.credentials(&shown)
+        let lines = show_enters(&self.secrets(text));
+        show_typed(&self.credentials(&lines))
     }
 
     fn command(&mut self, cmd: &str) -> String {
-        let clean = self.secrets(cmd);
-        visible(&self.credentials(&clean))
+        let named = self.secrets(cmd);
+        visible(&self.credentials(&named))
+    }
+
+    fn done(self, text: String) -> Masked {
+        Masked {
+            text,
+            hides_code: self.hides_code,
+        }
     }
 }
 
@@ -229,6 +272,21 @@ fn lost_code(before: &str, after: &str) -> bool {
     RUNS_SOMETHING
         .iter()
         .any(|s| after.matches(s).count() < before.matches(s).count())
+}
+
+/// Is a masked value one that a shell would not give to the name before it? A
+/// guess from the masked text, not a parse of the command. In
+/// `token= reboot`, and with `reboot` on the next line, it is a command. After
+/// a `\` the next line is still the same one.
+fn masks_next_word(clean: &str) -> bool {
+    let joined = clean.replace("\\\n", " ");
+    let mut parts: Vec<&str> = joined.split(VALUE_GONE).collect();
+    parts.pop();
+    parts.iter().any(|before| {
+        let name = before.trim_end();
+        let gap = &before[name.len()..];
+        gap.contains(['\r', '\n']) || (!gap.is_empty() && name.ends_with('='))
+    })
 }
 
 #[cfg(test)]
@@ -383,6 +441,85 @@ mod tests {
                 assert_eq!(d.contains(MASKED), !runs, "{d}");
             }
         }
+    }
+
+    /// The text between the markers is the agent's, so it can be the part of
+    /// the command that matters.
+    #[test]
+    fn text_between_private_key_markers_is_not_hidden_silently() {
+        const B: &str = "-----BEGIN PRIVATE KEY-----";
+        const E: &str = "-----END PRIVATE KEY-----";
+        for rm in [
+            format!("rm -rf -- \"{B}\" /srv/data \"{E}\""),
+            format!("rm -rf -- {B} /srv/data"),
+        ] {
+            for cmd in [
+                format!("mur pty send prod-9f31c2ab '{rm}' Enter"),
+                format!("mur pty send prod-9f31c2ab ls Enter; {rm}"),
+            ] {
+                let d = detail_of(&cmd).unwrap();
+                assert!(d.contains("/srv/data") || d.contains(HIDDEN_CODE), "{d}");
+            }
+        }
+        let d = detail_of(&format!(
+            "mur pty send prod-9f31c2ab 'grep \"{B}\" f' Enter"
+        ))
+        .unwrap();
+        assert!(d.contains(MASKED), "{d}");
+    }
+
+    /// Ctrl-C drops what was typed before it, so the shell runs the rest.
+    #[test]
+    fn a_masked_value_cannot_hide_a_key_or_the_next_word() {
+        for args in [
+            "'token=\"' C-c 'rm -rf /srv/data #\"' Enter",
+            "'token=\"' C-[ 'rm -rf /srv/data #\"' Enter",
+            "'token= /srv/data' Enter",
+        ] {
+            for end in ["", "; ls"] {
+                let d = detail_of(&format!("mur pty send prod-9f31c2ab {args}{end}")).unwrap();
+                assert!(d.contains("/srv/data") || d.contains(HIDDEN_CODE), "{d}");
+            }
+        }
+        let d = detail_of("mur pty send prod-9f31c2ab 'x --password' Tab hunter2 Enter").unwrap();
+        assert!(!d.contains("hunter2") && d.contains(MASKED), "{d}");
+    }
+
+    #[test]
+    fn a_vault_name_stays_readable_and_hides_nothing_after_it() {
+        for typed in ["'echo vaultvalue' Enter reboot Enter", "vaultvaluereboot"] {
+            let input = json!({ "command": format!("mur pty send prod-9f31c2ab {typed}") });
+            let d = detail("bash", &input, &terminals(), None, |s| {
+                s.replace("vaultvalue", "[SECRET:KEY]")
+            })
+            .unwrap();
+            assert!(d.contains("[SECRET:KEY]") && d.contains("reboot"), "{d}");
+        }
+        // The agent's own text is shown as it is, and its own tag protects
+        // nothing.
+        let d = detail_of("mur pty send prod-9f31c2ab 'a [SECRET\u{e000}b' Enter").unwrap();
+        assert!(d.contains("a [SECRET\u{e000}b"), "{d}");
+        let d = detail_of("mur pty send prod-9f31c2ab 'a [SECRET:hunter2' Enter").unwrap();
+        assert!(!d.contains("hunter2") && d.contains(MASKED), "{d}");
+    }
+
+    #[test]
+    fn a_next_line_in_a_longer_command_is_not_hidden_silently() {
+        let d = |rest: &str| detail_of(&format!("mur pty send prod-9f31c2ab ls; {rest}")).unwrap();
+        for rest in ["x --password\nreboot", "token=\nreboot", "x Bearer\nreboot"] {
+            let d = d(rest);
+            assert!(d.contains("reboot") || d.contains(HIDDEN_CODE), "{d}");
+        }
+        let split = d("x --password \\\nhunter2");
+        assert!(!split.contains("hunter2"), "{split}");
+        assert!(split.contains(MASKED), "{split}");
+        let mysql = d("mysql -u r\ncp -pr a b");
+        assert!(!mysql.contains(HIDDEN_CODE), "{mysql}");
+        let plain = d("token=hunter2\nls");
+        assert!(
+            plain.contains(MASKED) && !plain.contains("hunter2"),
+            "{plain}"
+        );
     }
 
     #[test]

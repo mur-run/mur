@@ -36,10 +36,6 @@ pub fn redact_secrets(input: &str) -> std::borrow::Cow<'_, str> {
             (Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(), "gcp_api_key"),
             // JWT (3 base64url segments separated by dots)
             (Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b").unwrap(), "jwt"),
-            // PEM private key: all of it, not just the first line. Without an
-            // end line, everything after it may be key. A first line that is
-            // followed by neither (`grep '-----BEGIN …-----' f`) goes alone.
-            (Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\s|\\[nr])[\s\S]*)?").unwrap(), "pem_private_key"),
             // Slack webhook
             (Regex::new(r"\bhooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+\b").unwrap(), "slack_webhook"),
             // Generic .env-style assignment with high-entropy value
@@ -47,7 +43,7 @@ pub fn redact_secrets(input: &str) -> std::borrow::Cow<'_, str> {
         ]
     });
 
-    let mut out: Cow<'_, str> = Cow::Borrowed(input);
+    let mut out = redact_private_keys(input);
     for (rx, label) in patterns {
         if rx.is_match(&out) {
             let replacement = format!("[REDACTED:{label}]");
@@ -55,6 +51,81 @@ pub fn redact_secrets(input: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out
+}
+
+/// One private key in a text, as byte offsets.
+struct KeySpan {
+    start: usize,
+    /// Where its `-----BEGIN …-----` line ends.
+    head_end: usize,
+    end: usize,
+}
+
+/// Every private key in `input`: all of it, not just the first line. Without
+/// an end line, everything after it may be key. A first line that is followed
+/// by neither (`grep '-----BEGIN …-----' f`) goes alone.
+///
+/// One pass over the begin lines and one over the end lines. A single pattern
+/// for both looks for the end again from every begin line, which is quadratic.
+fn private_keys(input: &str) -> Vec<KeySpan> {
+    use regex_lite::Regex;
+    use std::sync::OnceLock;
+
+    static LINES: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [begin, end] = LINES.get_or_init(|| {
+        ["BEGIN", "END"].map(|w| {
+            Regex::new(&format!(
+                "-----{w} (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
+            ))
+            .unwrap()
+        })
+    });
+
+    let mut ends = end.find_iter(input).peekable();
+    let mut out: Vec<KeySpan> = Vec::new();
+    for head in begin.find_iter(input) {
+        if out.last().is_some_and(|k| head.start() < k.end) {
+            continue;
+        }
+        while ends.next_if(|e| e.start() < head.end()).is_some() {}
+        let rest = &input[head.end()..];
+        let cut_off = rest.starts_with(char::is_whitespace)
+            || rest.starts_with("\\n")
+            || rest.starts_with("\\r");
+        out.push(KeySpan {
+            start: head.start(),
+            head_end: head.end(),
+            end: match ends.peek() {
+                Some(e) => e.end(),
+                None if cut_off => input.len(),
+                None => head.end(),
+            },
+        });
+    }
+    out
+}
+
+fn redact_private_keys(input: &str) -> std::borrow::Cow<'_, str> {
+    let keys = private_keys(input);
+    if keys.is_empty() {
+        return input.into();
+    }
+    let mut out = String::new();
+    let mut from = 0;
+    for k in keys {
+        out.push_str(&input[from..k.start]);
+        out.push_str("[REDACTED:pem_private_key]");
+        from = k.end;
+    }
+    out.push_str(&input[from..]);
+    out.into()
+}
+
+/// Does [`redact_secrets`] take out more than a private key's first line? What
+/// is between the markers is whatever the writer of the text put there, so
+/// where a person decides on that text they must be told.
+pub fn hides_key_body(input: &str) -> bool {
+    private_keys(input).iter().any(|k| k.end > k.head_end)
 }
 
 /// Replace home-directory-style absolute paths with `~/`. Catches
@@ -153,9 +224,10 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
                 Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@:]+:[^/\s@]*@").unwrap(),
                 "${1}[REDACTED]@",
             ),
-            // `--password hunter2`, `-token=abc`
+            // `--password hunter2`, `-token=abc`, and the value on the next
+            // line after a `\`
             (
-                Regex::new(&format!(r"(?i)(--?[A-Za-z0-9_-]*{STEMS}[A-Za-z0-9_-]*)(\s+|=)(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|[^\s-])(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|\S)*"))
+                Regex::new(&format!(r"(?i)(--?[A-Za-z0-9_-]*{STEMS}[A-Za-z0-9_-]*)((?:\s|\\\n)+|=)(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|[^\s-])(?:'[^']*'|\x22(?:[^\x22\\]|\\.)*\x22|\\.|\S)*"))
                     .unwrap(),
                 "$1$2[REDACTED]",
             ),
@@ -192,7 +264,7 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod private_key_tests {
-    use super::redact_secrets;
+    use super::{hides_key_body, redact_secrets};
 
     #[test]
     fn all_of_a_private_key_is_masked() {
@@ -227,6 +299,38 @@ mod private_key_tests {
             redact_secrets("grep '-----BEGIN PRIVATE KEY-----' f; ls"),
             format!("grep '{M}' f; ls")
         );
+    }
+
+    #[test]
+    fn hidden_text_between_the_markers_is_reported() {
+        const B: &str = "-----BEGIN PRIVATE KEY-----";
+        const E: &str = "-----END PRIVATE KEY-----";
+        for (text, hides) in [
+            (format!("rm \"{B}\" /srv/data \"{E}\""), true),
+            (format!("rm {B} /srv/data"), true),
+            (format!("grep '{B}' f"), false),
+            (format!("{E} ls"), false),
+        ] {
+            assert_eq!(hides_key_body(&text), hides, "{text}");
+        }
+        // An end line belongs to the key before it, never to a later one.
+        assert_eq!(
+            redact_secrets(&format!("{E} a '{B}' b")),
+            format!("{E} a '[REDACTED:pem_private_key]' b")
+        );
+    }
+
+    /// Each begin line used to search the whole rest for an end line. At this
+    /// size that takes minutes; one pass takes well under a second.
+    #[test]
+    fn many_begin_lines_take_one_pass() {
+        const N: usize = 40_000;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let start = std::time::Instant::now();
+        let text = "-----BEGIN PRIVATE KEY-----'".repeat(N);
+        let out = redact_secrets(&text);
+        assert_eq!(out.matches("[REDACTED:pem_private_key]").count(), N);
+        assert!(start.elapsed() < LIMIT, "{:?}", start.elapsed());
     }
 }
 

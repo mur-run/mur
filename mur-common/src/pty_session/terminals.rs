@@ -89,7 +89,8 @@ pub fn typed_line(send: &Send) -> String {
 }
 
 /// What `send` types, with its text exactly as written, so that a secret in it
-/// can still be recognised. Keys are named in brackets, but Enter is a newline.
+/// can still be recognised. Keys are named in brackets, but Enter is a newline
+/// and Tab is a tab.
 /// For masking only: [`show_typed`] makes it safe to show.
 pub(super) fn typed_text(send: &Send) -> String {
     let mut out = String::new();
@@ -101,6 +102,7 @@ pub(super) fn typed_text(send: &Send) -> String {
         for t in keys::typed(std::slice::from_ref(arg), send.literal) {
             match t {
                 Typed::Char(c) => out.push(c),
+                Typed::Key { bytes, .. } if bytes == b"\t" => out.push('\t'),
                 Typed::Key { name, .. } => out.push_str(&format!("[{name}]")),
             }
         }
@@ -108,17 +110,28 @@ pub(super) fn typed_text(send: &Send) -> String {
     out
 }
 
+/// `text` with each newline written as `⏎`.
+pub(super) fn show_enters(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if !matches!(c, '\r' | '\n') {
+            out.push(c);
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push_str("⏎ ");
+    }
+    out
+}
+
 /// [`typed_text`] as a person should read it.
 pub(super) fn show_typed(text: &str) -> String {
     let mut out = String::new();
-    for c in text.chars() {
+    for c in show_enters(text).chars() {
         match c {
-            '\r' | '\n' => {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
-                }
-                out.push_str("⏎ ");
-            }
+            '\t' => out.push_str("[Tab]"),
             c if c.is_control() => out.push_str(&format!("[{}]", c.escape_unicode())),
             c => out.push(c),
         }
@@ -172,6 +185,7 @@ mod tests {
             ("Up Enter", "[Up] ⏎"),
             ("ls Enter pwd Enter", "ls ⏎ pwd ⏎"),
             ("--literal Enter", "Enter"),
+            ("a Tab 'b\tc'", "a[Tab]b[Tab]c"),
             ("'a\u{202e}b\u{200b}' Enter", "a\\u{202e}b\\u{200b} ⏎"),
         ] {
             assert_eq!(line(&format!("mur pty send d-9f31c2ab {args}")), want);
