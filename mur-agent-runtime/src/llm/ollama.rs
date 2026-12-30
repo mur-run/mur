@@ -216,6 +216,10 @@ impl LlmClient for OllamaClient {
         let mut stop_reason = StopReason::EndTurn;
         let mut activity = crate::llm::StreamActivity::from_env();
         let mut interrupted = false;
+        // Did the server say the reply was over (`"done": true`)? The body
+        // closing is not that: a proxy restart or a crashed server closes
+        // the socket cleanly part-way through a reply.
+        let mut finished = false;
         loop {
             // Bounded by silence, never by total time (#1287). The bound is
             // applied to the arrival of BYTES, not to anything reaching the
@@ -281,6 +285,7 @@ impl LlmClient for OllamaClient {
                         .await;
                 }
                 if v["done"].as_bool() == Some(true) {
+                    finished = true;
                     input_tokens = v["prompt_eval_count"].as_u64().unwrap_or(input_tokens);
                     output_tokens = v["eval_count"].as_u64().unwrap_or(output_tokens);
                     // `done_reason: "length"` = the `num_predict` ceiling cut
@@ -293,6 +298,15 @@ impl LlmClient for OllamaClient {
             if eof {
                 break;
             }
+        }
+        // Ended without `done`: cut off, exactly as if it had gone quiet.
+        if !finished && !interrupted {
+            tracing::warn!(
+                model = %self.model,
+                text_chars = text.chars().count(),
+                "ollama stream ended without done; the reply is cut off"
+            );
+            interrupted = true;
         }
         if interrupted {
             // Nothing assembled means nothing reached the sink either, so a

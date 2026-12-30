@@ -160,9 +160,10 @@ pub enum StopReason {
     /// The stream stopped sending and the partial reply was kept.
     ///
     /// Distinct from `MaxTokens`, which is the provider deciding to stop at a
-    /// ceiling it told us about. This one is the connection going quiet: no
-    /// final frame arrived, so token usage is unknown and any tool call that
-    /// was mid-arguments is gone. Truncated for every purpose `MaxTokens` is
+    /// ceiling it told us about. This one is a reply the model never finished:
+    /// the connection went quiet, or closed before the frame that says the
+    /// reply is over. Token usage may be incomplete and any tool call that was
+    /// mid-arguments is gone. Truncated for every purpose `MaxTokens` is
     /// truncated for. See `StreamActivity` and spec
     /// docs/superpowers/specs/2026-09-13-llm-idle-not-total-design.md D6.
     Interrupted,
@@ -710,6 +711,9 @@ mod error_secrets_tests;
 
 #[cfg(test)]
 mod stream_idle_tests;
+
+#[cfg(test)]
+mod stream_closed_tests;
 
 #[cfg(test)]
 mod builder_clock_tests;

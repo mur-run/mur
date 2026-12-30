@@ -288,6 +288,16 @@ fn refusal_error(
 /// surfacing a raw protocol error.
 /// `interrupted` = the stream stopped sending rather than ending (#1287).
 ///
+/// A reply with content whose stream ended without a `stop_reason` is cut off
+/// too. The body closing is not the model finishing: a proxy restart or an
+/// upstream crash closes the socket cleanly part-way through a reply, and the
+/// HTTP client reports that as a normal end of body. Only the `stop_reason`
+/// in `message_delta` says the model was done. `message_stop` is not asked
+/// for: it carries nothing, and a reply that has its `stop_reason` is complete
+/// without it. A stream with no content at all is left to the branch below,
+/// whose error text carries the evidence and is what the task runner retries
+/// on.
+///
 /// Nothing special is needed to protect a half-emitted tool call: `cur_tool`
 /// is committed to `acc.tool_calls` only at `content_block_stop`, so a call
 /// interrupted mid-arguments is already absent. The model is then told plainly
@@ -336,7 +346,20 @@ pub(super) fn finish_stream(
         tracing::debug!(model = %model, "{msg}");
         return Err(LlmError::InvalidResponse(msg));
     }
-    let stop_reason = if interrupted {
+    // `acc.stop_reason` starts as `EndTurn`, so without this a reply the
+    // model never finished would be handed on as a finished one.
+    let unfinished = acc.diag.raw_stop_reason.is_none();
+    if unfinished && !interrupted {
+        tracing::warn!(
+            model = %model,
+            blocks = acc.diag.blocks,
+            text_chars = acc.text.chars().count(),
+            tool_calls = acc.tool_calls.len(),
+            error = acc.diag.error.as_deref().unwrap_or(""),
+            "anthropic stream ended without a stop_reason; the reply is cut off"
+        );
+    }
+    let stop_reason = if interrupted || unfinished {
         StopReason::Interrupted
     } else {
         acc.stop_reason
