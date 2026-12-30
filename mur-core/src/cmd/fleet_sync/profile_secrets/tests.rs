@@ -1,4 +1,5 @@
 use super::super::*;
+use super::profile_for_device;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
