@@ -10,6 +10,8 @@ pub mod git_push_broker;
 /// end-to-end test can drive one real sweep against a sealed agent's request.
 pub mod fleet_dispatch;
 pub mod jobs_dispatch;
+/// In the library because sweeps on both sides of the lib/bin split use it.
+pub mod request_inbox;
 
 /// In the library because loops on both sides of the lib/bin split use it.
 pub mod supervise;

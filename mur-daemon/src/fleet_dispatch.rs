@@ -124,28 +124,13 @@ fn valid_agent_name(name: &str) -> bool {
 
 /// One pass over the request inbox. `pub` for the #2139 end-to-end test.
 pub fn sweep(mur_dir: &Path, dir: &Path, cfg: &Config, mur_bin: &Path) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
     // One progress slot per fleet: two requests for the same fleet in one
     // pass would both see it idle, because the first child has not yet
     // written its progress file.
     let mut launched: HashSet<String> = HashSet::new();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
-        .collect();
-    paths.sort();
-    for path in paths {
-        // Single-shot either way: a rejected request must not be retried
-        // forever, and a launched one is done.
-        let verdict = process_one(mur_dir, &path, cfg, mur_bin, &mut launched);
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = verdict {
-            tracing::warn!(request = %path.display(), error = %format!("{e:#}"), "fleet dispatch request rejected");
-        }
-    }
-    Ok(())
+    crate::request_inbox::drain(dir, "fleet dispatch", |path| {
+        process_one(mur_dir, path, cfg, mur_bin, &mut launched)
+    })
 }
 
 fn process_one(

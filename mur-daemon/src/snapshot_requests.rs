@@ -39,23 +39,7 @@ fn valid_agent_name(name: &str) -> bool {
 }
 
 fn sweep(mur_dir: &Path, dir: &Path, cfg: &Config) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|e| e != "yaml") {
-            continue;
-        }
-        // Single-shot either way: a rejected request must not be retried
-        // forever, and a served one is done. Consume, then log the outcome.
-        let verdict = process_one(mur_dir, &path, cfg);
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = verdict {
-            tracing::warn!(request = %path.display(), error = %e, "snapshot request rejected");
-        }
-    }
-    Ok(())
+    mur_daemon::request_inbox::drain(dir, "snapshot", |path| process_one(mur_dir, path, cfg))
 }
 
 fn process_one(mur_dir: &Path, path: &Path, cfg: &Config) -> anyhow::Result<()> {

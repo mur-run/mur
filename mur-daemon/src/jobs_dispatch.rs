@@ -62,25 +62,11 @@ async fn run(mur_dir: PathBuf) {
 
 /// One pass over the request inbox. `pub` for the end-to-end test.
 pub fn sweep(mur_dir: &Path, dir: &Path, cfg: &Config, mur_bin: &Path) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
-        .collect();
-    paths.sort();
-    for path in paths {
-        // Single-shot either way: a rejected request must not be retried
-        // forever. A launched one lives on as the daemon's own serialized
-        // copy, so the inbox file is never needed again.
-        let verdict = process_one(mur_dir, &path, cfg, mur_bin);
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = verdict {
-            tracing::warn!(request = %path.display(), error = %format!("{e:#}"), "jobs dispatch request rejected");
-        }
-    }
-    Ok(())
+    // A launched request lives on as the daemon's own serialized copy, so the
+    // inbox file is never needed again.
+    crate::request_inbox::drain(dir, "jobs dispatch", |path| {
+        process_one(mur_dir, path, cfg, mur_bin)
+    })
 }
 
 fn process_one(mur_dir: &Path, path: &Path, cfg: &Config, mur_bin: &Path) -> anyhow::Result<()> {
