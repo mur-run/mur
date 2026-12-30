@@ -167,15 +167,16 @@ Amazon Q. The compression tools (`mur_compress` / `mur_retrieve`) shrink large
 payloads 40–80%, reversibly — originals stay retrievable by hash.
 
 **Keeping a tool's output uncompressed.** Large tool output is offloaded and
-replaced by a note with a hash; an agent opens it with `mur_retrieve`. To get a
-tool's full output every time, exempt it in one of two places:
+replaced by a note with a hash; an agent opens it with `mur_retrieve`. To keep
+a tool's output from being compressed, exempt it in one of two places. The
+tool's own limits still apply: `fetch` still returns long pages in parts.
 
 ```yaml
-# ~/.mur/compress.yaml: every surface, exact full tool name
+# ~/.mur/compress.yaml: not tied to one agent; exact tool name as that surface sees it
 auto:
   exempt_tools: ["mcp__research-gateway__fetch"]
 
-# the agent's profile.yaml: one MCP server, bare tool name, hot-reloaded
+# the agent's profile.yaml: add to the server's existing entry; bare tool name, hot-reloaded
 mcp_servers:
   - name: research-gateway
     compress_exempt_tools: ["fetch"]
