@@ -10,6 +10,7 @@ import {
 } from "../../schedule";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { useT } from "../../i18n";
 import PreviewPane from "./PreviewPane";
 import StreamTail from "./StreamTail";
 import "./panel.css";
@@ -75,6 +76,7 @@ const POLL_MS = 30000;
 
 
 export function PanelWindow() {
+  const { t } = useT();
   const [sessions, setSessions] = useState<PanelSession[]>([]);
   const [pid, setPid] = useState<number | null>(null);
   const [tab, setTab] = useState<Tab>("information");
@@ -384,7 +386,7 @@ export function PanelWindow() {
                     <span className="panel-badge panel-badge-warn">{h.risk}</span>
                     <span className="panel-hitl">
                       {h.note && <span className="panel-muted">{h.note}</span>}
-                      <span>{h.action ?? "Does not say what it would run, so it can only be denied."}</span>
+                      <span>{h.action ?? t("hitl.unsaid")}</span>
                     </span>
                   </li>
                 ))}

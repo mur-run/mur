@@ -157,6 +157,8 @@ topo-sorts via Kahn's algorithm, groups steps by rank, and executes each rank co
 - **What a person approves** (#3318): `mur_common::hitl::asked` words every channel approval (Home, MUR Panel,
   murmur, phone, CLI). It shows the step's command with `{{var}}` / `{{input}}` filled in, and the description
   only as a note. A request that names no command or intent can only be denied.
+  The filled-in command is **not redacted**: it is stored in the signed channel log and sent to a paired phone, so a
+  secret passed through a workflow variable ends up in both.
 - `mur workflow run <name>` gains a skill fallback: after the legacy `WorkflowYamlStore` search, it
   scans `~/.mur/skills/` for a matching `category: Workflow` skill and executes it via the DAG executor.
 

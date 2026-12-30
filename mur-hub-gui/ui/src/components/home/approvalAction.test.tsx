@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../../i18n";
+import { hitlEn } from "../../i18n/hitl";
 import type { RawHitl } from "./useInbox";
 
 const gate: RawHitl = {
@@ -75,6 +76,7 @@ it("the MUR Panel shows it too, and types a deny when it is all that is left", a
   const rows = [...host.querySelectorAll<HTMLElement>(".panel-list-clickable")];
   expect(rows[0].textContent).toContain("rm -rf ~/data");
   expect(rows[0].textContent).toContain("Run the tests");
+  expect(rows[1].textContent).toContain(hitlEn["hitl.unsaid"]);
   await act(async () => rows.forEach((r) => r.click()));
   const typed = invoke.mock.calls.filter(([c]) => c === "panel_insert").map(([, a]) => (a as { text: string }).text);
   expect(typed).toEqual(["mur channel approve wf-1 h1", "mur channel approve wf-1 h2 --deny"]);
