@@ -8,7 +8,7 @@
 //! newer than it (#1806); see [`super::remembered`] for the full fold.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use mur_channel::ChannelService;
@@ -17,7 +17,7 @@ use mur_common::hitl::{HitlResponse, HitlRevocation, RevocationScope};
 use mur_common::identity::AgentIdentity;
 
 use super::integrity::{self, IntegrityError};
-use super::remembered::{LiveDecision, live_decisions};
+use super::remembered::LiveDecision;
 
 #[path = "shadow_store.rs"]
 mod shadow_store;
@@ -26,6 +26,8 @@ pub use shadow_store::SHADOW_KEY_PREFIX;
 mod breaker_store;
 #[path = "channel_pointer.rs"]
 mod channel_pointer;
+#[path = "fold_cache.rs"]
+mod fold_cache;
 #[path = "release_store.rs"]
 mod release_store;
 pub use release_store::REVIEW_KEY_PREFIX;
@@ -86,6 +88,7 @@ pub struct ChannelDecisionStore {
     agent: String,
     identity: Arc<AgentIdentity>,
     key_version: u32,
+    folded: Mutex<Option<fold_cache::Folded>>,
 }
 
 impl ChannelDecisionStore {
@@ -100,28 +103,8 @@ impl ChannelDecisionStore {
             agent,
             identity,
             key_version,
+            folded: Mutex::new(None),
         }
-    }
-
-    /// The live decisions — the same fold the gate and `hitl/list` read.
-    fn live_all(&self) -> Result<std::collections::HashMap<String, LiveDecision>> {
-        let svc = ChannelService::open(&self.mur_home)?;
-        let channel_id = self.channel_id(&svc)?;
-        let pubkey = self.identity.verifying_key_bytes();
-        // Hold the append lock shared across check and read: a reader must not
-        // see a line that is written but not sealed yet. A log whose integrity
-        // cannot be established yields no decisions at all (#1859) — never the
-        // older allow that survived.
-        let _guard = integrity::read_lock(&self.mur_home, &channel_id);
-        integrity::verify(&self.mur_home, &self.agent, &channel_id, &pubkey)?;
-        let events = svc.load_events(&channel_id)?;
-        drop(svc);
-        Ok(live_decisions(
-            &channel_id,
-            &events,
-            &pubkey,
-            chrono::Utc::now(),
-        ))
     }
 
     fn scan(&self, action_hash: &str) -> Result<Option<Settled>> {
