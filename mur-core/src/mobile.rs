@@ -560,6 +560,17 @@ pub fn channel_query(
                 .load_events(&id)?
                 .into_iter()
                 .filter(|e| since_seq.is_none_or(|s| e.seq >= s))
+                .map(|mut e| {
+                    // The phone's approval card shows `text`, else `summary`,
+                    // which need not be what will run (#3318).
+                    if e.kind == EventKind::HitlRequest
+                        && let Ok(r) = serde_json::from_value(e.payload.clone())
+                    {
+                        let asked = mur_common::hitl::asked::Asked::of(&r);
+                        e.payload["text"] = asked.to_string().into();
+                    }
+                    e
+                })
                 .collect();
             Ok(serde_json::to_value(evs)?)
         }
@@ -682,7 +693,7 @@ pub fn respond_hitl(
         // the newest one.
         let events = svc.load_events(channel_id)?;
         let request =
-            crate::hitl::authority::request_to_answer(home, channel_id, &events, hitl_id)?;
+            crate::hitl::authority::request_to_answer(home, channel_id, &events, hitl_id, allow)?;
         let resp = mur_common::hitl::HitlResponse {
             reviewer_verdict: None,
             hitl_id: request.hitl_id,

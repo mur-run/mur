@@ -381,7 +381,7 @@ async fn an_unanswerable_request_is_refused_at_approve_time() {
         .unwrap();
 
     for id in ["hitl-legacy", "hitl-expired"] {
-        let r = crate::hitl::authority::request_to_answer(tmp.path(), &ch, &evs, id);
+        let r = crate::hitl::authority::request_to_answer(tmp.path(), &ch, &evs, id, true);
         assert!(r.is_err(), "{id} must not be answerable");
     }
 }

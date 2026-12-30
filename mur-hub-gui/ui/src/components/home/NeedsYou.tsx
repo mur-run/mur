@@ -160,12 +160,13 @@ function HitlInboxCard({
           </button>
         )}
       </div>
-      <pre className="hitl-args">{item.subtitle}</pre>
+      {raw.note && <div className="hitl-card__prompt">{t("hitl.stepNote", { note: raw.note })}</div>}
+      {raw.action ? <pre className="hitl-args">{raw.action}</pre> : <p className="home-card__body">{item.subtitle}</p>}
       <div className="hitl-card__actions">
         <button
           className="btn btn--primary hitl-card__btn--allow"
           onClick={() => respond(true)}
-          disabled={busy}
+          disabled={busy || !raw.action}
         >
           {t("home.hitl.approve")}
         </button>

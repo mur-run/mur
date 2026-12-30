@@ -75,7 +75,9 @@ pub struct HitlRequestView {
     pub channel_id: String,
     pub hitl_id: String,
     pub agent: String,
-    pub summary: String,
+    /// See `PendingHitlGate`: the card must not offer Approve without it.
+    pub action: Option<String>,
+    pub note: Option<String>,
     pub risk: String,
     pub ts: String,
 }
@@ -86,7 +88,8 @@ impl From<mur_core::cmd::channel::PendingHitlGate> for HitlRequestView {
             channel_id: g.channel_id,
             hitl_id: g.hitl_id,
             agent: g.agent,
-            summary: g.summary,
+            action: g.action,
+            note: g.note,
             risk: serde_json::to_value(g.risk)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))

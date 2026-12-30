@@ -680,6 +680,9 @@ mod cancel_refused_retry_tests;
 #[path = "dag/dep_spill_tests.rs"]
 mod dep_spill_tests;
 #[cfg(test)]
+#[path = "dag/gate_request_tests.rs"]
+mod gate_request_tests;
+#[cfg(test)]
 #[path = "dag/late_usage_tests.rs"]
 mod late_usage_tests;
 #[cfg(test)]

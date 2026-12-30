@@ -1,5 +1,6 @@
 use super::*;
 use crate::run_status::StepAttempt;
+use mur_common::hitl::asked::{Asked, STEP_COMMAND_TOOL, STEP_INTENT_TOOL};
 
 // ── Step execution ──────────────────────────────────────────────────────────
 
@@ -182,6 +183,20 @@ pub(super) async fn execute_step(
         .await;
     }
 
+    // Filled in before anyone is asked, and run as it was asked (#3318).
+    let command = resolved_command(step, opts);
+    let tool = if command.is_some() {
+        STEP_COMMAND_TOOL
+    } else {
+        STEP_INTENT_TOOL
+    };
+    let input = serde_json::json!({
+        "command": command,
+        "intent": step.intent,
+        "description": step.description,
+    });
+    let asked = Asked::new(tool, &input, &step.description);
+
     // ── Risk-tiered HITL gate (v3c) ──
     let tier = step.risk.or(if step.needs_approval {
         Some(mur_common::hitl::RiskTier::Destructive)
@@ -189,19 +204,10 @@ pub(super) async fn execute_step(
         None
     });
     if let (Some(tier), Some(cid)) = (tier, opts.channel_id.as_deref()) {
-        let input = serde_json::json!({
-            "command": step.command,
-            "intent": step.intent,
-            "description": step.description,
-        });
         let req = crate::hitl::gate::ActionRequest {
             tier,
-            tool_name: step
-                .command
-                .clone()
-                .map(|_| "sh".into())
-                .unwrap_or_else(|| "intent".into()),
-            tool_input: input.clone(),
+            tool_name: tool.into(),
+            tool_input: input,
             step_or_call_id: sid.clone(),
             // The gate is only reached on the LOCAL path — delegate steps return
             // above — so the asker is the router itself, not the step's agent.
@@ -233,10 +239,10 @@ pub(super) async fn execute_step(
             // any surface can answer it later. Report blocked so the run stops
             // here without burning the wait window or failing work a human
             // never got to see.
-            eprintln!(
-                "  Step {sid}: awaiting approval — {} (approve: mur channel approve {cid} <hitl_id>)",
-                decision.reason
-            );
+            let answer =
+                asked.answer_command(cid, decision.hitl_id.as_deref().unwrap_or("<hitl_id>"));
+            let text = format!("{}\n{asked}\n{answer}", decision.reason);
+            eprintln!("  Step {sid}: {}", text.replace('\n', "\n    "));
             emit(StepEventKind::Blocked, TokenUsage::default(), None);
             return StepResult {
                 exit_code: 0,
@@ -270,7 +276,8 @@ pub(super) async fn execute_step(
             };
         }
         // Re-verify the pin at the execute boundary (fail-closed on drift).
-        let now_hash = crate::hitl::pin::action_hash("sh", &input, cid, &sid, "mur");
+        let now_hash =
+            crate::hitl::pin::action_hash(tool, &req.tool_input, cid, &sid, CONTROL_PLANE_AGENT);
         if !decision.action_hash.is_empty() && now_hash != decision.action_hash {
             eprintln!("  Step {sid}: hitl_drift at execute boundary — refusing");
             emit(
@@ -295,13 +302,15 @@ pub(super) async fn execute_step(
         let approved = if opts.yes {
             true
         } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("{asked}");
             #[cfg(feature = "cli")]
             {
-                dialoguer::Confirm::new()
-                    .with_prompt(format!("Step {sid}: «{}» — run?", step.description))
-                    .default(true)
-                    .interact()
-                    .unwrap_or(false)
+                asked.action.is_some()
+                    && dialoguer::Confirm::new()
+                        .with_prompt(format!("Step {sid}: run this?"))
+                        .default(true)
+                        .interact()
+                        .unwrap_or(false)
             }
             #[cfg(not(feature = "cli"))]
             false
@@ -359,7 +368,7 @@ pub(super) async fn execute_step(
         );
     }
 
-    let result = execute_step_inner(step, opts, step_index).await;
+    let result = execute_step_inner(step, command, opts, step_index).await;
 
     if let Some(cid) = opts.channel_id.as_deref() {
         // Use the deterministic idem_key so the resume cursor can match this row.

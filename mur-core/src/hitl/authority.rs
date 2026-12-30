@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use mur_channel::verify::human::HumanTrust;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
 use mur_common::hitl::HitlRequest;
+use mur_common::hitl::asked::{Asked, UNSAID};
 use mur_common::identity::{RotationReason, decode_pubkey};
 
 /// Everything the predicates below need about one channel, loaded once per
@@ -312,15 +313,18 @@ fn fold_verdicts(
 
 /// The request `hitl_id` names, if the router asked it and it can still be
 /// answered. [`answerable_request`] decides; this loads the channel's
-/// authority and turns a refusal into the operator-facing error.
+/// authority and turns a refusal into the operator-facing error. An `allow`
+/// is refused when the request does not say what it runs (#3318).
 pub fn request_to_answer(
     mur_home: &Path,
     channel_id: &str,
     events: &[ChannelEvent],
     hitl_id: &str,
+    allow: bool,
 ) -> Result<HitlRequest> {
     let ctx = AuthorityCtx::load(mur_home, channel_id)?;
     match answerable_request(&ctx, events, hitl_id, chrono::Utc::now()) {
+        Ok((_, r)) if allow && Asked::of(&r).action.is_none() => bail!("{UNSAID}"),
         Ok((_, r)) => Ok(r),
         Err(Unanswerable::NoIssuedAt) => bail!(
             "HitlRequest {hitl_id} in channel {channel_id} has no signed issue time \

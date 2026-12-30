@@ -64,7 +64,8 @@ type HitlRequestView = {
   channel_id: string;
   hitl_id: string;
   agent: string;
-  summary: string;
+  action: string | null;
+  note: string | null;
   risk: string;
   ts: string;
 };
@@ -377,11 +378,14 @@ export function PanelWindow() {
                     key={`${h.channel_id}-${h.hitl_id}`}
                     className="panel-list-row panel-list-clickable"
                     onClick={() =>
-                      insert(`mur channel approve ${h.channel_id} ${h.hitl_id}`)
+                      insert(`mur channel approve ${h.channel_id} ${h.hitl_id}${h.action ? "" : " --deny"}`)
                     }
                   >
                     <span className="panel-badge panel-badge-warn">{h.risk}</span>
-                    <span className="panel-list-preview">{h.summary}</span>
+                    <span className="panel-hitl">
+                      {h.note && <span className="panel-muted">{h.note}</span>}
+                      <span>{h.action ?? "Does not say what it would run, so it can only be denied."}</span>
+                    </span>
                   </li>
                 ))}
               </ul>

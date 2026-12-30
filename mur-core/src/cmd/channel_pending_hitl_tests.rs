@@ -284,7 +284,7 @@ fn the_newest_router_signed_request_wins_and_is_listed_once() {
     assert_eq!(gates.len(), 1, "{gates:?}");
     let g = &gates[0];
     assert_eq!(g.hitl_id, "h1");
-    assert_eq!(g.summary, "newest signed", "{g:?}");
+    assert_eq!(g.action.as_deref(), Some("newest signed"), "{g:?}");
     assert_eq!(g.risk, RiskTier::Write, "{g:?}");
     assert_eq!(g.agent, "new-agent", "{g:?}");
     assert_eq!(g.ts, newest_ts, "{g:?}");
@@ -329,7 +329,7 @@ fn every_listed_gate_is_answerable_and_every_hidden_one_is_not() {
     );
     for id in ["fresh", "forged", "legacy", "old", "shadowed"] {
         let answerable =
-            crate::hitl::authority::request_to_answer(home.path(), &ch, &events, id).is_ok();
+            crate::hitl::authority::request_to_answer(home.path(), &ch, &events, id, true).is_ok();
         assert_eq!(listed.contains(id), answerable, "{id}");
     }
 }

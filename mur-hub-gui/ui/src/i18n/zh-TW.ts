@@ -1155,7 +1155,6 @@ export const zhTW: Table = {
   "home.hitl.approve": "核准",
   "home.hitl.deny": "拒絕",
   "home.inbox.hitlTitle": "{agent}：需要核准",
-  "home.inbox.hitlRisk": "風險等級：{risk}",
   "home.inbox.installTitle": "安裝請求：{type}",
   "home.inbox.installFrom": "來自 {publisher}",
   "home.inbox.companionTitle": "MUR 夥伴訊息",

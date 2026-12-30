@@ -260,10 +260,10 @@ fn only_a_router_signed_request_is_answered() {
     .unwrap();
     let events = svc.load_events(&ch.id).unwrap();
 
-    let err = request_to_answer(tmp.path(), &ch.id, &events, "forged").unwrap_err();
+    let err = request_to_answer(tmp.path(), &ch.id, &events, "forged", true).unwrap_err();
     assert!(err.to_string().contains("not signed"), "{err}");
-    let r = request_to_answer(tmp.path(), &ch.id, &events, "h1").unwrap();
+    let r = request_to_answer(tmp.path(), &ch.id, &events, "h1", true).unwrap();
     assert_eq!(r.action_hash, "REAL", "the shadowing copy must be skipped");
-    let err = request_to_answer(tmp.path(), &ch.id, &events, "nope").unwrap_err();
+    let err = request_to_answer(tmp.path(), &ch.id, &events, "nope", true).unwrap_err();
     assert!(err.to_string().contains("no pending"), "{err}");
 }

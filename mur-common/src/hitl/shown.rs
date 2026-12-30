@@ -65,10 +65,12 @@ pub fn inline(s: &str) -> String {
 }
 
 /// Whether `id` is safe to put in a command a person is told to run. Ids come
-/// from the agent's socket; a real one is a UUID.
+/// from the agent's socket or its push request; a real one is a UUID or a name.
 pub fn is_plain_id(id: &str) -> bool {
     (1..=ID_MAX_LEN).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 const ID_MAX_LEN: usize = 64;
@@ -170,6 +172,7 @@ mod tests {
     #[test]
     fn an_id_or_label_cannot_carry_a_second_line() {
         assert!(is_plain_id("0199aaaa-bbbb-7001-8000-000000000001"));
+        assert!(is_plain_id("release_2.116.7"));
         for bad in ["", "a\nb", "a;b", "a b", "\u{1b}[2K", &"a".repeat(65)] {
             assert!(!is_plain_id(bad), "{bad:?}");
         }

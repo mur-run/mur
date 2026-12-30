@@ -213,3 +213,40 @@ fn a_request_the_router_did_not_sign_is_refused() {
     assert!(err.to_string().contains("not signed"), "{err}");
     assert!(responses(tmp.path(), channel).is_empty());
 }
+
+/// #3318. Nobody can approve what the request does not say; a no still works.
+#[test]
+fn a_request_that_does_not_say_what_it_runs_can_only_be_denied() {
+    let tmp = TempDir::new().unwrap();
+    let channel = "wf-1";
+    park(tmp.path(), channel, "hitl-a", "hash-a"); // plants the router's key
+    let req = HitlRequest {
+        hitl_id: "hitl-blank".into(),
+        action_hash: "hash-blank".into(),
+        tier: RiskTier::Destructive,
+        tool_name: "sh".into(),
+        tool_input: serde_json::json!({ "command": " ", "intent": null, "description": "" }),
+        step_or_call_id: "s0".into(),
+        agent_id: CONTROL_PLANE_AGENT.into(),
+        timeout_ms: 60_000,
+        summary: String::new(),
+        issued_at: Some(chrono::Utc::now()),
+    };
+    crate::channel_writer::append_as_writer(
+        &ChannelService::open(tmp.path()).unwrap(),
+        tmp.path(),
+        channel,
+        crate::channel_writer::Authorship::system(),
+        EventKind::HitlRequest,
+        serde_json::to_value(&req).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let err = approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-blank", false, None).unwrap_err();
+    assert!(format!("{err:#}").contains("can only be denied"), "{err:#}");
+    assert!(responses(tmp.path(), channel).is_empty());
+
+    approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-blank", true, None).unwrap();
+    assert!(!responses(tmp.path(), channel)[0].allow);
+}

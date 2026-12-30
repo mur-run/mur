@@ -3,29 +3,33 @@
 
 use super::*;
 
-/// Core step execution: run the command, handle approval, return result.
+/// `step.command` as `sh` gets it: `{{name}}` filled in from the run's
+/// variables and `{{input}}` from the piped output.
+pub(super) fn resolved_command(step: &ProcedureStep, opts: &DagExecOptions<'_>) -> Option<String> {
+    let mut command = step.command.clone()?;
+    for (name, value) in &opts.variables {
+        command = command.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    let input_text = opts
+        .input
+        .as_ref()
+        .and_then(|o| o.output_text.as_deref())
+        .filter(|t| !t.is_empty());
+    Some(inject_input(&command, input_text))
+}
+
+/// Core step execution: run `command` (see [`resolved_command`]) and return
+/// the result.
 pub(super) async fn execute_step_inner(
     step: &ProcedureStep,
+    command: Option<String>,
     opts: &DagExecOptions<'_>,
     step_index: usize,
 ) -> StepResult {
     let start = std::time::Instant::now();
 
     // ── Command-mode ──
-    if let Some(cmd_template) = &step.command {
-        // Variable substitution: {{var_name}} → value
-        let mut cmd_string = cmd_template.clone();
-        for (name, value) in &opts.variables {
-            cmd_string = cmd_string.replace(&format!("{{{{{name}}}}}"), value);
-        }
-        // Piped input: {{input}}
-        let input_text = opts
-            .input
-            .as_ref()
-            .and_then(|o| o.output_text.as_deref())
-            .filter(|t| !t.is_empty());
-        cmd_string = inject_input(&cmd_string, input_text);
-
+    if let Some(cmd_string) = command {
         // Dedent and normalize for display.
         let display_cmd = cmd_string.trim();
         eprintln!(

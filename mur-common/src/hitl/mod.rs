@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod approval_token;
+pub mod asked;
 pub mod bash_class;
 pub mod builtin_tier;
 pub mod dest;

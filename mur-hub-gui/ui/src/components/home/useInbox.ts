@@ -16,7 +16,10 @@ export interface RawHitl {
   channel_id: string;
   hitl_id: string;
   agent: string;
-  summary: string;
+  /** What approving it runs, whole and escaped. Null when it does not say. */
+  action: string | null;
+  /** What the workflow calls the step, when that is not the action. */
+  note: string | null;
   risk: string;
   ts: string;
 }
@@ -64,14 +67,13 @@ function parseTs(value: unknown): number | null {
 /** Pure adapter: `RawHitl` -> `InboxItem`. Returns null on malformed input (fail-open). */
 export function hitlToItem(raw: RawHitl, lang: string): InboxItem | null {
   if (!raw || typeof raw !== "object") return null;
-  const { channel_id, hitl_id, agent, summary, risk, ts } = raw;
+  const { channel_id, hitl_id, agent, action, risk, ts } = raw;
   if (
     typeof channel_id !== "string" ||
     !channel_id ||
     typeof hitl_id !== "string" ||
     !hitl_id ||
     typeof agent !== "string" ||
-    typeof summary !== "string" ||
     typeof risk !== "string"
   ) {
     return null;
@@ -83,7 +85,7 @@ export function hitlToItem(raw: RawHitl, lang: string): InboxItem | null {
     id: `${channel_id}:${hitl_id}`,
     ts: tsValue,
     title: translate(lang, "home.inbox.hitlTitle", { agent }),
-    subtitle: summary || translate(lang, "home.inbox.hitlRisk", { risk }),
+    subtitle: action || translate(lang, "hitl.unsaid"),
     payload: raw,
     agent,
   };

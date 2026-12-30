@@ -154,6 +154,9 @@ topo-sorts via Kahn's algorithm, groups steps by rank, and executes each rank co
 - **Intent-mode** (`command: None`): prints the resolved instruction/tool to stderr, marks
   `skipped_intent` in the ledger (never silently dropped — v2 decision #2).
 - **`needs_approval`**: TTY → dialoguer prompt; non-TTY → auto-skip (`--yes` flag bypasses).
+- **What a person approves** (#3318): `mur_common::hitl::asked` words every channel approval (Home, MUR Panel,
+  murmur, phone, CLI). It shows the step's command with `{{var}}` / `{{input}}` filled in, and the description
+  only as a note. A request that names no command or intent can only be denied.
 - `mur workflow run <name>` gains a skill fallback: after the legacy `WorkflowYamlStore` search, it
   scans `~/.mur/skills/` for a matching `category: Workflow` skill and executes it via the DAG executor.
 

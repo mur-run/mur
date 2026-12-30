@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelEvent, EventKind};
+use mur_common::hitl::asked::Asked;
 use mur_common::hitl::{HitlRequest, HitlResponse, RiskTier};
 
 use crate::hitl::authority::{AuthorityCtx, answerable_requests};
@@ -20,7 +21,10 @@ pub struct PendingHitlGate {
     pub channel_id: String,
     pub hitl_id: String,
     pub agent: String,
-    pub summary: String,
+    /// What allowing it does and what its author called it (see [`Asked`]).
+    /// `summary` alone is left out on purpose: it need not be the action.
+    pub action: Option<String>,
+    pub note: Option<String>,
     pub risk: RiskTier,
     pub ts: chrono::DateTime<chrono::Utc>,
 }
@@ -100,14 +104,18 @@ fn unresolved_gates_in(
                 .remove(&hitl_id)
                 .unwrap_or(Err(crate::hitl::authority::Unanswerable::NotFound))
             {
-                Ok((ts, req)) => Some(PendingHitlGate {
-                    channel_id: channel_id.to_string(),
-                    hitl_id: req.hitl_id,
-                    agent: req.agent_id,
-                    summary: req.summary,
-                    risk: req.tier,
-                    ts,
-                }),
+                Ok((ts, req)) => {
+                    let Asked { action, note } = Asked::of(&req);
+                    Some(PendingHitlGate {
+                        channel_id: channel_id.to_string(),
+                        hitl_id: req.hitl_id,
+                        agent: req.agent_id,
+                        action,
+                        note,
+                        risk: req.tier,
+                        ts,
+                    })
+                }
                 Err(why) => {
                     tracing::debug!(
                         %channel_id,
@@ -188,7 +196,8 @@ pub(crate) fn approve_in(
     // `action_hash`, so answering an agent-written one would approve whatever
     // bytes that agent hashed behind a harmless-looking summary.
     let request: HitlRequest =
-        crate::hitl::authority::request_to_answer(home, channel_id, &evs, hitl_id)?;
+        crate::hitl::authority::request_to_answer(home, channel_id, &evs, hitl_id, !deny)?;
+    let asked = Asked::of(&request);
 
     let resp = HitlResponse {
         reviewer_verdict: None,
@@ -212,7 +221,7 @@ pub(crate) fn approve_in(
         None,
     )?;
     println!(
-        "{} {hitl_id} on channel {channel_id}",
+        "{} {hitl_id} on channel {channel_id}\n{asked}",
         if deny { "denied" } else { "approved" }
     );
     Ok(())

@@ -16,6 +16,8 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use mur_channel::ChannelStore;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind, RetractPayload, RetractReason};
+use mur_common::hitl::asked::Asked;
+use mur_common::hitl::shown::{inline, is_plain_id};
 use mur_common::hitl::{HitlRequest, HitlResponse};
 
 /// How often a followed channel is re-read. Each poll is one `metadata()` call
@@ -187,9 +189,10 @@ pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
     summarize_in(ev, channel_id, None)
 }
 
-/// One transcript line for a followed event: who acted, then a kind-specific
-/// body. A HITL gate carries the exact approve command — that is the whole
-/// point of watching, so it must not be one indirection away.
+/// The transcript text for a followed event: who acted, then a kind-specific
+/// body. One line, except for a HITL gate: it shows all of what is asked and
+/// the exact approve command — that is the whole point of watching, so it must
+/// not be one indirection away.
 ///
 /// `requested` is the ids the log holds a request for. A response the
 /// gate ignores reads "still waiting" only when something here waits on it:
@@ -245,12 +248,15 @@ fn summarize_in(
         ),
         EventKind::Artifact => format!("artifact: {}", field(ev, &["path", "name"]).unwrap_or("?")),
         EventKind::HitlRequest => match serde_json::from_value::<HitlRequest>(ev.payload.clone()) {
-            Ok(r) => format!(
-                "⏸ approval needed: {} ({}) · !mur channel approve {channel_id} {}",
-                clip(&r.summary),
-                r.tool_name,
-                r.hitl_id
-            ),
+            Ok(r) => {
+                let asked = Asked::of(&r);
+                let mut text = format!("⏸ approval needed ({}):\n{asked}", inline(&r.tool_name));
+                // Any agent can write a request; its id must not add to a command.
+                if is_plain_id(&r.hitl_id) {
+                    text += &format!("\n!{}", asked.answer_command(channel_id, &r.hitl_id));
+                }
+                text
+            }
             Err(_) => "⏸ approval needed (unreadable request)".to_string(),
         },
         EventKind::HitlResponse => match serde_json::from_value::<HitlResponse>(ev.payload.clone())

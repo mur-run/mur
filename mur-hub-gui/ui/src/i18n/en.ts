@@ -1154,7 +1154,6 @@ export const en = {
   "home.hitl.approve": "Approve",
   "home.hitl.deny": "Deny",
   "home.inbox.hitlTitle": "{agent}: approval needed",
-  "home.inbox.hitlRisk": "Risk: {risk}",
   "home.inbox.installTitle": "Install request: {type}",
   "home.inbox.installFrom": "From {publisher}",
   "home.inbox.companionTitle": "MUR companion message",

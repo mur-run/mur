@@ -214,6 +214,53 @@ fn respond_hitl_resolves_an_older_stacked_gate_not_just_the_newest() {
     );
 }
 
+/// #3318: the phone's approval card shows `payload.text`, so that is where the
+/// command has to be. The app then needs no update to show it.
+#[test]
+fn an_approval_sent_to_the_phone_shows_what_will_run() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    crate::channel_writer::plant_writer_identity(tmp.path());
+    let svc = ChannelService::open(tmp.path()).unwrap();
+    let ch = svc
+        .create_for_workflow("wf", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    for (id, command, summary) in [("h1", "rm -rf ~/data", "Run the tests"), ("h2", " ", "")] {
+        crate::channel_writer::append_as_writer(
+            &svc,
+            tmp.path(),
+            &ch.id,
+            crate::channel_writer::Authorship::system(),
+            EventKind::HitlRequest,
+            serde_json::json!({
+                "hitl_id": id, "action_hash": "AH", "tier": "destructive",
+                "tool_name": "sh", "tool_input": { "command": command },
+                "step_or_call_id": "s0", "agent_id": "mur", "timeout_ms": 1000,
+                "summary": summary, "issued_at": chrono::Utc::now(),
+            }),
+            None,
+        )
+        .unwrap();
+    }
+
+    let evs = channel_query(tmp.path(), "events", Some(ch.id.clone()), None).unwrap();
+    let text = |i: usize| evs[i]["payload"]["text"].as_str().unwrap_or_default();
+    assert!(text(0).contains("rm -rf ~/data"), "{}", text(0));
+    assert!(text(0).contains("Run the tests"), "{}", text(0));
+    assert!(text(1).contains("can only be denied"), "{}", text(1));
+
+    respond_hitl(tmp.path(), &ch.id, "h2", true, "");
+    let answered = |svc: &ChannelService| {
+        svc.load_events(&ch.id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == EventKind::HitlResponse)
+            .count()
+    };
+    assert_eq!(answered(&svc), 0, "an allow for nothing is not recorded");
+    respond_hitl(tmp.path(), &ch.id, "h2", false, "");
+    assert_eq!(answered(&svc), 1);
+}
+
 #[test]
 fn respond_hitl_from_params_dispatches_a_well_formed_request() {
     let tmp = tempfile::TempDir::new().unwrap();
