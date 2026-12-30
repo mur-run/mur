@@ -1,6 +1,11 @@
 :root {
-  --color-brand:var(--blue-500); --color-brand-strong:var(--blue-700);
+  --color-brand:var(--blue-500); --color-brand-strong:var(--blue-800);
   --text-on-brand:#fff;
+  /* Solid fills that carry white text. `--color-brand` is for lines, dots and
+     underlines: white on it is only 3.3:1. */
+  --color-brand-fill:var(--blue-600); --color-brand-fill-hover:var(--blue-700);
+  --color-danger-fill:var(--red-600);
+  --text-on-accent:var(--n-text);
   --color-accent:var(--coral-500); --color-accent-strong:var(--coral-600);
   --color-accent-soft:var(--coral-soft); --color-brand-soft:var(--blue-soft);
   /* surfaces (spec §5.1): window < sidebar < list < detail = card */
@@ -13,7 +18,19 @@
   --status-running:var(--green-600); --status-idle:var(--slate-400);
   --status-restarting:var(--amber-500); --status-failed:var(--red-600);
   --status-stopped:var(--red-600); --status-paused:var(--blue-500); --status-attention:var(--amber-500); --text-on-attention:#1A1200;
-  --shadow-1:var(--shadow-card); --shadow-pop:var(--shadow-pop); --shadow-focus:var(--shadow-focus);
+  --shadow-1:var(--shadow-card); --shadow-pop:var(--elev-pop-light);
+  /* Focus ring (spec §5.3): a gap in the surface colour, then the ring, so it
+     also shows around a filled button. */
+  --focus-ring:var(--blue-700);
+  --shadow-focus:0 0 0 2px var(--surface-detail),0 0 0 4px var(--focus-ring);
+  --shadow-focus-inset:inset 0 0 0 2px var(--focus-ring);
+  --shadow-focus-field:0 0 0 1px var(--focus-ring);
+  /* Status words. `--status-*` colours dots; these colour text. */
+  --text-success:var(--green-text); --text-warning:var(--amber-text); --text-danger:var(--red-text);
+  --tint-success:color-mix(in srgb,var(--status-running) 14%,transparent);
+  --tint-warning:color-mix(in srgb,var(--status-attention) 14%,transparent);
+  --tint-danger:color-mix(in srgb,var(--status-failed) 14%,transparent);
+  --tint-neutral:color-mix(in srgb,var(--status-idle) 16%,transparent);
   /* Sidebar vibrancy: set --sidebar-bg to a `-solid` variant (below) to
      disable backdrop-filter blur if WKWebView renders artifacts. */
   --sidebar-bg:var(--n-sidebar-vibrancy); --sidebar-bg-solid:var(--n-sidebar-solid);
@@ -31,6 +48,8 @@
     --text-primary:var(--d-text); --text-secondary:var(--d-text2); --text-tertiary:var(--d-text3);
     --status-running:var(--green-500); --status-idle:var(--slate-500); --status-failed:var(--red-500);
     --status-stopped:var(--red-500); --status-paused:var(--blue-400); --status-attention:var(--amber-500); --text-on-attention:#1A1200;
+    --shadow-pop:var(--elev-pop-dark); --focus-ring:var(--blue-400);
+    --text-success:var(--green-text-dark); --text-warning:var(--amber-text-dark); --text-danger:var(--red-text-dark);
     --sidebar-bg:var(--d-sidebar-vibrancy); --sidebar-bg-solid:var(--d-sidebar-solid);
   }
 }
@@ -46,10 +65,12 @@
   --text-primary:var(--d-text); --text-secondary:var(--d-text2); --text-tertiary:var(--d-text3);
   --status-running:var(--green-500); --status-idle:var(--slate-500); --status-failed:var(--red-500);
   --status-stopped:var(--red-500); --status-paused:var(--blue-400); --status-attention:var(--amber-500); --text-on-attention:#1A1200;
+  --shadow-pop:var(--elev-pop-dark); --focus-ring:var(--blue-400);
+  --text-success:var(--green-text-dark); --text-warning:var(--amber-text-dark); --text-danger:var(--red-text-dark);
   --sidebar-bg:var(--d-sidebar-vibrancy); --sidebar-bg-solid:var(--d-sidebar-solid);
 }
 :root[data-theme="light"] {
-  --color-brand:var(--blue-500); --color-brand-strong:var(--blue-700);
+  --color-brand:var(--blue-500); --color-brand-strong:var(--blue-800);
   --color-brand-soft:var(--blue-soft); --color-accent-soft:var(--coral-soft);
   --color-accent-strong:var(--coral-600);
   --surface-bg:var(--n-bg); --surface-window:var(--n-bg); --surface-sidebar:var(--n-sidebar);
@@ -60,5 +81,7 @@
   --text-primary:var(--n-text); --text-secondary:var(--n-text2); --text-tertiary:var(--n-text3);
   --status-running:var(--green-600); --status-idle:var(--slate-400); --status-failed:var(--red-600);
   --status-stopped:var(--red-600); --status-paused:var(--blue-500); --status-attention:var(--amber-500); --text-on-attention:#1A1200;
+  --shadow-pop:var(--elev-pop-light); --focus-ring:var(--blue-700);
+  --text-success:var(--green-text); --text-warning:var(--amber-text); --text-danger:var(--red-text);
   --sidebar-bg:var(--n-sidebar-vibrancy); --sidebar-bg-solid:var(--n-sidebar-solid);
 }

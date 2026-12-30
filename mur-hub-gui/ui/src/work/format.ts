@@ -1,3 +1,4 @@
+import type { TranslationKey } from "../i18n/types";
 import type { ChannelActor, ChannelSummary } from "./types";
 
 export type EventVariant = "message" | "note" | "state" | "card";
@@ -64,6 +65,11 @@ const STATE_BADGE_MAP: Record<string, string> = {
 /** Returns a CSS modifier suffix for `.work-badge--<suffix>`. */
 export function stateBadge(state: string): string {
   return STATE_BADGE_MAP[state] ?? "unknown";
+}
+
+/** A channel state in the viewer's language; an unknown one is shown as sent. */
+export function stateLabel(state: string, t: (k: TranslationKey) => string): string {
+  return state in STATE_BADGE_MAP ? t(`work.state.${state}` as TranslationKey) : state;
 }
 
 /** `name → display_name` for {@link channelTitle}; keeps the uppercase label

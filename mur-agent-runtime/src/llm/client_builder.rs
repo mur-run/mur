@@ -43,24 +43,23 @@ impl std::fmt::Display for GuardedHttpBuildError {
 impl std::error::Error for GuardedHttpBuildError {}
 
 /// Build the `Arc<dyn LlmClient>` for a single resolved model entry: secret
-/// resolution + guarded HTTP client + provider dispatch. Pure and synchronous
-/// (uses `SecretRef::resolve_blocking` / the `block_on` helper below instead
-/// of `.await`) so it can double as a `ClientFactory` for fallback-chain
-/// candidates, which are built from inside a synchronous closure. `Err`
+/// resolution + guarded HTTP client + provider dispatch. Async because the
+/// fallback chain builds a client for every model call: a credential lookup
+/// that blocked would move the turn to another thread each time. `Err`
 /// covers a `guarded_http` build failure (see `GuardedHttpBuildError` above —
 /// callers must propagate this directly), "echo" (deliberate placeholder —
 /// never has a real client), and unsupported providers; callers reconstruct
 /// the differentiated stub/log behaviour for those two on `Err` (see
 /// `build_provider_runner` in `supervisor_runner/provider.rs`).
-pub(crate) fn build_client_from_entry(
+pub(crate) async fn build_client_from_entry(
     entry: &ModelEntry,
     profile: &Profile,
     mur_home: &Path,
 ) -> anyhow::Result<Arc<dyn LlmClient>> {
-    let client = build_bare_client(entry, profile, mur_home)?;
+    let client = build_bare_client(entry, profile, mur_home).await?;
     // Here, not in `build_bare_client`: fallback candidates are built through
     // this function too, so each one carries its own model's ceiling.
-    let client = crate::llm::max_tokens::with_default_max_tokens(client, entry.max_tokens);
+    let client = crate::llm::max_tokens::with_output_ceiling(client, entry, mur_home);
     Ok(Arc::new(EndpointNamed {
         inner: client,
         context: endpoint_context(entry),
@@ -126,6 +125,10 @@ impl EndpointNamed {
 
 #[async_trait::async_trait]
 impl LlmClient for EndpointNamed {
+    fn output_ceiling(&self) -> Option<u32> {
+        self.inner.output_ceiling()
+    }
+
     async fn generate(
         &self,
         req: crate::llm::LlmRequest,
@@ -152,13 +155,13 @@ impl LlmClient for EndpointNamed {
     }
 }
 
-fn build_bare_client(
+async fn build_bare_client(
     entry: &ModelEntry,
     profile: &Profile,
     mur_home: &Path,
 ) -> anyhow::Result<Arc<dyn LlmClient>> {
     let secret_value: Option<secrecy::SecretString> = match &entry.secret {
-        Some(s) => match s.resolve_blocking() {
+        Some(s) => match s.resolve_cached().await {
             Ok(v) => Some(v),
             Err(e) => {
                 warn!(error = %e, "secret resolution failed; falling back to echo");
@@ -243,11 +246,12 @@ fn build_bare_client(
                     .with_cache_ttl(cache_ttl),
                 ))
             } else {
-                block_on(AnthropicClient::from_agent_credentials_with_http(
+                AnthropicClient::from_agent_credentials_with_http(
                     &profile.inner.name,
                     entry.model.clone(),
                     guarded_http,
-                ))
+                )
+                .await
                 .map(|c| Arc::new(c.with_cache_ttl(cache_ttl)) as Arc<dyn LlmClient>)
                 .map_err(anyhow::Error::from)
             }
@@ -283,11 +287,12 @@ fn build_bare_client(
                     guarded_http,
                 )))
             } else {
-                block_on(OpenAiClient::from_agent_credentials_with_http(
+                OpenAiClient::from_agent_credentials_with_http(
                     &profile.inner.name,
                     entry.model.clone(),
                     guarded_http,
-                ))
+                )
+                .await
                 .map(|c| Arc::new(c) as Arc<dyn LlmClient>)
                 .map_err(anyhow::Error::from)
             }
@@ -320,23 +325,6 @@ fn agent_attribution_headers(agent: &str) -> reqwest::header::HeaderMap {
     h
 }
 
-/// Block the current thread on a future from a synchronous context — needed
-/// because `ClientFactory` (the fallback chain's per-candidate builder type)
-/// is synchronous but credential resolution here is async. Mirrors
-/// `SecretRef::resolve_blocking`'s pattern: `block_in_place` under the
-/// current runtime handle (this crate's `#[tokio::main]` is multi-thread, see
-/// `main.rs`), else a scratch current-thread runtime.
-fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
-        Err(_) => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build scratch runtime")
-            .block_on(fut),
-    }
-}
-
 #[cfg(test)]
 mod local_openai_endpoint_tests {
     use super::*;
@@ -358,8 +346,8 @@ mod local_openai_endpoint_tests {
     /// keychain/`OPENAI_API_KEY` chain and failed with "OPENAI_API_KEY not
     /// set" — demanding a credential from a server that does not authenticate,
     /// and one the user cannot obtain.
-    #[test]
-    fn a_keyless_local_server_builds_without_any_credential() {
+    #[tokio::test]
+    async fn a_keyless_local_server_builds_without_any_credential() {
         let entry = ModelEntry {
             provider: "openai".into(),
             model: "Qwen3.5-4B-MLX-4bit".into(),
@@ -367,7 +355,7 @@ mod local_openai_endpoint_tests {
             secret: None,
             ..Default::default()
         };
-        let built = build_bare_client(&entry, &profile(), std::path::Path::new("/tmp"));
+        let built = build_bare_client(&entry, &profile(), std::path::Path::new("/tmp")).await;
         assert!(
             built.is_ok(),
             "keyless loopback entry must build: {:?}",
@@ -602,6 +590,7 @@ mod ambient_proxy_tests {
         let _env =
             mur_common::test_env::EnvGuard::set([("HTTP_PROXY", format!("http://{proxy_addr}"))]);
         let client = build_bare_client(&entry, &profile, std::path::Path::new("/tmp"))
+            .await
             .expect("keyless loopback entry builds");
         let _ = client
             .generate(crate::llm::LlmRequest {
@@ -631,3 +620,7 @@ mod agent_attribution_tests;
 #[cfg(test)]
 #[path = "client_builder_cache_ttl_tests.rs"]
 mod cache_ttl_tests;
+
+#[cfg(test)]
+#[path = "client_builder_worker_tests.rs"]
+mod worker_tests;

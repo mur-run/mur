@@ -155,6 +155,15 @@ fn hot_entry_is_applied_and_idempotent() {
 }
 
 #[test]
+fn compress_exempt_tools_edit_is_hot() {
+    let mut n = entry("a");
+    n.compress_exempt_tools = vec!["fetch".into()];
+    let d = diff(vec![entry("a")], vec![n]);
+    assert!(d.cold.is_empty(), "{d:?}");
+    assert!(!d.hot.is_empty(), "{d:?}");
+}
+
+#[test]
 fn interpreter_entry_args_change_is_cold() {
     let npx = |args: &[&str]| McpServerEntry {
         name: "a".into(),

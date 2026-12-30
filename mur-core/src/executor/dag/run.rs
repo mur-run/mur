@@ -151,6 +151,9 @@ pub async fn execute_dag(
         None
     };
 
+    // `mur job stop` halts the run from here on (#3313).
+    let opts = &with_job_stop(opts, recorded, &record_dir);
+
     // Live step progress (spec §4): while a run is recorded, mirror every
     // `StepEvent` into the record's `steps` through an internal observer, so
     // `mur job status` / `mur_job_status` can answer "what is it doing now?"
@@ -670,6 +673,9 @@ pub async fn execute_dag(
             Some(HaltReason::Limit(why)) => {
                 eprintln!("\n⏹ Run {why} — no further steps started.")
             }
+            Some(HaltReason::JobStop) => {
+                eprintln!("\n⏹ Run stopped by `mur job stop` — no further steps started.")
+            }
             Some(HaltReason::Cancel) => {
                 eprintln!("\n⏹ Run canceled by `mur fleet cancel` — no further steps started.")
             }
@@ -777,6 +783,9 @@ pub(super) async fn finalize_run(
     let _ = crate::run_status::store::update_dir(record_dir, |record| {
         record.state = match outcome {
             RunOutcome::Failed => crate::run_status::State::Failed,
+            // `mur job stop` already settled it (#3313). Only a failure outranks
+            // that: a member that refused the cancel may still be running.
+            _ if record.state == crate::run_status::State::Stopped => record.state,
             RunOutcome::Blocked => crate::run_status::State::Blocked,
             RunOutcome::Done => crate::run_status::State::Done,
             RunOutcome::Stopped => crate::run_status::State::Stopped,

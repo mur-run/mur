@@ -6,6 +6,7 @@ import {
   ordinalLabel,
   relativeTime,
   stateBadge,
+  stateLabel,
 } from "../../work/format";
 import { isActivityChannel } from "./useChannels";
 import { useT } from "../../i18n";
@@ -53,7 +54,7 @@ export function RecentActivity({ agents, channels, nowMs, onOpen }: Props) {
                 {ch.goal.trim() || ch.preview || ch.agents.join(", ")}
               </span>
               <span className={`work-badge work-badge--${stateBadge(ch.state)}`}>
-                {ch.state}
+                {stateLabel(ch.state, t)}
               </span>
               <span className="home-recent-row__meta">
                 {relativeTime(ch.updated_at, nowMs)}

@@ -37,6 +37,10 @@ impl KeyedLlmClient {
 
 #[async_trait]
 impl LlmClient for KeyedLlmClient {
+    fn output_ceiling(&self) -> Option<u32> {
+        self.inner.output_ceiling()
+    }
+
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.stamp(self.inner.generate(req).await)
     }

@@ -155,6 +155,7 @@ mod tests {
     fn render_server_line_broad_audited_with_authorization() {
         let server = McpServerEntry {
             name: "browser".to_string(),
+            compress_exempt_tools: Vec::new(),
             command: "firefox".to_string(),
             args: vec!["--mcp".to_string()],
             binary_sha256: None,
@@ -190,6 +191,7 @@ mod tests {
     fn render_server_line_broad_audited_without_authorization_fallback() {
         let server = McpServerEntry {
             name: "browser".to_string(),
+            compress_exempt_tools: Vec::new(),
             command: "firefox".to_string(),
             args: vec![],
             binary_sha256: None,
@@ -222,6 +224,7 @@ mod tests {
     fn render_server_line_restricted_no_warning() {
         let server = McpServerEntry {
             name: "api".to_string(),
+            compress_exempt_tools: Vec::new(),
             command: "mcp-api".to_string(),
             args: vec![],
             binary_sha256: None,
@@ -254,6 +257,7 @@ mod tests {
     fn render_server_line_no_network_no_warning() {
         let server = McpServerEntry {
             name: "local".to_string(),
+            compress_exempt_tools: Vec::new(),
             command: "local-mcp".to_string(),
             args: vec![],
             binary_sha256: None,

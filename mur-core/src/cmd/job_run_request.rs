@@ -58,6 +58,7 @@ pub async fn run(mur_home: &Path, path: &Path) -> Result<()> {
             // Nobody is blocked on this process, and the agent already holds
             // the handle: wait for the human instead of failing the run.
             unanswered: Unanswered::Wait,
+            deadline: d.deadline_secs.map(std::time::Duration::from_secs),
         },
     )
     .await

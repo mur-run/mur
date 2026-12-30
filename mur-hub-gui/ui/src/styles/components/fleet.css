@@ -92,14 +92,14 @@
   height: 16px;
   padding: 0 4px;
   border-radius: 8px;
-  background: var(--color-brand, #6366f1);
+  background: var(--color-brand-fill);
   color: #fff;
   font-size: 10px;
   font-weight: 700;
 }
 
 .fleet-section--jobs {
-  background: var(--bg-card, rgba(255,255,255,0.03));
+  background: var(--surface-secondary);
   border: 1px solid var(--border-line);
   border-radius: var(--radius-md, 8px);
   padding: 12px 14px;
@@ -129,7 +129,7 @@
   gap: 8px;
   padding: 5px 8px;
   border-radius: 6px;
-  background: var(--bg-card, rgba(255,255,255,0.04));
+  background: var(--surface-secondary);
 }
 
 .fleet-member__avatar {
@@ -161,12 +161,13 @@
   transition: opacity 0.1s, color 0.1s;
 }
 
-.fleet-member:hover .fleet-member__remove {
+.fleet-member:hover .fleet-member__remove,
+.fleet-member__remove:focus-visible {
   opacity: 1;
 }
 
 .fleet-member__remove:hover {
-  color: var(--color-error, #ef4444);
+  color: var(--text-danger);
 }
 
 .fleet-add-member {
@@ -196,10 +197,10 @@
   list-style: none;
   margin: 0;
   padding: 4px 0;
-  background: var(--bg-popover, #1e1e2e);
+  background: var(--surface-card);
   border: 1px solid var(--border-line);
   border-radius: var(--radius-md, 8px);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+  box-shadow: var(--shadow-pop);
   max-height: 180px;
   overflow-y: auto;
 }
@@ -242,7 +243,7 @@
   gap: 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--bg-card, rgba(255,255,255,0.04));
+  background: var(--surface-secondary);
   font-size: 12px;
 }
 
@@ -270,11 +271,11 @@
   flex: none;
 }
 
-.fleet-job__status--queued   { background: rgba(107,114,128,0.2); color: var(--text-secondary); }
-.fleet-job__status--running  { background: rgba(34,197,94,0.2);   color: #16a34a; }
-.fleet-job__status--done     { background: rgba(99,102,241,0.15); color: var(--color-brand, #6366f1); }
-.fleet-job__status--failed   { background: rgba(239,68,68,0.15);  color: #ef4444; }
-.fleet-job__status--canceled { background: rgba(107,114,128,0.15); color: var(--text-tertiary); }
+.fleet-job__status--queued   { background: var(--tint-neutral);     color: var(--text-secondary); }
+.fleet-job__status--running  { background: var(--tint-success);     color: var(--text-success); }
+.fleet-job__status--done     { background: var(--color-brand-soft); color: var(--color-brand-strong); }
+.fleet-job__status--failed   { background: var(--tint-danger);      color: var(--text-danger); }
+.fleet-job__status--canceled { background: var(--tint-neutral);     color: var(--text-secondary); }
 
 .fleet-job__ts {
   font-size: 10px;
@@ -294,7 +295,7 @@
 }
 
 .fleet-job__cancel:hover:not(:disabled) {
-  color: var(--danger, #d64545);
+  color: var(--text-danger);
 }
 
 .fleet-job__cancel:disabled {
@@ -307,7 +308,7 @@
   font-size: 11px;
   background: transparent;
   border: none;
-  color: var(--color-brand, #6366f1);
+  color: var(--color-brand-strong);
   cursor: pointer;
   padding: 0;
 }
@@ -328,7 +329,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--color-error, #ef4444);
+  color: var(--text-danger);
   margin-bottom: 10px;
 }
 
@@ -359,7 +360,7 @@
   gap: 8px;
   padding: 8px 10px;
   border-radius: var(--radius-md, 8px);
-  background: var(--bg-card, rgba(255,255,255,0.03));
+  background: var(--surface-secondary);
   cursor: pointer;
   font-size: 12px;
 }
@@ -386,8 +387,8 @@
   margin-bottom: 6px;
 }
 
-.fleet-create__track input { flex: 1; font-size: 12px; padding: 6px 8px; }
-.fleet-create__track select { font-size: 12px; }
+/* Both controls are `.input` (width: 100%), so the row has to share itself out. */
+.fleet-create__track .input { flex: 1; width: auto; min-width: 0; font-size: 12px; padding: 6px 8px; }
 
 .fleet-create__prefilters {
   display: flex;
@@ -422,7 +423,7 @@
 
 .fleet-settings__warning {
   font-size: 11px;
-  color: #d97706;
+  color: var(--text-warning);
   margin: -4px 0 8px 118px;
 }
 
@@ -437,7 +438,7 @@
 .fleet-detail__mode-badge {
   font-size: 11px;
   color: var(--text-tertiary);
-  background: var(--bg-card, rgba(255,255,255,0.04));
+  background: var(--surface-secondary);
   padding: 2px 8px;
   border-radius: 10px;
 }
@@ -473,7 +474,7 @@
   background: var(--surface-secondary); font-size: var(--text-sm); white-space: nowrap;
 }
 .fleet-overview__member i { font-style: normal; color: var(--text-tertiary); font-size: var(--text-xs); }
-.fleet-overview__initial { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; background: var(--status-idle); color: #fff; font-size: 11px; font-weight: 600; }
+.fleet-overview__initial { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; background: var(--tint-neutral); color: var(--text-secondary); font-size: 11px; font-weight: 600; }
 .fleet-overview__add { padding: 5px 10px; border-radius: var(--radius-md); border: 1px dashed var(--border-line); background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--text-sm); cursor: pointer; }
 .fleet-overview__job { grid-template-columns: 80px 1fr auto; }
 
@@ -483,7 +484,7 @@
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
-  color: #d97706;
+  color: var(--text-warning);
   padding: 6px 12px;
 }
 
@@ -512,10 +513,7 @@
   min-width: 48px;
 }
 
-.limits-row--inherited .limits-row__value,
-.limits-row--inherited .limits-chip {
-  opacity: 0.55;
-}
+.limits-row--inherited .limits-row__value { font-weight: 400; color: var(--text-secondary); }
 
 .limits-row__note {
   font-size: 11px;
@@ -532,7 +530,7 @@
 .limits-chip {
   font-size: 11px;
   color: var(--text-tertiary);
-  background: var(--bg-card, rgba(255, 255, 255, 0.04));
+  background: var(--surface-secondary);
   padding: 2px 8px;
   border-radius: 10px;
 }
@@ -543,7 +541,7 @@
   justify-content: space-between;
   gap: 8px;
   font-size: 11px;
-  color: #d97706;
+  color: var(--text-warning);
   padding: 4px 0;
 }
 
@@ -558,15 +556,15 @@
 }
 
 .fleet-detail__bounded--ok {
-  color: #16a34a;
+  color: var(--text-success);
 }
 
 .fleet-detail__bounded--amber {
-  color: #d97706;
+  color: var(--text-warning);
 }
 
 .fleet-detail__bounded--off {
-  color: #ef4444;
+  color: var(--text-danger);
 }
 
 .fleet-detail__bounded-link {

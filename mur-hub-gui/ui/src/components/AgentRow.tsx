@@ -1,38 +1,36 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AgentEntry } from "../types";
-import { CATEGORY_COLORS } from "../utils";
+import type { AgentEntry, RuntimeState } from "../types";
+import { avatarPreset, familyOf } from "../utils";
 import { useT } from "../i18n";
-import type { TranslationKey } from "../i18n/types";
+import { PetFace } from "./PetFace";
+import { StatusDot, statusOf } from "./shell/Status";
 
 interface AgentRowProps {
   agent: AgentEntry;
+  /** The supervisor's state, the same source as the Agents list, so the menu
+   *  bar and the Hub never disagree about who is running. */
+  runtime: RuntimeState | undefined;
 }
 
-export function AgentRow({ agent }: AgentRowProps) {
+export function AgentRow({ agent, runtime }: AgentRowProps) {
   const { t } = useT();
-  const color = CATEGORY_COLORS[agent.category] ?? "#6B7280";
-  const initials = agent.display_name
-    .split(" ")
-    .slice(0, 2)
-    .map((w) => w[0]?.toUpperCase() ?? "")
-    .join("");
-
-  function handleClick() {
-    invoke("open_dashboard", { agentName: agent.name }).catch(console.error);
-  }
-
-  const statusMod = agent.status === "running" ? "run" : "idle";
-
+  const preset = avatarPreset(agent);
+  const kind = statusOf(runtime);
+  const subtitle = agent.role?.trim() || agent.model_id;
   return (
-    <button className="agent-row" onClick={handleClick}>
-      <div className="agent-row__avatar" style={{ background: color }}>
-        {initials}
-      </div>
-      <div className="agent-row__info">
+    <button
+      type="button"
+      className="agent-row"
+      onClick={() => invoke("open_dashboard", { agentName: agent.name }).catch(console.error)}
+    >
+      <span className="agent-row__avatar">
+        <PetFace presetId={preset} family={familyOf(preset)} expression="idle" size={28} animate={false} />
+      </span>
+      <span className="agent-row__info">
         <span className="agent-row__name">{agent.display_name}</span>
-        <span className="agent-row__category">{t(`category.${agent.category}` as TranslationKey)}</span>
-      </div>
-      <span className={`agent-row__status agent-row__status--${statusMod}`} />
+        <span className="agent-row__category" title={subtitle}>{subtitle}</span>
+      </span>
+      <StatusDot kind={kind} title={t(`status.${kind}`)} />
     </button>
   );
 }

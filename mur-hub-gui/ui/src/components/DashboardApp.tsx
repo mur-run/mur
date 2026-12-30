@@ -32,6 +32,7 @@ import { isEditingTarget, isOpenInWindowShortcut, openDetailWindow } from "./det
 import type { FleetSummary } from "./fleet/types";
 import { CommandPalette, isPaletteShortcut } from "./shell/CommandPalette";
 import type { PaletteItem } from "./shell/palette";
+import { modalOpen } from "./useModalFocus";
 import { AgentsPage } from "./agents/AgentsPage";
 import { SkillsPage } from "./library/SkillsPage";
 import { McpPage } from "./library/McpPage";
@@ -342,7 +343,7 @@ export function DashboardApp() {
     function onKey(e: KeyboardEvent) {
       if (isPaletteShortcut(e)) {
         e.preventDefault();
-        setPaletteOpen(true);
+        if (!modalOpen()) setPaletteOpen(true);
       } else if (isOpenInWindowShortcut(e)) {
         if (isEditingTarget(document.activeElement)) return;
         if (page === "agents" && selectedAgent) {

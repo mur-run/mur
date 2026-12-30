@@ -205,10 +205,10 @@ export function SkillRegistryModal({ agentName, onClose, onSaved }: Props) {
                             <span className="badge badge--ok">{t("skillreg.signedBadge")}</span>
                           )}
                         </div>
-                        <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--text-muted, #888)" }}>
+                        <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--text-tertiary)" }}>
                           {r.description}
                         </p>
-                        <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--text-muted, #888)" }}>
+                        <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--text-tertiary)" }}>
                           {r.publisher}
                         </p>
                       </li>
