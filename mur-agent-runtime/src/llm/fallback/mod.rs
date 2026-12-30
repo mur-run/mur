@@ -430,6 +430,15 @@ impl LlmClient for FallbackLlmClient {
         &self.primary_name
     }
 
+    /// The primary's. A fallback model may have another one, but which model
+    /// answers is only known afterwards.
+    fn output_ceiling(&self) -> Option<u32> {
+        let home = mur_common::home::mur_home_or_err().ok()?;
+        let registry = load_registry()?;
+        let entry = registry.models.get(&self.primary_name)?;
+        crate::llm::max_tokens::output_ceiling(entry, &home)
+    }
+
     /// The reason this impl exists (#1298): without it the trait's default
     /// `generate_stream` ran `generate` and emitted the whole answer as one
     /// delta, so every agent with a fallback chain — which, with a global

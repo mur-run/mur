@@ -312,6 +312,18 @@ impl ModelEntry {
         out
     }
 
+    /// [`Self::vendor_candidates`] for a models.dev lookup. `claude` and
+    /// `codex` name a login, not a vendor, so the vendor behind them is added.
+    pub fn catalog_vendors(&self) -> Vec<String> {
+        let mut out = self.vendor_candidates();
+        match self.provider.as_str() {
+            "claude" => out.push("anthropic".into()),
+            "codex" => out.push("openai".into()),
+            _ => {}
+        }
+        out
+    }
+
     /// Whether this entry carries any rate at all.
     pub fn is_priced(&self) -> bool {
         let (input, output) = self.effective_costs();

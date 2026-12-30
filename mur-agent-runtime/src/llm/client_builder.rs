@@ -60,7 +60,7 @@ pub(crate) fn build_client_from_entry(
     let client = build_bare_client(entry, profile, mur_home)?;
     // Here, not in `build_bare_client`: fallback candidates are built through
     // this function too, so each one carries its own model's ceiling.
-    let client = crate::llm::max_tokens::with_default_max_tokens(client, entry.max_tokens);
+    let client = crate::llm::max_tokens::with_output_ceiling(client, entry, mur_home);
     Ok(Arc::new(EndpointNamed {
         inner: client,
         context: endpoint_context(entry),
@@ -126,6 +126,10 @@ impl EndpointNamed {
 
 #[async_trait::async_trait]
 impl LlmClient for EndpointNamed {
+    fn output_ceiling(&self) -> Option<u32> {
+        self.inner.output_ceiling()
+    }
+
     async fn generate(
         &self,
         req: crate::llm::LlmRequest,

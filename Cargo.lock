@@ -6741,6 +6741,7 @@ dependencies = [
  "mur-git-broker",
  "mur-gui-core",
  "mur-mcp-proto",
+ "mur-model-catalog",
  "mur-open-items",
  "mur-pty",
  "mur-ssh-request",
