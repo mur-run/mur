@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../../i18n";
 import type { InboxItem } from "./inbox";
@@ -10,6 +10,7 @@ import type {
 } from "./useInbox";
 import { InboxIcon } from "./InboxIcon";
 import { isHighRisk, riskLabel } from "./risk";
+import { useSwapGuard } from "../useSwapGuard";
 import { SshInboxCard } from "../ssh/SshInboxCard";
 import { BrowserInboxCard } from "../browser/BrowserInboxCard";
 import type { PendingView as BrowserPendingView } from "../browser/browserApi";
@@ -34,11 +35,15 @@ interface Props {
  */
 export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
   const { t } = useT();
+  const { moved, onClickCapture } = useSwapGuard();
+  // An answered card leaves the list, and the next one takes its place.
+  const order = items.map((it) => `${it.kind}:${it.id}`).join("\n");
+  useLayoutEffect(moved, [moved, order]);
 
   if (items.length === 0) return null;
 
   return (
-    <section className="home-section home-needs-you">
+    <section className="home-section home-needs-you" onClickCapture={onClickCapture}>
       <h2 className="home-section__title">{t("home.needsYou")}</h2>
       <div className="home-cards">
         {items.map((it) => {

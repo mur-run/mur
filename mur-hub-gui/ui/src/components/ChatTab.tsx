@@ -12,6 +12,7 @@ import { HitlCard } from "./HitlCard";
 import { Markdown } from "./Markdown";
 import type { AgentDetail, HitlBatchPayload, HitlRequest, PermissionsView } from "../types";
 import { expandBatch, groupBatches } from "./hitlModel";
+import { useChatApprovals } from "./useChatApprovals";
 import { ProposalChip } from "./ProposalChip";
 import { chipReducer, NO_CHIP, PROPOSAL_EVENT, type ProposalChipPayload } from "./proposalChipModel";
 
@@ -211,11 +212,6 @@ export function channelEventsToMessages(events: ChannelEvent[]): ChatMsg[] {
   return out;
 }
 
-/** Whether a batch on screen still has a card without an answer. */
-function stillWaiting(batch: Element | null): boolean {
-  return !!batch?.isConnected && batch.querySelector(".hitl-card:not(.hitl-card--resolved)") !== null;
-}
-
 interface Props {
   agentName: string;
   displayName: string;
@@ -275,10 +271,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
   // Mirrors `busy` so the `channel-updated` listener can read the live in-flight
   // state without re-subscribing (a stale closure would skip the guard).
   const busyRef = useRef(false);
-  const endRef = useRef<HTMLDivElement>(null);
-  // The approval batch the log was last moved to.
-  const shownBatchRef = useRef<Element | null>(null);
   const thinkRef = useRef<HTMLDivElement>(null);
+  const approvals = useChatApprovals(agentName, hitlRequests, { messages, busy, streaming });
 
   // Keep the busy mirror in sync for the channel-updated listener's guard.
   useEffect(() => {
@@ -372,21 +366,6 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
     };
   }, [agentName]);
 
-  // Keep the latest content in view, but never move an approval being read.
-  useEffect(() => {
-    if (!stillWaiting(shownBatchRef.current)) endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, busy, streaming]);
-
-  // An approval has a countdown, so it must not land off-screen. Show it from its
-  // top: a long command must be read from the start. Answering does not move the
-  // log: that would put the next card's Allow under a double click.
-  useEffect(() => {
-    if (stillWaiting(shownBatchRef.current)) return;
-    const newest = hitlRequests.length > 0 ? (endRef.current?.previousElementSibling ?? null) : null;
-    shownBatchRef.current = newest;
-    newest?.scrollIntoView({ block: "start" });
-  }, [hitlRequests]);
-
   async function send() {
     const text = input.trim();
     if (!text || busy) return;
@@ -394,7 +373,7 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
     // Sending moves the conversation on; the old proposal no longer applies, and
     // an approval left open by a stopped turn must not hold the log.
     chipDispatch({ type: "dismiss" });
-    shownBatchRef.current = null;
+    approvals.release();
     setMessages((m) => [...m, { role: "user", text }]);
     setBusy(true);
     streamingRef.current = "";
@@ -435,6 +414,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
       thinkingRef.current = "";
       currentTaskIdRef.current = null;
       setBusy(false);
+      // Nor may what a finished turn left open.
+      approvals.release();
     }
   }
 
@@ -490,7 +471,7 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
 
   return (
     <div className="chat">
-      <div className="chat__log">
+      <div className="chat__log" onClickCapture={approvals.onClickCapture}>
         {idle && (
           <div className="chat__empty-wrap">
             <p className="chat__empty">{t("chat.empty", { name: displayName })}</p>
@@ -544,18 +525,18 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
           </div>
         )}
         {groupBatches(hitlRequests).map((group) => (
-          <div key={group[0].hitl_id} className="hitl-batch">
+          <div key={group[0].hitl_id} ref={approvals.batchRef(group[0].hitl_id)} className="hitl-batch">
             {group.length > 1 && (
               <div className="hitl-batch__title">{t("hitl.batchTitle", { n: group.length })}</div>
             )}
             {group.map((req) => (
               // A chat is only open against a running agent, so a profile write
               // made from here always needs the restart to land.
-              <HitlCard key={req.hitl_id} request={req} perms={perms} isRunning={true} />
+              <HitlCard key={req.hitl_id} request={req} perms={perms} isRunning={true} {...approvals.cardProps(req)} />
             ))}
           </div>
         ))}
-        <div ref={endRef} />
+        <div ref={approvals.endRef} />
       </div>
       {aboveCompose}
       <ProposalChip key={chipSeq} agentName={agentName} state={chip} dispatch={chipDispatch} />
