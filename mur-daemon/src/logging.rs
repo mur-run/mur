@@ -5,8 +5,9 @@
 //! in while the process stays up (#3282).
 
 /// Default log filter when `RUST_LOG` is unset: warnings from everything, plus the daemon's own
-/// `info` lines (`fleet_tick: auto-running loop`). The bin's tracing target is `murmurd`.
-const DEFAULT_LOG_FILTER: &str = "warn,murmurd=info,lance=warn,lancedb=warn";
+/// `info` lines. The daemon logs under two targets: `murmurd` for the bin (`fleet_tick:
+/// auto-running loop`) and `mur_daemon` for the library (`fleet dispatched by daemon`).
+const DEFAULT_LOG_FILTER: &str = "warn,murmurd=info,mur_daemon=info,lance=warn,lancedb=warn";
 
 /// Route `tracing` output to stderr, which the launcher points at `murmurd.log`. Without a
 /// subscriber every `tracing::*` call in the daemon is a silent no-op, so a failed `fleet_tick`
@@ -28,6 +29,20 @@ pub fn init() {
 mod tests {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio, exit};
+
+    #[test]
+    fn default_filter_keeps_info_from_both_daemon_crates_only() {
+        use tracing::Level;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(super::DEFAULT_LOG_FILTER)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "murmurd::fleet_tick", Level::INFO));
+            assert!(tracing::enabled!(target: "mur_daemon::fleet_dispatch", Level::INFO));
+            assert!(!tracing::enabled!(target: "lancedb::table", Level::INFO));
+        });
+    }
 
     const CHILD_ENV: &str = "MUR_TEST_LOG_WRITE_FAILURE_CHILD";
     const EXIT_TASK_DIED: i32 = 3;
