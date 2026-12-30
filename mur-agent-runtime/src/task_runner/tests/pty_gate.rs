@@ -163,10 +163,12 @@ impl Gate {
             input: serde_json::json!({ "command": cmd }),
         };
         let runner = self.runner.clone();
-        let gate = tokio::spawn(async move {
+        let mut gate = tokio::spawn(async move {
             let (out, _) = runner.gate_response("t", std::slice::from_ref(&call)).await;
             out.get("c").map(|d| d.allow)
         });
+        // Wait for the gate itself, not a clock: it cannot finish while a
+        // question is open, and a slow disk must not read as "did not ask".
         let answered = tokio::select! {
             Some(n) = self.asked.recv() => {
                 let why = &n["params"]["calls"][0]["prompt"];
@@ -185,12 +187,12 @@ impl Gate {
                 });
                 Some(n["params"]["risk"].as_str().unwrap_or("none").to_string())
             }
-            () = tokio::time::sleep(Duration::from_millis(300)) => None,
+            done = &mut gate => {
+                done.unwrap();
+                return None;
+            }
         };
-        let decided = gate.await.unwrap();
-        if answered.is_some() {
-            assert_eq!(decided, Some(allow), "{cmd}");
-        }
+        assert_eq!(gate.await.unwrap(), Some(allow), "{cmd}");
         answered
     }
 
