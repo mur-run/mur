@@ -126,6 +126,29 @@ models:
     assert!(r.is_err(), "should reject unknown scheme");
 }
 
+/// A key pasted in place of a ref: the error is logged and shown to agents.
+#[test]
+fn a_malformed_secret_is_located_but_not_quoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.yaml");
+    for secret in ["sk-hunter2", "hunter2:tail", "keychain:hunter2"] {
+        let yaml = format!(
+            "schema_version: 1\nmodels:\n  bad:\n    provider: x\n    model: y\n    secret: \"{secret}\"\n"
+        );
+        std::fs::write(&path, yaml).unwrap();
+        let e = ModelRegistry::load_from(&path).unwrap_err();
+        for text in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("models.bad") && text.contains("line "),
+            "{text}"
+        );
+        assert!(text.contains("invalid SecretRef syntax"), "{text}");
+    }
+}
+
 #[test]
 fn test_registry_roundtrip_with_roles() {
     let yaml = r#"

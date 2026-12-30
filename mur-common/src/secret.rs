@@ -190,7 +190,14 @@ impl Serialize for SecretRef {
 impl<'de> Deserialize<'de> for SecretRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        // Not the error itself: it quotes `s`, which may be a key pasted in
+        // place of a ref, and this text reaches logs and conversations.
+        s.parse().map_err(|e: SecretError| {
+            serde::de::Error::custom(format!(
+                "{} (expected `env:`, `keychain:`, `file:` or `cmd:`)",
+                e.log_reason()
+            ))
+        })
     }
 }
 
