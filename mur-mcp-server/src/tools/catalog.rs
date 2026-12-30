@@ -174,7 +174,7 @@ pub(super) fn base_tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_explain".into(),
-            description: "Capture the current VLC frame and explain what is on screen using the local multimodal model (offline, private). Optionally pass a specific question.".into(),
+            description: "Capture the current VLC frame and explain what is on screen using the local multimodal model. The picture stays on this machine. Optionally pass a specific question.".into(),
             input_schema: ToolInputSchema {
                 schema_type: "object".into(),
                 properties: Some(BTreeMap::from([

@@ -166,19 +166,11 @@ const UNKNOWN_LOCAL_WINDOW_TOKENS: u64 = 32_000;
 /// no recorded window stays unknown (the configured gate applies as is); a
 /// local one is assumed small, because one full-size output could fill it.
 fn gate_window(entry: &mur_common::model::ModelEntry) -> Option<u64> {
-    entry
-        .context_window
-        .or_else(|| runs_on_this_machine(entry).then_some(UNKNOWN_LOCAL_WINDOW_TOKENS))
-}
-
-/// `provider` alone cannot answer this: it is the wire protocol, so an MLX or
-/// LM Studio server is recorded as `provider: openai` and only `billing` or
-/// `vendor` says it is local. `tier` is not consulted — it is a routing choice,
-/// and a small hosted model may be routed as `local`.
-fn runs_on_this_machine(entry: &mur_common::model::ModelEntry) -> bool {
-    use mur_common::model::{BillingMode, provider_is_local};
-    entry.billing_or_inferred() == BillingMode::Local
-        || entry.vendor.as_deref().is_some_and(provider_is_local)
+    entry.context_window.or_else(|| {
+        entry
+            .runs_on_this_machine()
+            .then_some(UNKNOWN_LOCAL_WINDOW_TOKENS)
+    })
 }
 
 /// Build the `HookChain` for `profile`.
