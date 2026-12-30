@@ -8,6 +8,10 @@ import { useSwapGuard } from "./useSwapGuard";
 /** How often open cards are checked for an answer given somewhere else. */
 const ELSEWHERE_CHECK_MS = 1000;
 
+/** How often the look after the last card closed is tried before giving up: a
+ *  brief failure must not hide an answer, but an agent that is gone stays gone. */
+const LAST_LOOK_TRIES = 10;
+
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
 
 interface HitlAnswer {
@@ -48,6 +52,7 @@ export function useChatApprovals(
     wasOpen.current = open;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
+    let triesLeft = LAST_LOOK_TRIES;
     // One at a time: calls to an agent that does not respond must not pile up.
     const next = () => {
       if (live) timer = setTimeout(check, ELSEWHERE_CHECK_MS);
@@ -56,6 +61,7 @@ export function useChatApprovals(
       invoke<HitlAnswer[]>("agent_hitl_answers", { name: agentName })
         .then((answers) => {
           if (!live) return;
+          triesLeft = 0;
           // An answer never changes, so without a new one nothing is drawn again.
           setElsewhere((known) =>
             answers.every((a) => known.has(a.hitl_id)) ? known : new Map(answers.map((a) => [a.hitl_id, a.allow])),
@@ -64,7 +70,8 @@ export function useChatApprovals(
         // An agent that cannot be asked says nothing about any card.
         .catch(() => {})
         .finally(() => {
-          if (open) next();
+          triesLeft -= 1;
+          if (open || triesLeft > 0) next();
         });
     };
     if (open) next();
@@ -119,6 +126,27 @@ export function useChatApprovals(
     }
   }, [heldId, moved, rest, requests, messages, busy, streaming]);
 
+  /** A card grew or shrank by itself. Keep the held card where it is if that is
+   *  below; any other card further down has moved under the pointer. */
+  const resized = useCallback((hitlId: string) => {
+    const log = logRef.current;
+    const card = cards.current.get(hitlId);
+    if (!log || !card) return;
+    const below = (a: Element, b: Element) => !!(b.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const held = cards.current.get(shownRef.current ?? "");
+    let steady = false;
+    if (held && below(held, card) && restRef.current !== null) {
+      log.scrollTop += place(held, log).top - restRef.current;
+      // The log may be unable to scroll that far.
+      steady = Math.abs(place(held, log).top - restRef.current) < 1;
+    }
+    for (const el of cards.current.values()) {
+      if (!below(el, card)) continue;
+      if (steady && held && (el === held || below(el, held))) continue;
+      moved(el);
+    }
+  }, [moved]);
+
   const latest = useRef({ chat, requests });
   latest.current = { chat, requests };
   /** The conversation `of` moved on: a new message, or its turn is over. */
@@ -144,6 +172,7 @@ export function useChatApprovals(
       answeredElsewhere: elsewhere.get(req.hitl_id),
       othersWaiting: requests.some((r) => r.hitl_id !== req.hitl_id && waits(r)),
       onSettled: settle,
+      onResized: resized,
     }),
   };
 }
