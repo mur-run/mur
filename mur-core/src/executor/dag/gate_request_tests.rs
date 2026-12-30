@@ -43,8 +43,8 @@ async fn run(proc: &Procedure, opts: DagExecOptions<'_>) -> (PipelineOutput, Vec
     (out, asked)
 }
 
-/// `{{input}}` with nothing piped in becomes `''`, so the template
-/// `rm -rf {{input}}/{{dir}}` deletes from `/`. The person must see that.
+/// `{{input}}` with nothing piped in becomes an empty quoted string, so the
+/// template `rm -rf {{input}}/{{dir}}` deletes from `/`. The person must see that.
 #[tokio::test]
 async fn the_request_carries_the_command_as_it_will_run() {
     let opts = DagExecOptions {
@@ -54,7 +54,10 @@ async fn the_request_carries_the_command_as_it_will_run() {
     };
     let (_, asked) = run(&gated(Some("rm -rf {{input}}/{{dir}}"), None), opts).await;
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].tool_input["command"], "rm -rf ''/data");
+    // Nothing is quoted as `''` in a Unix shell (Git Bash too) and `""` in cmd.
+    let command = &asked[0].tool_input["command"];
+    let filled_in = ["rm -rf ''/data", "rm -rf \"\"/data"];
+    assert!(filled_in.iter().any(|c| command == c), "{command}");
 }
 
 /// The pin was checked again under the shell's tool name, whatever the step
