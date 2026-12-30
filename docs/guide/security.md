@@ -120,6 +120,23 @@
   the `mur browser list` table in the chat, newest first. Keywords match a
   run's name, description, tags, domain, and step intents. Once the browser
   skill is attached, the `/browser` menu stops offering `--add`.
+- **Passwords stay out of recordings** — text typed into a password field is
+  saved as a `{{secret:…}}` placeholder, and test and automation recordings no
+  longer save page snapshots unless you pass `--snapshot-mode`. Replay refuses
+  a run that contains a placeholder; save the login with `mur browser auth` and
+  use `--profile` instead. Recordings made before 2.116.6 are not rewritten, so
+  delete any that captured a password.
+- **A recording with a gap is not replayed** — since 2.116.6, a test or
+  automation recording is marked incomplete, and replay and export refuse it,
+  when a step worked but cannot be saved (a drag, a file upload, going back,
+  switching tabs, a dialog, a double or right click) or when a step failed and
+  may already have changed the page, such as a click that placed an order and
+  then timed out. Look at the page before trying again, then record the run
+  again. A wrong target or a disabled button does not mark the run; an address
+  that cannot be opened does, even if it was only mistyped. Waits and
+  `browser_evaluate` scripts are not replayed: the agent gets a note when one
+  succeeds, and the run stays usable. Recordings made before 2.116.6 are not
+  checked and can still skip steps silently, so record important ones again.
 - **Edit an MCP server without restarting the agent** — changing an existing
   server's `args`, `timeout_secs`, or network `allow_hosts` / `deny_hosts` in
   `profile.yaml` (or rerunning `/browser live` with new hosts or a new
@@ -451,14 +468,27 @@
   or another conversation drops them. After you refuse an input or a destructive
   command, or its question expires, what you allowed before no longer covers any
   terminal: in that conversation every later `mur pty send` MUR can see asks until
-  you allow what was refused. For an input, that is the same input to the same
-  terminal. If the shell fills in part of it (`$(…)`), it is the same command,
-  which may type something else the second time. For a destructive command, a yes
-  MUR still remembers counts too. Stopping the turn while MUR asks counts as a
+  you allow what was refused, and the question names it. For an input, that is
+  the same input to the same terminal. If the shell fills in part of it (`$(…)`),
+  it is the same command, which may type something else the second time. For a
+  destructive command, a yes
+  MUR still remembers counts too. MUR also remembers a no to a destructive
+  command for 7 days and does not ask about that command again, so the question
+  then gives the `mur agent hitl <agent> forget <hash>` to run before you can
+  allow it. A request that a safety rule stopped, or that
+  MUR could not check because the safety check failed, counts as refused as well.
+  You are not asked about that request while this lasts. To end those questions,
+  start a new conversation, or allow the request once the rule or the check lets
+  it through. Stopping the turn while MUR asks counts as a
   refusal. An input the agent sent together with the refused one is not typed
-  either, unless you allowed that input itself. MUR forgets a refusal when the
-  agent restarts, which also closes its terminals. It can also lose one if the
-  connection fails during the first message of a chat in the Hub or in plain mode.
+  either, unless you allowed that input itself in the same question. After a
+  refused destructive command the same goes for a call that starts a shell,
+  Python, Node, Perl or Ruby in a way MUR recognises, but not for a script run
+  directly, such as `./x.sh`. MUR forgets a refusal when the agent restarts,
+  which also closes its terminals, and in a conversation left idle while more
+  than a thousand others hold a newer one.
+  These questions stop mistakes and commands MUR can read. They do not hold an
+  agent that hides what it types.
   Allowing further input means trusting the
   agent on that host as that user: MUR does not recognise `DROP TABLE`,
   `find -delete`, a script that deletes files, or a command split over several

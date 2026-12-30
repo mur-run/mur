@@ -436,6 +436,19 @@ until you rerun `setup`.
 
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 
+### Rendered pages and sources
+
+Pages that need JavaScript are rendered in Lightpanda first. If that returns an
+error or almost no text, the worker retries in the Chromium that
+`mur browser setup` installs (macOS and Linux). Workers set up before 2.116.6
+need `mur deep-research setup` once more to use it, and again after each
+Chromium upgrade. `mur deep-research doctor` says whether the fallback is
+installed and which workers may not run it.
+
+A report counts as finished only when every numbered citation has a URL in its
+source list. If a run ends without that, the saved report opens with a warning.
+The check is that a URL is there, not that it supports the claim.
+
 ### Search provider keys
 
 Research search works with no key at all (it scrapes DuckDuckGo's HTML

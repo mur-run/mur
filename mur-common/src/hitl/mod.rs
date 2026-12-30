@@ -279,6 +279,11 @@ pub struct HitlResponse {
 pub const HITL_LIST_METHOD: &str = "hitl/list";
 pub const HITL_FORGET_METHOD: &str = "hitl/forget";
 
+/// Leading characters of an action hash shown to a person: enough to be a
+/// unique prefix for `mur agent hitl <agent> forget` on any realistic number of
+/// decisions.
+pub const HASH_SHOWN: usize = 12;
+
 /// #2085: lists the approvals a running agent is waiting on right now, so a
 /// human can answer one from another terminal (`mur agent hitl pending`).
 pub const HITL_PENDING_METHOD: &str = "hitl/pending";

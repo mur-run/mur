@@ -27,7 +27,9 @@ pub(super) fn run_plain(
     use std::collections::HashMap;
     use std::io::Write as _;
     let out2 = RefCell::new(io::stdout());
-    let mut context: Option<String> = None;
+    // The turn the next message continues. Until there is one it names this
+    // chat, so what is refused in a turn that gets lost still counts.
+    let mut context = uuid::Uuid::now_v7().to_string();
     let cwd = std::env::current_dir().ok();
     let (pricing, book) = load_pricing(home, agent);
     // Registry key of the model that answered the previous turn, as
@@ -72,14 +74,7 @@ pub(super) fn run_plain(
         }
         let task_id = uuid::Uuid::now_v7().to_string();
         // Plain mode persists nothing to a channel, so it names none.
-        let params = build_params(
-            &text,
-            &task_id,
-            context.as_deref(),
-            None,
-            cwd.as_deref(),
-            None,
-        );
+        let params = build_params(&text, &task_id, Some(&context), None, cwd.as_deref(), None);
         let streamed = Cell::new(false);
         // Track step_id → name from Started events so Completed can print the name.
         let step_names: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
@@ -350,7 +345,7 @@ pub(super) fn run_plain(
                     let _ = writeln!(out2.borrow_mut(), "{line}");
                 }
                 out2.borrow_mut().flush()?;
-                context = tid;
+                context = tid.unwrap_or(context);
             }
             Err(cause) => {
                 // End a cut-off reply's line so the next one starts clean.
@@ -363,7 +358,7 @@ pub(super) fn run_plain(
                 unanswered += 1;
                 // As in the TUI (#2071). The runtime carries a refusal along
                 // this thread, and `session_allow` outlives the failed turn.
-                context = ended.or(context);
+                context = ended.unwrap_or(context);
             }
         }
     }

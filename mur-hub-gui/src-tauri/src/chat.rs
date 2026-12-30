@@ -158,8 +158,8 @@ pub async fn agent_chat_send(
         "message": { "role": "user", "parts": [{ "kind": "text", "text": text }] },
         "task_id": task_id,
     });
-    if let Some(tid) = context_task_id {
-        params["context"] = json!({ "task_id": tid });
+    if let Some(parent) = continued(context_task_id, hitl_channel.as_deref()) {
+        params["context"] = json!({ "task_id": parent });
     }
 
     let dialed = tokio::task::spawn_blocking(move || {
@@ -289,6 +289,13 @@ pub async fn agent_chat_send(
         usage,
         ended: None,
     })
+}
+
+/// What a turn continues: the turn before it, else its channel. A chat that was
+/// just opened or reloaded knows no earlier turn, and what a person refused in
+/// that channel must still count.
+fn continued(turn: Option<String>, channel: Option<&str>) -> Option<String> {
+    turn.or_else(|| channel.map(str::to_owned))
 }
 
 /// Route one `tool/approval_needed` batch: auto-allow it when every call is
@@ -567,6 +574,14 @@ mod tests {
                 thread: None
             }
         );
+    }
+
+    #[test]
+    fn a_turn_without_an_earlier_one_continues_its_channel() {
+        let turn = || Some("t1".to_owned());
+        assert_eq!(continued(turn(), Some("ch")), turn());
+        assert_eq!(continued(None, Some("ch")).as_deref(), Some("ch"));
+        assert_eq!(continued(None, None), None);
     }
 
     #[test]
