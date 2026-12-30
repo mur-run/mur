@@ -7,9 +7,11 @@ pub trait TokenCounter: Send + Sync {
     fn count(&self, text: &str) -> usize;
 }
 
-/// The cl100k tables, built on first use and shared by every counter in the
-/// process. Building them costs tens of milliseconds and about 30 MB, and
-/// callers make a counter per tool call.
+/// The cl100k tables, built on first use, shared by every counter in the
+/// process and kept until it exits. Building them costs tens of milliseconds
+/// and about 30 MB, and the compress hook makes a counter for each result it
+/// looks at. An error is kept too: the tables are compiled into the binary, so
+/// a second try would fail the same way.
 static CL100K: OnceLock<Result<CoreBPE, String>> = OnceLock::new();
 
 pub struct TiktokenCounter {
@@ -153,8 +155,8 @@ mod tests {
         assert!(c.count("hello world") >= 2);
     }
 
-    /// Every counter reads the same tables: rebuilding them per tool call was
-    /// the largest cost of the compress hook.
+    /// Every counter reads the same tables: rebuilding them for each result was
+    /// a large fixed cost of the compress hook.
     #[test]
     fn counters_share_one_set_of_tables() {
         let a = TiktokenCounter::new().expect("cl100k_base loads");
