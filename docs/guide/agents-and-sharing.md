@@ -166,6 +166,21 @@ OpenClaw, OpenCode, Amp, Codex, Aider, Windsurf, Zed, Junie, Trae, Cline, and
 Amazon Q. The compression tools (`mur_compress` / `mur_retrieve`) shrink large
 payloads 40–80%, reversibly — originals stay retrievable by hash.
 
+**Keeping a tool's output uncompressed.** Large tool output is offloaded and
+replaced by a note with a hash; an agent opens it with `mur_retrieve`. To get a
+tool's full output every time, exempt it in one of two places:
+
+```yaml
+# ~/.mur/compress.yaml: every surface, exact full tool name
+auto:
+  exempt_tools: ["mcp__research-gateway__fetch"]
+
+# the agent's profile.yaml: one MCP server, bare tool name, hot-reloaded
+mcp_servers:
+  - name: research-gateway
+    compress_exempt_tools: ["fetch"]
+```
+
 **Code navigation for agents.** `mur code-nav setup --agent <name>` gives an
 agent structural search with ast-grep; add `--with-serena --project <repo>` for
 LSP-backed symbol lookup (definitions, references, hover). Every binary and
