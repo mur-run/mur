@@ -35,6 +35,16 @@ fn each_model_gets_its_own_maximum() {
         ..entry("openai", "ds")
     };
     assert_eq!(tokens(&deepseek, none), Some(AUTO_CEILING));
+    // Refused without a named maximum: drop the value where the API allows it.
+    let refused = Learned {
+        refused: true,
+        ..none
+    };
+    assert_eq!(tokens(&deepseek, refused), None);
+    assert_eq!(
+        tokens(&entry("claude", "big"), refused),
+        Some(GUESSED_CEILING)
+    );
     // Left on the provider's own default, so nothing is sent.
     assert_eq!(tokens(&entry("codex", "gpt"), none), None);
     assert_eq!(tokens(&entry("ollama", "local"), none), None);
