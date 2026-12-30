@@ -15,6 +15,14 @@ Object.defineProperty(globalThis, "localStorage", {
   value: { getItem: () => "en", setItem: () => {}, removeItem: () => {}, clear: () => {}, key: () => null, length: 0 },
 });
 
+// jsdom has no layout: every card is 100 high.
+Object.defineProperty(HTMLElement.prototype, "offsetTop", {
+  get(this: HTMLElement) {
+    return [...this.parentElement!.children].indexOf(this) * 100;
+  },
+});
+
+let refresh: (ids: string[]) => void = () => {};
 const gate = (id: string): InboxItem => ({
   kind: "hitl", id: `wf:${id}`, ts: 0, title: id, subtitle: `run ${id}`, agent: "mur",
   payload: { channel_id: "wf", hitl_id: id, agent: "mur", summary: `run ${id}`, action: `run ${id}`, note: null, risk: "destructive", ts: "" },
@@ -22,6 +30,7 @@ const gate = (id: string): InboxItem => ({
 /** Home drops what was answered from the list, so the next card moves up. */
 function Home() {
   const [items, setItems] = useState([gate("g1"), gate("g2")]);
+  refresh = (ids) => setItems(ids.map(gate));
   return <NeedsYou items={items} onRefresh={() => setItems((l) => l.slice(1))} onDismiss={() => {}} onPeekAgent={() => {}} />;
 }
 
@@ -33,18 +42,43 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  invoke.mockClear();
   document.body.innerHTML = "";
   vi.useRealTimers();
 });
 
-it("a double click approves one card, not the one that takes its place", async () => {
-  const approveFirst = () => act(async () => document.querySelector<HTMLButtonElement>(".hitl-card__btn--allow")!.click());
-  const approved = () => invoke.mock.calls.filter(([c]) => c === "channel_hitl_respond").map(([, a]) => (a as { hitlId: string }).hitlId);
-  await act(async () => vi.advanceTimersByTime(1000));
+/** `detail` is 1 for a click and 0 for a key. */
+const approveFirst = (detail = 1) =>
+  act(async () => void document.querySelector(".hitl-card__btn--allow")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail })));
+const approved = () => invoke.mock.calls.filter(([c]) => c === "channel_hitl_respond").map(([, a]) => (a as { hitlId: string }).hitlId);
+
+it("a click approves one card, not the one that takes its place", async () => {
   await approveFirst();
   await approveFirst();
   expect(approved()).toEqual(["g1"]);
   await act(async () => vi.advanceTimersByTime(1000));
   await approveFirst();
   expect(approved()).toEqual(["g1", "g2"]);
+});
+
+it("a card added below does not hold back the buttons above it", async () => {
+  await act(async () => refresh(["g1", "g3", "g2"]));
+  await approveFirst();
+  expect(approved()).toEqual(["g1"]);
+});
+
+it("a card added on top holds back a click, but not a key", async () => {
+  await act(async () => refresh(["g0", "g1", "g2"]));
+  await approveFirst();
+  expect(approved()).toEqual([]);
+  await approveFirst(0);
+  expect(approved()).toEqual(["g0"]);
+});
+
+it("the first card to appear pushes the page down, so it holds back a click", async () => {
+  await act(async () => refresh([]));
+  await act(async () => vi.advanceTimersByTime(1000));
+  await act(async () => refresh(["g3"]));
+  await approveFirst();
+  expect(approved()).toEqual([]);
 });
