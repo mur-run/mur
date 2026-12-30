@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { HitlRequest, PermissionsView } from "../types";
 import { useT } from "../i18n";
@@ -18,9 +18,12 @@ interface Props {
   othersWaiting?: boolean;
   /** Called when this card no longer waits, however it ended. */
   onSettled?: (hitlId: string) => void;
+  /** Called before paint when a line or a form came or went, which moves the
+   *  cards below. */
+  onResized?: (hitlId: string) => void;
 }
 
-export function HitlCard({ request, perms, isRunning, answeredElsewhere, othersWaiting, onSettled }: Props) {
+export function HitlCard({ request, perms, isRunning, answeredElsewhere, othersWaiting, onSettled, onResized }: Props) {
   const { t } = useT();
   const shown = request.shown_text ?? "";
   // A name or path that had to be escaped above would look different on a
@@ -67,6 +70,15 @@ export function HitlCard({ request, perms, isRunning, answeredElsewhere, othersW
   useEffect(() => {
     if (responded) onSettled?.(request.hitl_id);
   }, [responded, onSettled, request.hitl_id]);
+
+  // Everything that changes the height of a card while others may wait.
+  const extras = JSON.stringify([ruleWritten, granted, error, showReasonInput, grant !== null]);
+  const drawnExtras = useRef(extras);
+  useLayoutEffect(() => {
+    if (drawnExtras.current === extras) return;
+    drawnExtras.current = extras;
+    onResized?.(request.hitl_id);
+  }, [extras, onResized, request.hitl_id]);
 
   // State, because a card that has shrunk stays so, whatever is asked later.
   const [compact, setCompact] = useState(false);

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::types::CompressError;
 use tiktoken_rs::{CoreBPE, ENDOFPROMPT, ENDOFTEXT, FIM_MIDDLE, FIM_PREFIX, FIM_SUFFIX};
 
@@ -5,15 +7,24 @@ pub trait TokenCounter: Send + Sync {
     fn count(&self, text: &str) -> usize;
 }
 
+/// The cl100k tables, built on first use, shared by every counter in the
+/// process and kept until it exits. Building them costs tens of milliseconds
+/// and about 30 MB, and the compress hook makes a counter for each result it
+/// looks at. An error is kept too: the tables are compiled into the binary, so
+/// a second try would fail the same way.
+static CL100K: OnceLock<Result<CoreBPE, String>> = OnceLock::new();
+
 pub struct TiktokenCounter {
-    bpe: CoreBPE,
+    bpe: &'static CoreBPE,
 }
 
 impl TiktokenCounter {
     pub fn new() -> Result<Self, CompressError> {
-        let bpe =
-            tiktoken_rs::cl100k_base().map_err(|e| CompressError::Tokenizer(e.to_string()))?;
-        Ok(Self { bpe })
+        CL100K
+            .get_or_init(|| tiktoken_rs::cl100k_base().map_err(|e| e.to_string()))
+            .as_ref()
+            .map(|bpe| Self { bpe })
+            .map_err(|e| CompressError::Tokenizer(e.clone()))
     }
 }
 
@@ -142,6 +153,17 @@ mod tests {
         let c = TiktokenCounter::new().expect("cl100k_base loads");
         // tiktoken may tokenize "hello world" as 2 tokens; allow >=2 for vocab flexibility
         assert!(c.count("hello world") >= 2);
+    }
+
+    /// Every counter reads the same tables: rebuilding them for each result was
+    /// a large fixed cost of the compress hook.
+    #[test]
+    fn counters_share_one_set_of_tables() {
+        let a = TiktokenCounter::new().expect("cl100k_base loads");
+        let b = std::thread::spawn(|| TiktokenCounter::new().expect("cl100k_base loads"))
+            .join()
+            .unwrap();
+        assert!(std::ptr::eq(a.bpe, b.bpe));
     }
 
     /// Regression: a long run of one character class used to overflow

@@ -100,6 +100,7 @@ fn thread_dep_outputs(
 }
 
 /// Options for a single DAG execution.
+#[derive(Clone)]
 pub struct DagExecOptions<'a> {
     /// Piped input from a previous pipeline stage (for `{{input}}` substitution).
     pub input: Option<PipelineOutput>,
@@ -203,26 +204,8 @@ impl<'a> DagExecOptions<'a> {
         on_step: Option<std::sync::Arc<dyn Fn(StepEvent) + Send + Sync>>,
     ) -> DagExecOptions<'a> {
         DagExecOptions {
-            input: self.input.clone(),
-            yes: self.yes,
-            hitl_unanswered: self.hitl_unanswered,
-            hitl_auto_approve_tiers: self.hitl_auto_approve_tiers.clone(),
-            env_class_override: self.env_class_override,
-            variables: self.variables.clone(),
-            device_id: self.device_id.clone(),
-            trigger: self.trigger,
-            channel_id: self.channel_id.clone(),
-            run_id: self.run_id.clone(),
-            run_kind: self.run_kind,
-            run_label: self.run_label.clone(),
-            max_concurrency: self.max_concurrency,
-            deadline_at: self.deadline_at,
-            needs: self.needs.clone(),
-            cwd: self.cwd.clone(),
             on_step,
-            stop: self.stop.clone(),
-            halt: self.halt.clone(),
-            rerun: self.rerun.clone(),
+            ..self.clone()
         }
     }
 }
@@ -564,7 +547,7 @@ pub fn extract_usage(task: &serde_json::Value) -> TokenUsage {
 ///
 /// The runtime reports a guard stop in `Task.usage.stop_reason`
 /// (`task_runner.rs`, the `Completed` branch): `loop_detected`, `stuck`,
-/// `deadline`, or `iteration_ceiling`. The task itself still says `Completed`
+/// `deadline`, `output_limit`, or `iteration_ceiling`. The task itself still says `Completed`
 /// on purpose — partial work is preserved rather than thrown away — so the
 /// state field cannot be used to tell a finished turn from an aborted one.
 /// This field can.
@@ -679,6 +662,9 @@ mod cancel_refused_retry_tests;
 #[cfg(test)]
 #[path = "dag/dep_spill_tests.rs"]
 mod dep_spill_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/job_stop_tests.rs"]
+mod job_stop_tests;
 #[cfg(test)]
 #[path = "dag/gate_request_tests.rs"]
 mod gate_request_tests;
@@ -720,7 +706,7 @@ mod retry_resume_tests;
 mod review_fix_tests;
 #[cfg(all(test, unix))]
 #[path = "dag/stop_gaps_tests.rs"]
-mod stop_gaps_tests;
+pub(crate) mod stop_gaps_tests;
 #[cfg(test)]
 #[path = "dag/stop_tests.rs"]
 mod stop_tests;

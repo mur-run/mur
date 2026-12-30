@@ -86,8 +86,10 @@ async function send(text: string) {
   await press(host.querySelector(".chat__send"));
 }
 
+const defaultInvoke = invoke.getMockImplementation()!;
 beforeEach(async () => {
   vi.useFakeTimers();
+  invoke.mockImplementation(defaultInvoke);
   answered = [];
   tops = {};
   root = createRoot(host);
@@ -310,4 +312,88 @@ it("takes one answer from a double click, however slow", async () => {
   await wait(3000);
   await allow(1, 2);
   expect(allowed()).toEqual(["h1"]);
+});
+
+/** Answers the first of two cards with "don't ask again this session", which then
+ *  fails: the card gets a line for the error, and `grow` moves what is below. */
+async function growFirstCard(grow: () => void) {
+  tops = { first: 10, second: 50 };
+  const session_grant = { key: "k", label: "bash" };
+  const calls = [["h1", "first"], ["h2", "second"]].map(([hitl_id, shown_text]) => ({
+    hitl_id, tool_name: "bash", tool_input: {}, shown_text, session_grant,
+  }));
+  await ask({ h1: "first" }, { channel_id: "c1", calls });
+  await settle();
+  let fail: (why: string) => void = () => {};
+  invoke.mockImplementation((cmd) =>
+    cmd === "hitl_session_allow" ? new Promise((_, reject) => (fail = reject)) : Promise.resolve([]),
+  );
+  await press(cards()[0].querySelector(".hitl-card__btn--always"));
+  await settle();
+  grow();
+  await act(async () => fail("not saved"));
+  expect(cards()[0].textContent).toContain("not saved");
+}
+
+it("takes no click on a card that was pushed down by a line on the card above", async () => {
+  await growFirstCard(() => (tops = { first: 10, second: 70 })); // the log cannot make up for it
+  await allow(1);
+  expect(allowed()).toEqual(["h1"]);
+  await settle();
+  await allow(1);
+  expect(allowed()).toEqual(["h1", "h2"]);
+});
+
+it("keeps the waiting card in place when the card above grows, and takes a click at once", async () => {
+  const log = host.querySelector(".chat__log")!;
+  log.scrollTop = 0;
+  await growFirstCard(() => {
+    tops = { first: 10, get second() { return 70 - log.scrollTop; } };
+  });
+  expect(log.scrollTop).toBe(20);
+  await allow(1);
+  expect(allowed()).toEqual(["h1", "h2"]);
+});
+
+it("takes no click on the next card right after the reason form opened above it", async () => {
+  tops = { first: 10, second: 50 };
+  await ask({ h1: "first", h2: "second" });
+  await press(cards()[0].querySelector(".hitl-card__btn--deny-reason"));
+  await allow(1);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(1);
+  expect(allowed()).toEqual(["h2"]);
+});
+
+/** Lets the only card run out of time while the agent cannot be asked. */
+async function runOutUnreachable() {
+  await ask({ h1: "first" }, { timeout_ms: 2000 });
+  const real = invoke.getMockImplementation()!;
+  invoke.mockImplementation((cmd, args) =>
+    cmd === "agent_hitl_answers" ? Promise.reject("unreachable") : real(cmd, args),
+  );
+  await wait(3500);
+  expect(cards()[0].textContent).toBe(en["hitl.timedOut"]);
+  return () => invoke.mockImplementation(real);
+}
+
+it("asks again how a call ended when the agent could not be reached at first", async () => {
+  const recover = await runOutUnreachable();
+  answered = [{ hitl_id: "h1", allow: true }];
+  recover();
+  await wait(1500);
+  expect(cards()[0].textContent).toBe(en["hitl.allowedElsewhere"]);
+  invoke.mockClear();
+  await wait(10_000);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it("gives up on an agent that stays out of reach", async () => {
+  const recover = await runOutUnreachable();
+  await wait(30_000);
+  invoke.mockClear();
+  await wait(30_000);
+  expect(invoke).not.toHaveBeenCalled();
+  recover();
 });

@@ -430,3 +430,32 @@ fn low_effort_turns_a_local_qwen3_thinking_off() {
     apply_effort(&mut body, "Qwen3.5-4B-MLX-4bit", None);
     assert_eq!(body, json!({}));
 }
+
+async fn stream_reply(body: &str) -> Result<LlmResponse, LlmError> {
+    let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+    let server = httpmock::MockServer::start_async().await;
+    server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST);
+            then.status(200).body(body);
+        })
+        .await;
+    let client = OpenAiClient::new(server.base_url(), "k".into(), "gpt-test".into());
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    client.generate_stream(hello(), tx).await
+}
+
+/// A reply that spent the whole output limit on thinking has no text, but it
+/// is not a blank one: the turn loop handles `MaxTokens`.
+#[tokio::test]
+async fn a_reply_cut_off_while_thinking_is_not_an_empty_stream() {
+    let choice = json!({"delta": {"reasoning_content": "hm"}, "finish_reason": "length"});
+    let cut = format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [choice]}));
+    let resp = stream_reply(&cut).await.unwrap();
+    assert_eq!(resp.stop_reason, crate::llm::StopReason::MaxTokens);
+    assert!(resp.text.is_empty());
+
+    let blank = cut.replace("length", "stop");
+    let err = stream_reply(&blank).await.unwrap_err();
+    assert!(matches!(err, LlmError::InvalidResponse(_)), "{err}");
+}

@@ -117,23 +117,25 @@ pub fn open_broker(mur_home: &Path) -> Result<Broker, BrokerError> {
 
 /// The daemon loop. Each pass runs on the blocking pool: it is file I/O.
 pub fn spawn(mur_home: std::path::PathBuf) {
-    tokio::spawn(async move {
-        let period = std::time::Duration::from_secs(SWEEP_INTERVAL_SECS);
-        let slot = Arc::new(BrokerSlot::default());
-        loop {
-            let home = mur_home.clone();
-            let slot = slot.clone();
-            // Intake first, so a request that just became pending is asked about in the same pass.
-            let pass = move || {
-                sweep_with(&home, &slot);
-                super::approvals::approval_pass(&home, &slot);
-            };
-            if let Err(e) = tokio::task::spawn_blocking(pass).await {
-                tracing::warn!(error = %e, "git push sweep panicked");
-            }
-            tokio::time::sleep(period).await;
+    crate::supervise::spawn("git-push-broker", move || run(mur_home.clone()));
+}
+
+async fn run(mur_home: std::path::PathBuf) {
+    let period = std::time::Duration::from_secs(SWEEP_INTERVAL_SECS);
+    let slot = Arc::new(BrokerSlot::default());
+    loop {
+        let home = mur_home.clone();
+        let slot = slot.clone();
+        // Intake first, so a request that just became pending is asked about in the same pass.
+        let pass = move || {
+            sweep_with(&home, &slot);
+            super::approvals::approval_pass(&home, &slot);
+        };
+        if let Err(e) = tokio::task::spawn_blocking(pass).await {
+            tracing::warn!(error = %e, "git push sweep panicked");
         }
-    });
+        tokio::time::sleep(period).await;
+    }
 }
 
 #[derive(serde::Serialize)]

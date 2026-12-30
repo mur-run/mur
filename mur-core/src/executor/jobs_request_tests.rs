@@ -27,6 +27,7 @@ fn req(id: &AgentIdentity, agent: &str) -> JobsDispatchRequest {
             max_concurrency: 1,
             cwd: None,
             cwd_inferred: true,
+            deadline_secs: None,
             run_id: format!("run-{}", uuid::Uuid::now_v7()),
             channel_id: uuid::Uuid::now_v7().to_string(),
         },

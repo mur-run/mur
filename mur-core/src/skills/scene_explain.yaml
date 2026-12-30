@@ -1,21 +1,23 @@
 name: scene-explain
-version: 0.1.0
+version: 0.2.0
 publisher: human:mur
-description: "Explain what is on screen in the currently playing video, using the local multimodal model (offline, private)."
+description: "Explain what is on screen in the currently playing video, using the local multimodal model. The picture stays on this machine."
 category: media
 hosts: [all]
 content:
   abstract: |
     When the user asks what's happening on screen, call scene_explain (optionally
     with a specific question). It captures the current VLC frame and explains it
-    with the local model — no cloud, nothing uploaded.
+    with the local model, so the picture stays on this machine.
   context: |
     # scene-explain — narrate the current frame
 
     Call scene_explain(prompt?) to describe or interpret the current video frame.
     Pause playback first (vlc_playback action=pause) so the frame is stable.
     Answer in the user's language; default to warm Traditional Chinese.
-    Everything runs locally — emphasize privacy if the user asks.
+    The picture is read by the local model on this machine. The explanation becomes
+    part of the conversation, so the agent's own model sees it; if that is a cloud
+    model, say so when the user asks about privacy.
 tags: [mur, media, vision, video, builtin]
 triggers:
   - type: keyword

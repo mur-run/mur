@@ -52,24 +52,9 @@ struct MobileState {
 }
 
 /// Spawn the mobile WebSocket server as a background tokio task (best-effort).
-pub fn spawn(
-    mur_home: PathBuf,
-    enroll_lock: Arc<tokio::sync::Mutex<()>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(e) = run_server(mur_home, enroll_lock).await {
-            tracing::error!("mobile-server error: {e:#}");
-        }
-    })
-}
-
-async fn run_server(mur_home: PathBuf, enroll_lock: Arc<tokio::sync::Mutex<()>>) -> Result<()> {
-    let port = mur_core::mobile::mobile_port();
-    let bind = mur_core::mobile::mobile_bind();
-    let addr: std::net::SocketAddr = format!("{bind}:{port}")
-        .parse()
-        .with_context(|| format!("parse mobile bind {bind}:{port}"))?;
-
+pub fn spawn(mur_home: PathBuf, enroll_lock: Arc<tokio::sync::Mutex<()>>) {
+    // The channel watcher is leaked on purpose, so it is started once here and not by the
+    // supervised server, which would leak another one on every restart.
     let (chan_tx, _chan_rx) = tokio::sync::broadcast::channel::<String>(256);
     {
         let tx = chan_tx.clone();
@@ -89,6 +74,22 @@ async fn run_server(mur_home: PathBuf, enroll_lock: Arc<tokio::sync::Mutex<()>>)
         enroll_lock,
         chan_tx,
     };
+    mur_daemon::supervise::spawn("mobile-server", move || {
+        let state = state.clone();
+        async move {
+            if let Err(e) = run_server(state).await {
+                tracing::error!("mobile-server error: {e:#}");
+            }
+        }
+    });
+}
+
+async fn run_server(state: MobileState) -> Result<()> {
+    let port = mur_core::mobile::mobile_port();
+    let bind = mur_core::mobile::mobile_bind();
+    let addr: std::net::SocketAddr = format!("{bind}:{port}")
+        .parse()
+        .with_context(|| format!("parse mobile bind {bind}:{port}"))?;
 
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr)
@@ -545,6 +546,8 @@ async fn handle_agent_turn(
     let target = channel_id.clone();
     let dialed = tokio::task::spawn_blocking(move || {
         mur_core::mobile::check_turn_channel(&home, target.as_deref())?;
+        let mut params = params;
+        mur_core::mobile::name_conversation(&home, &agent_c, target.as_deref(), &mut params);
         dial_method(&home, &agent_c, &method, params, DialMode::Auto)
     })
     .await;

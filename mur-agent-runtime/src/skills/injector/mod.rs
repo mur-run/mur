@@ -14,7 +14,6 @@
 use mur_common::config::{MemoryConfig, SkillsConfig};
 use mur_common::skill::loader::LoadedSkill;
 use mur_common::skill::types::{Category, HostId, Priority};
-use std::collections::HashSet;
 
 /// Heading of the Required-memory block. Pinned instructions outrank the
 /// persona's defaults; saying so in the prompt is what lets the model resolve
@@ -49,7 +48,6 @@ pub fn inject_layer2(
     cfg: &SkillsConfig,
     mem: &MemoryConfig,
     context_fill_ratio: f64,
-    recently_fired: &HashSet<String>,
     active_fleet: Option<&str>,
     active_project: Option<&str>,
     active_team: Option<&str>,
@@ -144,20 +142,17 @@ pub fn inject_layer2(
         })
         .collect();
 
-    // Sort: trust desc, recent-fired boost, then priority asc, then name for determinism.
+    // Sort: trust desc, then priority asc, then name for determinism. Never by
+    // what happened in the conversation: this list is part of the cached prompt
+    // prefix, so a skill that moves, or pushes another one past the cut below,
+    // makes the next turn write the whole history to the cache again (#3290).
     candidates.sort_by(|a, b| {
-        let trust_cmp = b.trust.cmp(&a.trust);
-        if trust_cmp != std::cmp::Ordering::Equal {
-            return trust_cmp;
-        }
-        let a_recent = recently_fired.contains(&a.name);
-        let b_recent = recently_fired.contains(&b.name);
-        if a_recent != b_recent {
-            return b_recent.cmp(&a_recent);
-        }
-        priority_val(&a.manifest.priority)
-            .cmp(&priority_val(&b.manifest.priority))
-            .then(a.name.cmp(&b.name))
+        b.trust
+            .cmp(&a.trust)
+            .then_with(|| {
+                priority_val(&a.manifest.priority).cmp(&priority_val(&b.manifest.priority))
+            })
+            .then_with(|| a.name.cmp(&b.name))
     });
 
     candidates.truncate(cfg.max_skills_in_prompt);

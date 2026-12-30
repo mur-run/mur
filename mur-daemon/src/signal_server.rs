@@ -47,13 +47,17 @@ pub fn ensure_token() -> Result<String> {
     Ok(token)
 }
 
-/// Spawn the HTTP signal server as a background tokio task.
-pub fn spawn(token: String) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(e) = run_server(token).await {
-            tracing::error!("signal-server error: {e:#}");
+/// Spawn the HTTP signal server as a background tokio task. A server that could not bind is
+/// retried, so a port that was briefly taken does not disable it until the next daemon restart.
+pub fn spawn(token: String) {
+    mur_daemon::supervise::spawn("signal-server", move || {
+        let token = token.clone();
+        async move {
+            if let Err(e) = run_server(token).await {
+                tracing::error!("signal-server error: {e:#}");
+            }
         }
-    })
+    });
 }
 
 async fn run_server(token: String) -> Result<()> {

@@ -7,8 +7,9 @@
 
 use super::*;
 
-/// One turn's MCP reload notices, held until its reply is written.
-pub(super) struct McpNotices {
+/// One turn's notices (an MCP reload, a cut-off response), held until its reply
+/// is written.
+pub(super) struct ReplyNotices {
     pub(super) text: String,
     /// Attach a restart chip: one of the notices only a restart applies.
     pub(super) restart: bool,
@@ -42,29 +43,36 @@ impl TaskRunner {
             *self.tools.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
         }
         if !out.notices.is_empty() {
-            self.mcp_notices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    turn.to_string(),
-                    McpNotices {
-                        text: out.notices.join("\n"),
-                        restart: out.restart,
-                    },
-                );
+            self.add_reply_notice(turn, &out.notices.join("\n"), out.restart);
         }
     }
 
-    /// Remove turn `turn`'s MCP reload notices for the reply footer.
-    pub(super) fn take_mcp_notices(&self, turn: &str) -> Option<McpNotices> {
-        self.mcp_notices
+    /// Add a line to turn `turn`'s reply footer, once.
+    pub(super) fn add_reply_notice(&self, turn: &str, text: &str, restart: bool) {
+        let mut all = self.reply_notices.lock().unwrap_or_else(|e| e.into_inner());
+        let held = all.entry(turn.to_string()).or_insert(ReplyNotices {
+            text: String::new(),
+            restart: false,
+        });
+        held.restart |= restart;
+        if !held.text.contains(text) {
+            if !held.text.is_empty() {
+                held.text.push('\n');
+            }
+            held.text.push_str(text);
+        }
+    }
+
+    /// Remove turn `turn`'s notices for the reply footer.
+    pub(super) fn take_reply_notices(&self, turn: &str) -> Option<ReplyNotices> {
+        self.reply_notices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(turn)
     }
 }
 
-impl McpNotices {
+impl ReplyNotices {
     /// Append the notices to `reply`, plus a restart chip when one applies.
     /// The chip is a `propose`-shaped Data part, so every client runs the same
     /// `vet` on it as on a model's own `propose` call; the text still names
@@ -100,7 +108,7 @@ mod tests {
 
     #[test]
     fn a_restart_notice_attaches_a_chip_every_client_vets() {
-        let reply = McpNotices {
+        let reply = ReplyNotices {
             text: "MCP `x` edit to url needs a restart.".into(),
             restart: true,
         }
@@ -116,7 +124,7 @@ mod tests {
 
     #[test]
     fn a_notice_without_restart_adds_text_only() {
-        let reply = McpNotices {
+        let reply = ReplyNotices {
             text: "MCP `x` reloaded: added `y`".into(),
             restart: false,
         }

@@ -39,6 +39,8 @@ pub fn is_forbidden_target(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.octets()[0] == 0 // 0.0.0.0/8
+                // Shared address space 100.64.0.0/10: carrier NAT, Tailscale.
+                || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64)
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -101,6 +103,8 @@ mod tests {
             "::1",
             "fe80::1",
             "::ffff:169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
         ] {
             assert!(
                 is_forbidden_target(ip.parse::<IpAddr>().unwrap()),
@@ -110,7 +114,13 @@ mod tests {
     }
     #[test]
     fn allows_public() {
-        for ip in ["8.8.8.8", "203.0.113.7", "2606:4700:4700::1111"] {
+        for ip in [
+            "8.8.8.8",
+            "203.0.113.7",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+        ] {
             assert!(
                 !is_forbidden_target(ip.parse::<IpAddr>().unwrap()),
                 "{ip} must be allowed"

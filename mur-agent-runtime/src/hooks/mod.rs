@@ -84,6 +84,13 @@ pub trait Hook: Send + Sync {
         Ok(MessagePatch::noop())
     }
 
+    /// The store this hook offloads tool output into, if it offloads at all.
+    /// Whatever registers the retrieval tool reads it from the built chain, so
+    /// the two cannot resolve different configurations.
+    fn retrieve_store(&self) -> Option<(std::path::PathBuf, mur_compress::CompressConfig)> {
+        None
+    }
+
     // ───── Observe: parallel join_all; errors logged, never propagated ─────
     async fn on_startup(
         &self,

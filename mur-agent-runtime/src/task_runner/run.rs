@@ -211,7 +211,7 @@ impl TaskRunner {
                     let client =
                         &super::turn_override::client().unwrap_or_else(|| agent_client.clone());
                     if self.pending_approvals.is_some() {
-                        let prompt = self
+                        let mut prompt = self
                             .prepare_system_prompt(
                                 &id,
                                 &spec.input,
@@ -220,6 +220,11 @@ impl TaskRunner {
                                 output_artifact_path.as_deref(),
                             )
                             .await;
+                        prompt
+                            .system
+                            .push_str(&crate::prompt_rules::output_limit_rule(
+                                client.output_ceiling(),
+                            ));
                         // Resolved before the first LLM call so an unparsable
                         // limits: value fails the task naming the key (§4).
                         let settings = self.turn_settings();
@@ -298,7 +303,7 @@ impl TaskRunner {
         // Taken on every outcome so the table never grows; only a successful
         // reply carries them. A failed turn's notices are not repeated: refusals
         // stay in `mur agent doctor`.
-        let mcp_notices = self.take_mcp_notices(&id);
+        let reply_notices = self.take_reply_notices(&id);
         // The reply text before its settlement card, for the channel store's
         // provisional tail. Taken on every outcome so the table never grows.
         let pre_settlement = self.take_pre_settlement(&id);
@@ -436,7 +441,7 @@ impl TaskRunner {
                     Some(note) => append_note(reply, &note),
                     None => reply,
                 };
-                let reply = match mcp_notices {
+                let reply = match reply_notices {
                     Some(n) => n.apply(reply),
                     None => reply,
                 };

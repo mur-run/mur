@@ -94,11 +94,12 @@ impl LlmClient for ScriptClient {
 pub(super) fn factory_for(scripts: HashMap<String, Vec<Result<(), LlmError>>>) -> ClientFactory {
     Box::new(move |r: &str| {
         let o = scripts.get(r).cloned().unwrap_or_else(|| vec![Ok(())]);
-        Ok(Arc::new(ScriptClient {
+        let client: Arc<dyn LlmClient> = Arc::new(ScriptClient {
             name: r.to_string(),
             outcomes: o,
             idx: AtomicUsize::new(0),
-        }) as Arc<dyn LlmClient>)
+        });
+        Box::pin(async move { Ok(client) })
     })
 }
 
@@ -273,8 +274,10 @@ async fn an_unrecognised_4xx_stops_before_the_next_candidate() {
 
 #[tokio::test]
 async fn factory_failure_stays_in_the_exhaustion_diagnostics() {
-    let factory: ClientFactory =
-        Box::new(|model_ref| Err(anyhow::anyhow!("cannot build {model_ref}")));
+    let factory: ClientFactory = Box::new(|model_ref| {
+        let err = anyhow::anyhow!("cannot build {model_ref}");
+        Box::pin(async move { Err(err) })
+    });
     let fb = FallbackLlmClient::new(vec!["broken".into()], factory, retry0());
     let err = fb.generate(LlmRequest::default()).await.unwrap_err();
     let LlmError::AllCandidatesFailed { summary, .. } = err else {
@@ -752,12 +755,13 @@ fn streaming_factory(specs: HashMap<String, Spec>) -> ClientFactory {
             .get(r)
             .cloned()
             .unwrap_or_else(|| (vec![], Ok(()), Arc::new(AtomicUsize::new(0))));
-        Ok(Arc::new(StreamingClient {
+        let client: Arc<dyn LlmClient> = Arc::new(StreamingClient {
             name: r.to_string(),
             deltas,
             outcome,
             calls,
-        }) as Arc<dyn LlmClient>)
+        });
+        Box::pin(async move { Ok(client) })
     })
 }
 

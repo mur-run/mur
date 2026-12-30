@@ -18,7 +18,7 @@ use mur_common::config::SkillsConfig;
 use mur_common::model::ModelEntry;
 use tokio_util::sync::CancellationToken;
 
-use super::chain_switch::{RefClientBuilder, chain_switch_handle};
+use super::chain_switch::{chain_switch_handle, ref_client_builder};
 use super::*;
 
 /// Build the LLM-backed TaskRunner for a resolved model entry.
@@ -237,6 +237,7 @@ pub async fn build_provider_runner(
     .await;
     // bash_wait / bash_kill ride on bash's registration and policy (D6/D11).
     crate::tools::registry::attach_bash_control(&mut tool_map, bash.control_tools());
+    super::retrieve_reg::register(&mut tool_map, &tools_policy, hook_chain.retrieve_store());
 
     // Built-in fleet_run: registered ONLY for agents allowlisted in the global
     // config (`fleet_run.agents`, deny-by-default) — unauthorized agents never
@@ -567,7 +568,8 @@ pub async fn build_provider_runner(
     // Layer 3, built once and shared by both tracks: a spawned CLI's tool
     // calls come back through the same gate. A ref that does not build is
     // logged and left off — off means the static tier, the pre-B behaviour.
-    let intent = super::intent_boot::intent_checker(profile, &mur_home, llm_telemetry.clone());
+    let intent =
+        super::intent_boot::intent_checker(profile, &mur_home, llm_telemetry.clone()).await;
     // #2951: probed once here; each request then asks it for its turn.
     let retrieve_routes = crate::hooks::builder::retrieve_routes(&profile.inner, agent_home);
     let build_base = |base: TaskRunner| {
@@ -649,7 +651,9 @@ pub async fn build_provider_runner(
         // path on the SAME `entry` resolved above via `resolve_model_entry`, no
         // FallbackLlmClient wrapper.
         return Ok(
-            match crate::llm::client_builder::build_client_from_entry(&entry, profile, &mur_home) {
+            match crate::llm::client_builder::build_client_from_entry(&entry, profile, &mur_home)
+                .await
+            {
                 Ok(client) => {
                     // Stamp the registry key so spend accounting prices the
                     // entry that answered, not a guess from its provider name.
@@ -662,22 +666,14 @@ pub async fn build_provider_runner(
                     // dispatcher a per-ref builder that reuses the exact boot
                     // construction path (fresh registry lookup + same profile).
                     let switchable = crate::llm::switchable::SwitchableLlmClient::new(client);
-                    let profile_for_switch = profile.clone();
-                    let mur_home_for_switch = mur_home.clone();
+                    let build_one = ref_client_builder(profile, &mur_home);
                     let build_client: crate::llm::fallback::ClientFactory =
                         Box::new(move |model_ref: &str| {
-                            let reg = mur_common::model::ModelRegistry::load_from(
-                                &mur_common::model::ModelRegistry::default_path()?,
-                            )?;
-                            let entry = reg.models.get(model_ref).cloned().ok_or_else(|| {
-                                anyhow::anyhow!("model_ref {model_ref:?} not in registry")
-                            })?;
-                            crate::llm::client_builder::build_client_from_entry(
-                                &entry,
-                                &profile_for_switch,
-                                &mur_home_for_switch,
-                            )
-                            .map(|c| crate::llm::keyed::KeyedLlmClient::wrap(c, model_ref))
+                            let (built, key) = (build_one(model_ref), model_ref.to_string());
+                            Box::pin(async move {
+                                let client = built.await?;
+                                Ok(crate::llm::keyed::KeyedLlmClient::wrap(client, &key))
+                            })
                         });
                     let handle = Arc::new(crate::llm::switchable::ModelSwitchHandle {
                         switchable: switchable.clone(),
@@ -763,28 +759,7 @@ pub async fn build_provider_runner(
 
     // Chain and/or routing configured → routing-aware fallback client, behind
     // the same hot-switch seam as the single-model path (`chain_switch_handle`).
-    // Reusable per-ref client builder: model_ref -> Arc<dyn LlmClient>.
-    // Reuses a fresh registry lookup (resolve_model_entry keys off
-    // profile.model_ref; here we resolve an explicit candidate ref) +
-    // build_client_from_entry (Step 1). Send + Sync: captures only a cloned
-    // Profile and a cloned PathBuf.
-    let profile_for_chain = profile.clone();
-    let mur_home_for_chain = mur_home.clone();
-    let build_one: RefClientBuilder = Arc::new(move |model_ref: &str| {
-        let reg = mur_common::model::ModelRegistry::load_from(
-            &mur_common::model::ModelRegistry::default_path()?,
-        )?;
-        let candidate_entry = reg
-            .models
-            .get(model_ref)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("model_ref {model_ref:?} not in registry"))?;
-        crate::llm::client_builder::build_client_from_entry(
-            &candidate_entry,
-            &profile_for_chain,
-            &mur_home_for_chain,
-        )
-    });
+    let build_one = ref_client_builder(profile, &mur_home);
     let (switchable, build_client) =
         chain_switch_handle(profile.inner.clone(), switch_cfg, telemetry, build_one);
     let handle = Arc::new(crate::llm::switchable::ModelSwitchHandle {
