@@ -1,6 +1,9 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[path = "watch_live_tests.rs"]
+mod live;
+
 /// A PNG whose brightness rises (`true`) or falls to the right: the two hash
 /// to opposite bits.
 fn png(rising: bool) -> Vec<u8> {
@@ -165,6 +168,26 @@ async fn a_model_that_does_not_load_is_reported_once_and_the_session_ends() {
     }
 }
 
+/// Its server answers, so it may only be overloaded.
+#[tokio::test]
+async fn an_error_reply_while_loading_is_tried_again_but_not_forever() {
+    let overloaded = || LocalMediaError::Unchecked {
+        model: "seer".into(),
+        why: "503".into(),
+    };
+    for (errors, loads, said) in [(MAX_FAILURES - 1, MAX_FAILURES, 0), (9, MAX_FAILURES, 1)] {
+        let state = WatchState::default();
+        state.start("chat".into(), DEFAULT_INTERVAL, "zh-TW".into());
+        let world = Fake::new(&[]);
+        *world.loads.lock().unwrap() = vec![Err(overloaded()); errors as usize].into();
+        for _ in 0..MAX_FAILURES + 2 {
+            tick(&state, &world).await.unwrap();
+        }
+        assert_eq!(*world.loaded.lock().unwrap(), loads as usize);
+        assert_eq!((state.status().active, world.said()), (said == 0, said));
+    }
+}
+
 #[tokio::test]
 async fn a_model_that_breaks_while_muted_ends_the_session_quietly() {
     let state = WatchState::default();
@@ -177,109 +200,6 @@ async fn a_model_that_breaks_while_muted_ends_the_session_quietly() {
     state.loaded(id, Err(too_slow()));
     tick(&state, &world).await.unwrap();
     assert_eq!((state.status().active, world.said()), (false, 0));
-}
-
-/// The real model client, with [`Fake`] for the rest.
-struct RealModel {
-    live: LiveWorld,
-    fake: Fake,
-}
-
-#[async_trait::async_trait]
-impl World for RealModel {
-    async fn check(&self) -> Result<(), String> {
-        Ok(())
-    }
-    async fn load(&self) -> Result<(), LocalMediaError> {
-        self.live.load().await
-    }
-    async fn frame(&self) -> Result<Option<Vec<u8>>, String> {
-        self.fake.frame().await
-    }
-    async fn describe(&self, png: Vec<u8>, prompt: &str) -> Result<String, LocalMediaError> {
-        self.live.describe(png, prompt).await
-    }
-    async fn busy(&self, channel: &str) -> bool {
-        self.fake.busy(channel).await
-    }
-    async fn say(&self, channel: &str, text: &str, id: &str) -> Result<(), String> {
-        self.fake.say(channel, text, id).await
-    }
-}
-
-/// Read one HTTP request from `conn`, with its body. Returns its first line.
-async fn read_request(conn: &mut tokio::net::TcpStream) -> String {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-    let mut conn = tokio::io::BufReader::new(conn);
-    let mut length = 0;
-    let mut first = String::new();
-    conn.read_line(&mut first).await.unwrap();
-    loop {
-        let mut line = String::new();
-        conn.read_line(&mut line).await.unwrap();
-        let line = line.trim().to_ascii_lowercase();
-        if line.is_empty() {
-            break;
-        }
-        if let Some(n) = line.strip_prefix("content-length:") {
-            length = n.trim().parse().unwrap();
-        }
-    }
-    conn.read_exact(&mut vec![0; length]).await.unwrap();
-    first
-}
-
-/// The model as [`LiveWorld::check`] leaves it: one that `entry` describes.
-fn live_with(entry: &mur_common::model::ModelEntry) -> LiveWorld {
-    let nowhere = PathBuf::from("/nonexistent");
-    let identity = Arc::new(AgentIdentity::generate());
-    let live = LiveWorld::new(nowhere.clone(), nowhere.clone(), "a".into(), identity, 1);
-    *live.model.lock().unwrap() = Some(LocalMediaModel::from_entry("m", entry, &nowhere).unwrap());
-    live
-}
-
-/// The same name can become a cloud model while a session runs.
-#[tokio::test]
-async fn a_model_that_moved_to_the_cloud_gets_no_more_frames() {
-    use httpmock::prelude::*;
-    use serde_json::json;
-    let server = MockServer::start();
-    let mut local = server.mock(|when, then| {
-        when.method(POST).path("/api/show");
-        then.status(200)
-            .json_body(json!({ "capabilities": ["vision"] }));
-    });
-    let asked = server.mock(|when, then| {
-        when.method(POST).path("/v1/chat/completions");
-        then.status(200)
-            .json_body(json!({ "choices": [{ "message": { "content": "a cat" } }] }));
-    });
-    let live = live_with(&mur_common::model::ModelEntry {
-        provider: "ollama".into(),
-        model: "seer".into(),
-        base_url: Some(server.base_url()),
-        ..Default::default()
-    });
-    live.load().await.unwrap();
-    assert_eq!(live.describe(png(true), "?").await.unwrap(), "a cat");
-    asked.assert_hits(2);
-
-    local.delete();
-    server.mock(|when, then| {
-        when.method(POST).path("/api/show");
-        then.status(200)
-            .json_body(json!({ "remote_host": "https://ollama.com:443", "remote_model": "x" }));
-    });
-    for result in [
-        live.describe(png(true), "?").await.map(drop),
-        live.load().await,
-    ] {
-        assert!(
-            matches!(result, Err(LocalMediaError::Refused { .. })),
-            "{result:?}"
-        );
-    }
-    asked.assert_hits(2);
 }
 
 #[tokio::test]
@@ -340,71 +260,6 @@ async fn a_comment_that_is_said_forgets_the_unsaid_ones() {
     }
     assert_eq!(state.listening().unwrap().model, Model::Ready);
     assert_eq!(world.said(), 1);
-}
-
-/// The clock is only moved while the request waits for its answer, so the test
-/// takes no real time.
-#[tokio::test]
-async fn a_first_answer_that_takes_35_seconds_still_leads_to_a_comment() {
-    use tokio::io::AsyncWriteExt;
-    use tokio::sync::Notify;
-    const FIRST_ANSWER: Duration = Duration::from_secs(35);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (server_asked, server_release) = (asked.clone(), release.clone());
-    tokio::spawn(async move {
-        let body = r#"{"choices":[{"message":{"content":"What a view"}}]}"#;
-        let mut loaded = false;
-        loop {
-            let (mut conn, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut conn).await;
-            // Only the model is slow, not the check that comes before it.
-            let to_model = request.contains("/chat/completions");
-            if to_model && !std::mem::replace(&mut loaded, true) {
-                server_asked.notify_one();
-                server_release.notified().await;
-            }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            // The client may have given up.
-            let _ = conn.write_all(format!("{head}{body}").as_bytes()).await;
-            let _ = conn.shutdown().await;
-        }
-    });
-
-    let entry = mur_common::model::ModelEntry {
-        provider: "openai".into(),
-        model: "seer".into(),
-        base_url: Some(base_url),
-        billing: Some(mur_common::model::BillingMode::Local),
-        ..Default::default()
-    };
-    let world = RealModel {
-        live: live_with(&entry),
-        fake: Fake::new(&[true, false]),
-    };
-    let state = WatchState::default();
-    state.start("chat".into(), DEFAULT_INTERVAL, "en".into());
-
-    let clock = async {
-        asked.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(FIRST_ANSWER).await;
-        tokio::time::resume();
-        release.notify_one();
-    };
-    let (loaded, ()) = tokio::join!(tick(&state, &world), clock);
-    loaded.unwrap();
-    for _ in 0..2 {
-        tick(&state, &world).await.unwrap();
-    }
-    let said = world.fake.said.lock().unwrap();
-    assert_eq!(*said, [("chat".to_owned(), "What a view".to_owned())]);
 }
 
 #[tokio::test]

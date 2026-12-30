@@ -115,7 +115,7 @@ async fn an_ollama_model_that_runs_elsewhere_or_is_missing_is_refused() {
     server.mock(|when, then| {
         when.method(POST).path("/api/show");
         then.status(200)
-            .json_body(json!({ "capabilities": ["vision"] }));
+            .json_body(json!({ "details": {}, "capabilities": ["vision"] }));
     });
     let m = model(&entry("ollama", &server.base_url())).unwrap();
     assert_eq!(m.check().await, Ok(()));
@@ -127,7 +127,7 @@ async fn an_ollama_model_that_runs_elsewhere_or_is_missing_is_refused() {
 async fn ollama_is_recognised_whatever_the_entry_calls_it() {
     let version = json!({ "version": "0.9.0" });
     let remote = json!({ "remote_host": "https://ollama.com:443", "remote_model": "x" });
-    let local = json!({ "capabilities": ["vision"] });
+    let local = json!({ "details": {}, "capabilities": ["vision"] });
     let unknown = json!({ "error": "not found" });
     for (what, (version_status, version), (show_status, shown), refused) in [
         ("cloud", (200, &version), (200, &remote), true),
@@ -135,6 +135,7 @@ async fn ollama_is_recognised_whatever_the_entry_calls_it() {
         ("cannot tell", (200, &version), (500, &unknown), true),
         // Something in front of Ollama may hide the page that tells.
         ("hidden page", (200, &version), (404, &unknown), true),
+        ("made-up page", (200, &version), (200, &json!({})), true),
         // Some servers answer 200 to every path.
         ("always 200", (200, &unknown), (200, &unknown), false),
         ("any other", (404, &unknown), (404, &unknown), false),
@@ -185,6 +186,29 @@ async fn a_server_that_does_not_say_what_it_is_is_refused() {
     }
 }
 
+/// The error is put in the conversation, which a cloud model may read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_that_cannot_be_read_does_not_show_its_command() {
+    let mut keyed = entry("openai", "http://127.0.0.1:1/v1");
+    for cmd in [
+        "false --token=hunter2",
+        "/nonexistent/vault --token=hunter2",
+    ] {
+        keyed.secret = Some(mur_common::secret::SecretRef::Cmd(cmd.into()));
+        let m = model(&keyed).unwrap();
+        for e in [
+            m.check().await.unwrap_err(),
+            m.load().await.unwrap_err(),
+            m.ask(question(None)).await.unwrap_err(),
+            m.clone().with_key_read().unwrap_err(),
+        ] {
+            assert!(matches!(e, LocalMediaError::Key { .. }), "{e:?}");
+            assert!(!format!("{e} {e:?}").contains("hunter2"), "{e:?}");
+        }
+    }
+}
+
 /// Ollama behind a proxy that wants the entry's key.
 #[cfg(unix)]
 #[tokio::test]
@@ -198,7 +222,7 @@ async fn the_key_is_sent_with_the_check() {
     let mut local = server.mock(|when, then| {
         with_key(when.method(POST).path("/api/show"));
         then.status(200)
-            .json_body(json!({ "capabilities": ["vision"] }));
+            .json_body(json!({ "details": {}, "capabilities": ["vision"] }));
     });
     server.mock(|when, then| {
         with_key(when.method(POST).path("/v1/chat/completions"));
@@ -231,7 +255,7 @@ async fn an_ollama_the_entry_does_not_name_gets_its_own_thinking_switch() {
     server.mock(|when, then| {
         when.method(POST).path("/api/show");
         then.status(200)
-            .json_body(json!({ "capabilities": ["vision"] }));
+            .json_body(json!({ "details": {}, "capabilities": ["vision"] }));
     });
     let mut unnamed = entry("openai", &server.url("/v1"));
     unnamed.model = "qwen3-vl:8b".into();

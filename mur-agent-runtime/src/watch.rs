@@ -122,6 +122,11 @@ fn ended_line(language: &str, why: &Ended) -> String {
         LocalMediaError::Failed { model, why } => {
             format!("模型「{model}」發生錯誤，可能不支援圖片（{why}）。")
         }
+        LocalMediaError::Refused { id, why } => format!("模型「{id}」不能用來陪看（{why}）。"),
+        LocalMediaError::Unchecked { model, why } => {
+            format!("無法確認模型「{model}」是否在這台電腦上執行（{why}）。")
+        }
+        LocalMediaError::Key { model, why } => format!("讀不到模型「{model}」的金鑰（{why}）。"),
         LocalMediaError::Frame { why } => format!("無法處理影片畫面（{why}）。"),
         other => other.to_string(),
     };
@@ -318,10 +323,20 @@ impl WatchState {
         }
     }
 
+    /// An error reply may pass, so loading is tried again like a comment. The
+    /// other failures have already waited long enough, or will not pass.
     fn loaded(&self, id: u64, result: Result<(), LocalMediaError>) {
+        use LocalMediaError::{Failed, Unchecked};
         self.update(id, |s| {
-            s.model = result.map_or_else(|e| Model::Broken(e.into()), |()| Model::Ready);
             s.last_played = Instant::now();
+            s.failures += u32::from(result.is_err());
+            s.model = match result {
+                Ok(()) => Model::Ready,
+                Err(Failed { .. } | Unchecked { .. }) if s.failures < MAX_FAILURES => {
+                    Model::Unloaded
+                }
+                Err(why) => Model::Broken(why.into()),
+            };
         });
     }
 
@@ -702,7 +717,7 @@ impl World for LiveWorld {
     }
 
     async fn load(&self) -> Result<(), LocalMediaError> {
-        self.still_local().await?.load().await
+        self.model()?.load().await
     }
 
     async fn frame(&self) -> Result<Option<Vec<u8>>, String> {

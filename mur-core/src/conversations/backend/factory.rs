@@ -77,13 +77,18 @@ pub(crate) use mur_common::model::default_endpoint;
 /// 2026-08-03).
 pub(crate) fn resolve_api_key(cfg: &BackendConfig) -> Result<String> {
     if let Some(r) = cfg.api_key_ref.as_deref() {
-        let sref: mur_common::secret::SecretRef = r
-            .parse()
-            .map_err(|e| anyhow::anyhow!("{} backend api_key_ref invalid: {e}", cfg.provider))?;
-        return sref.resolve_to_string_blocking().ok_or_else(|| {
+        use mur_common::secret::{SecretError, SecretRef};
+        let sref: SecretRef = r.parse().map_err(|e: SecretError| {
+            let why = e.log_reason();
+            anyhow::anyhow!("{} backend api_key_ref invalid: {why}", cfg.provider)
+        })?;
+        // Not the ref itself: a `cmd:` one is a whole command line, where a
+        // token can be.
+        return sref.try_resolve_to_string_blocking().map_err(|e| {
             anyhow::anyhow!(
-                "{} backend api_key_ref {r} did not resolve (and no usable api_key_env fallback was attempted — fix or remove api_key_ref)",
-                cfg.provider
+                "{} backend api_key_ref did not resolve: {} (and no usable api_key_env fallback was attempted — fix or remove api_key_ref)",
+                cfg.provider,
+                e.log_reason()
             )
         });
     }

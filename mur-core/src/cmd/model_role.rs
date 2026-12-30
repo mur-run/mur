@@ -112,8 +112,21 @@ pub async fn set_role(
     let mut warnings = Vec::new();
     match role {
         MEDIA_ROLE => {
-            let must_answer = ask.then_some(&entry.primary);
-            let models = check_local(path, &reg, &entry, must_answer, &mut warnings).await?;
+            let (models, unchecked) = check_local(path, &reg, &entry, |id, e| {
+                let must_answer = ask && *id == entry.primary;
+                matches!(e, LocalMediaError::Unreachable { .. }) && !must_answer
+            })
+            .await?;
+            for (id, why) in unchecked {
+                let mut warning = saved_unchecked(&entry, id, &why);
+                if ask {
+                    warning.push_str(
+                        ". It was not shown the test picture either, and that is not done later: \
+                         to test it, start its server and run this command again",
+                    );
+                }
+                warnings.push(warning);
+            }
             for (id, model) in models.into_iter().filter(|_| ask) {
                 eprintln!("Asking `{id}` about a test picture. The first time can take a minute.");
                 model.check_vision().await.map_err(|e| match e {
@@ -127,7 +140,15 @@ pub async fn set_role(
             }
         }
         TRIAGE_ROLE if entry.privacy_local_only => {
-            check_local(path, &reg, &entry, None, &mut warnings).await?;
+            // Its key may be readable where the fleet runs.
+            let (_, unchecked) = check_local(path, &reg, &entry, |_, e| {
+                use LocalMediaError::{Key, Unreachable};
+                matches!(e, Unreachable { .. } | Key { .. })
+            })
+            .await?;
+            for (id, why) in unchecked {
+                warnings.push(saved_unchecked(&entry, id, &why));
+            }
         }
         TRIAGE_ROLE => {
             for id in ids(&entry) {
@@ -140,7 +161,7 @@ pub async fn set_role(
                     e.root_cause()
                 );
                 // Only a warning: the key may be readable where the fleet runs.
-                warnings.push(format!("this model cannot be used from here: {e:#}"));
+                warnings.push(format!("`{id}` cannot be used from here: {e:#}"));
             }
         }
         _ if entry.privacy_local_only => warnings.push(format!(
@@ -164,31 +185,49 @@ pub async fn set_role(
     Ok(warnings)
 }
 
+/// A model id of the role, and what was found out about it.
+type PerModel<'a, T> = Vec<(&'a String, T)>;
+
 /// Refuse the role unless its models run on this machine. Returns those whose
-/// server answered. One that is down is only a warning, because it is checked
-/// again before it is sent anything; `must_answer` is not let off.
+/// server says so, and those that `let_off` accepts although this could not be
+/// checked. They are checked again before they are sent anything.
 async fn check_local<'a>(
     path: &Path,
     reg: &ModelRegistry,
     entry: &'a RoleEntry,
-    must_answer: Option<&String>,
-    warnings: &mut Vec<String>,
-) -> anyhow::Result<Vec<(&'a String, LocalMediaModel)>> {
+    let_off: impl Fn(&String, &LocalMediaError) -> bool,
+) -> anyhow::Result<(PerModel<'a, LocalMediaModel>, PerModel<'a, LocalMediaError>)> {
     let mur_home = path.parent().unwrap_or(Path::new("."));
-    let mut answered = Vec::new();
+    let (mut checked, mut unchecked) = (Vec::new(), Vec::new());
     for id in ids(entry) {
         let model = LocalMediaModel::from_entry(id, &reg.models[id], mur_home)?;
         match model.check().await {
-            Err(e @ LocalMediaError::Unreachable { .. }) if must_answer != Some(id) => {
-                warnings.push(format!("`{id}` was not checked: {e}"));
-            }
-            checked => {
-                checked?;
-                answered.push((id, model));
-            }
+            Ok(()) => checked.push((id, model)),
+            Err(e) if let_off(id, &e) => unchecked.push((id, e)),
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(answered)
+    Ok((checked, unchecked))
+}
+
+/// What to tell the user about `id`, which was saved although `why`.
+fn saved_unchecked(entry: &RoleEntry, id: &str, why: &LocalMediaError) -> String {
+    let which = if id == entry.primary {
+        "model"
+    } else {
+        "fallback"
+    };
+    let why = match why {
+        // Its own advice is for somebody who wants to use the model now.
+        LocalMediaError::Unreachable { server, why } => {
+            format!("its server at {server} is not answering ({why})")
+        }
+        why => why.to_string(),
+    };
+    format!(
+        "the {which} `{id}` was saved, but not checked: {why}. MUR checks that it runs on this \
+         machine before it sends it anything"
+    )
 }
 
 fn ids(entry: &RoleEntry) -> impl Iterator<Item = &String> {

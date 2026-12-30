@@ -263,6 +263,46 @@ async fn a_local_only_triage_role_refuses_a_model_that_runs_elsewhere() {
     assert!(reg.roles[TRIAGE_ROLE].privacy_local_only);
 }
 
+/// Like a triage model that may also run elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_only_triage_role_whose_key_is_not_readable_here_is_saved_with_a_warning() {
+    let (_tmp, file) = registry("http://127.0.0.1:1/v1");
+    ModelRegistry::update(&file, |reg| {
+        reg.models.get_mut("local").unwrap().secret = Some(mur_common::secret::SecretRef::Cmd(
+            "false --token=hunter2".into(),
+        ));
+        Ok(())
+    })
+    .unwrap();
+    for local_only in [true, false] {
+        let mut entry = role("local");
+        entry.privacy_local_only = local_only;
+        let warnings = set_role(&file, TRIAGE_ROLE, entry, true).await.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("cmd failed"), "{warnings:?}");
+        assert!(!warnings[0].contains("hunter2"), "{warnings:?}");
+        let reg = ModelRegistry::load_from(&file).unwrap();
+        assert_eq!(reg.roles[TRIAGE_ROLE].privacy_local_only, local_only);
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_that_is_down_is_saved_and_the_warning_says_what_was_skipped() {
+    let sees = server(says("Red.")).await;
+    let (_tmp, file) = registry(&format!("{}/v1", sees.uri()));
+    // Port 1 is reserved and nothing listens there.
+    add_local(&file, "down", "http://127.0.0.1:1");
+    let mut entry = role("local");
+    entry.fallback = Some("down".into());
+    let warnings = set_role(&file, MEDIA_ROLE, entry, true).await.unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for part in ["fallback `down` was saved", "not answering", "test picture"] {
+        assert!(warnings[0].contains(part), "{part}: {warnings:?}");
+    }
+    assert_eq!(saved(&file, MEDIA_ROLE).as_deref(), Some("local"));
+}
+
 #[tokio::test]
 async fn local_only_says_so_when_the_role_does_not_use_it() {
     let (_tmp, file) = registry("http://127.0.0.1:1/v1");
@@ -340,7 +380,7 @@ async fn the_test_picture_switches_thinking_off_the_way_ollama_expects() {
         (
             "POST",
             "/api/show",
-            serde_json::json!({ "capabilities": ["vision"] }),
+            serde_json::json!({ "details": {}, "capabilities": ["vision"] }),
         ),
     ] {
         Mock::given(method(verb))

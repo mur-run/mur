@@ -41,8 +41,14 @@ pub enum LocalMediaError {
     NotSet,
     #[error("models.yaml cannot be read: {0}. If it was just changed, restart the agent")]
     Registry(String),
+    /// It does not run on this machine, or nothing will tell.
     #[error("model `{id}` cannot be used: {why}")]
     Refused { id: String, why: String },
+    /// Its server gave no usable answer when asked, which may pass.
+    #[error("it could not be checked whether `{model}` runs on this machine: {why}")]
+    Unchecked { model: String, why: String },
+    #[error("the key of `{model}` cannot be read: {why}")]
+    Key { model: String, why: String },
     #[error(
         "the model server at {server} is not answering ({why}). Start it and try again. If the \
          model was added after this agent started, restart the agent"
@@ -171,7 +177,7 @@ impl LocalMediaModel {
     pub fn with_key_read(mut self) -> Result<Self, LocalMediaError> {
         if let Some(secret) = &self.secret {
             let key = secret.resolve_blocking();
-            self.key = Some(key.map_err(|e| self.key_unreadable(e))?);
+            self.key = Some(key.map_err(|e| self.key_unreadable(&e))?);
         }
         Ok(self)
     }
@@ -180,30 +186,38 @@ impl LocalMediaModel {
     /// itself. Quick: this never loads the model.
     ///
     /// The server is asked whether it is Ollama, because the entry may not say
-    /// so: `provider: openai` names the protocol, and Ollama speaks it too. A
-    /// server that answers with an error other than "no such page" is refused.
-    /// One that answers 200 without an Ollama version is taken for another
-    /// server, for which the entry is the user's word. One that has an Ollama
-    /// version but does not say where the model runs is refused.
+    /// so: `provider: openai` names the protocol, and Ollama speaks it too. An
+    /// error other than "no such page" leaves the question open, which is an
+    /// error here too. A server that answers 200 without an Ollama version is
+    /// taken for another server, for which the entry is the user's word. One
+    /// that has an Ollama version but does not say where the model runs is
+    /// refused.
     pub async fn check(&self) -> Result<(), LocalMediaError> {
+        self.check_within(Some(CHECK_TIMEOUT)).await
+    }
+
+    /// [`Self::check`] with the time limit of each request. `None`: the caller
+    /// has set one for all of it.
+    async fn check_within(&self, limit: Option<Duration>) -> Result<(), LocalMediaError> {
         let key = tokio::time::timeout(KEY_TIMEOUT, self.key())
             .await
             .unwrap_or_else(|_| {
-                let secs = KEY_TIMEOUT.as_secs();
-                Err(self.failed(format!("its key could not be read within {secs} seconds")))
+                Err(LocalMediaError::Key {
+                    model: self.model.clone(),
+                    why: format!("no answer within {} seconds", KEY_TIMEOUT.as_secs()),
+                })
             })?;
         let key = key.as_ref();
         let root = server_root(&self.base_url);
         let named = self.ollama.get().is_some();
-        if !named && !self.may_be_ollama(root, key).await? {
+        if !named && !self.may_be_ollama(root, key, limit).await? {
             return Ok(());
         }
         let request = self
             .http
             .post(format!("{root}/api/show"))
-            .json(&json!({ "model": self.model }))
-            .timeout(CHECK_TIMEOUT);
-        let resp = self.send(request, key).await?;
+            .json(&json!({ "model": self.model }));
+        let resp = self.send(within(request, limit), key).await?;
         if resp.status() == StatusCode::NOT_FOUND {
             // Ollama without the model, or something in front of Ollama that
             // hides the page. The model may then run in Ollama's cloud.
@@ -215,7 +229,8 @@ impl LocalMediaModel {
             );
             return Err(refused(&self.id, why));
         }
-        let shown: Value = self.reply(resp, key).await?;
+        let shown = self.reply(resp, key).await;
+        let shown = shown.map_err(|why| self.unchecked(why))?;
         // Ollama sets these on a model it forwards to another host.
         let forwarded = ["remote_host", "remote_model"]
             .iter()
@@ -224,6 +239,15 @@ impl LocalMediaModel {
             return Err(refused(
                 &self.id,
                 "Ollama runs this model on another machine".into(),
+            ));
+        }
+        // Every version of Ollama sends this with a model it has.
+        if !shown["details"].is_object() {
+            return Err(refused(
+                &self.id,
+                "Ollama does not say where this model runs (no `details` from `/api/show`). If a \
+                 proxy in front of Ollama answers that page itself, let it through"
+                    .into(),
             ));
         }
         self.ollama.get_or_init(|| root.to_owned());
@@ -236,12 +260,10 @@ impl LocalMediaModel {
         &self,
         root: &str,
         key: Option<&SecretString>,
+        limit: Option<Duration>,
     ) -> Result<bool, LocalMediaError> {
-        let request = self
-            .http
-            .get(format!("{root}/api/version"))
-            .timeout(CHECK_TIMEOUT);
-        let resp = self.send(request, key).await?;
+        let request = self.http.get(format!("{root}/api/version"));
+        let resp = self.send(within(request, limit), key).await?;
         match resp.status() {
             // Some servers answer 200 to every path.
             s if s.is_success() => {
@@ -251,14 +273,17 @@ impl LocalMediaModel {
             StatusCode::NOT_FOUND
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::NOT_IMPLEMENTED => Ok(false),
-            s => Err(refused(
-                &self.id,
-                format!(
-                    "its server answered `{s}` when asked whether it is Ollama, so it is not \
-                     known whether the model runs on this machine. If the server needs a key, \
-                     check the `secret` of the entry"
-                ),
-            )),
+            s => {
+                let hint = match s {
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        ". Check the `secret` of the entry"
+                    }
+                    _ => "",
+                };
+                Err(self.unchecked(format!(
+                    "its server answered `{s}` when asked whether it is Ollama{hint}"
+                )))
+            }
         }
     }
 
@@ -285,17 +310,29 @@ impl LocalMediaModel {
             return Ok(Some(key));
         }
         let key = secret.resolve().await;
-        key.map(Some).map_err(|e| self.key_unreadable(e))
+        key.map(Some).map_err(|e| self.key_unreadable(&e))
     }
 
-    fn key_unreadable(&self, e: mur_common::secret::SecretError) -> LocalMediaError {
-        self.failed(format!("its key cannot be read: {e}"))
+    /// The text ends up in the conversation, so not `e` itself: that has the
+    /// whole command of a `cmd:` secret, where a token can be.
+    fn key_unreadable(&self, e: &mur_common::secret::SecretError) -> LocalMediaError {
+        LocalMediaError::Key {
+            model: self.model.clone(),
+            why: e.log_reason(),
+        }
     }
 
-    /// Send a picture and wait for any answer, so that the next one is quick.
-    /// The caller sets the time limit.
+    /// [`Self::check`], then send a picture and wait for any answer, so that
+    /// the next one is quick. The server may still be busy with a request that
+    /// was given up, so the check may take as long as the model.
     pub async fn load(&self) -> Result<(), LocalMediaError> {
-        self.test_answer().await.map(drop)
+        let load = async {
+            self.check_within(None).await?;
+            self.test_answer().await.map(drop)
+        };
+        tokio::time::timeout(LOAD_TIMEOUT, load)
+            .await
+            .unwrap_or_else(|_| Err(self.timed_out(LOAD_TIMEOUT)))
     }
 
     /// Whether the model can see: it is shown a red picture and asked for the
@@ -327,12 +364,7 @@ impl LocalMediaModel {
     pub async fn ask(&self, ask: Ask<'_>) -> Result<String, LocalMediaError> {
         tokio::time::timeout(ask.timeout, self.answer(&ask))
             .await
-            .unwrap_or_else(|_| {
-                Err(LocalMediaError::TimedOut {
-                    model: self.model.clone(),
-                    secs: ask.timeout.as_secs(),
-                })
-            })
+            .unwrap_or_else(|_| Err(self.timed_out(ask.timeout)))
     }
 
     async fn answer(&self, ask: &Ask<'_>) -> Result<String, LocalMediaError> {
@@ -342,7 +374,8 @@ impl LocalMediaModel {
             .post(format!("{}/chat/completions", self.base_url))
             .json(&self.body(ask));
         let resp = self.send(request, key.as_ref()).await?;
-        let reply: Value = self.reply(resp, key.as_ref()).await?;
+        let reply = self.reply(resp, key.as_ref()).await;
+        let reply = reply.map_err(|why| self.failed(why))?;
         reply["choices"][0]["message"]["content"]
             .as_str()
             .map(str::trim)
@@ -387,26 +420,41 @@ impl LocalMediaModel {
         body
     }
 
+    /// The JSON in `resp`, or what is wrong with it.
     async fn reply(
         &self,
         resp: reqwest::Response,
         key: Option<&SecretString>,
-    ) -> Result<Value, LocalMediaError> {
+    ) -> Result<Value, String> {
         let secrets: Vec<&str> = key.map(|k| k.expose_secret()).into_iter().collect();
         let status = resp.status();
         if !status.is_success() {
             let body = error_reply(resp, &self.base_url, &secrets).await;
-            return Err(self.failed(format!("{status} {body}")));
+            return Err(format!("{status} {body}"));
         }
         json_reply(resp, &self.base_url, &secrets)
             .await
-            .map_err(|e| self.failed(e.to_string()))
+            .map_err(|e| e.to_string())
     }
 
     fn unreachable(&self, e: reqwest::Error) -> LocalMediaError {
         LocalMediaError::Unreachable {
             server: url_origin(&self.base_url),
             why: e.without_url().to_string(),
+        }
+    }
+
+    fn unchecked(&self, why: String) -> LocalMediaError {
+        LocalMediaError::Unchecked {
+            model: self.model.clone(),
+            why,
+        }
+    }
+
+    fn timed_out(&self, limit: Duration) -> LocalMediaError {
+        LocalMediaError::TimedOut {
+            model: self.model.clone(),
+            secs: limit.as_secs(),
         }
     }
 
@@ -424,6 +472,13 @@ fn refused(id: &str, why: String) -> LocalMediaError {
     LocalMediaError::Refused {
         id: id.to_owned(),
         why,
+    }
+}
+
+fn within(request: reqwest::RequestBuilder, limit: Option<Duration>) -> reqwest::RequestBuilder {
+    match limit {
+        Some(limit) => request.timeout(limit),
+        None => request,
     }
 }
 
