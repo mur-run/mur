@@ -356,9 +356,9 @@ pub struct TaskRunner {
     /// Strict by default; only a profile that says `autonomy: continue` gets
     /// the nudge.
     autonomy: mur_common::hitl::Autonomy,
-    /// The tool set, replaced whole by the per-turn MCP refresh (`mcp_refresh`)
-    /// after a hot reload. Readers take a snapshot ([`Self::tools`]), never a
-    /// lock held across a call.
+    /// The tool set, in name order; written only by [`Self::set_tools`], whole,
+    /// at build time and by the per-turn MCP refresh (`mcp_refresh`). Readers
+    /// take a snapshot ([`Self::tools`]), never a lock held across a call.
     tools: std::sync::RwLock<Arc<Vec<Arc<dyn crate::tools::ToolExecutor>>>>,
     /// Re-lists a hot-reloaded MCP server at turn start. `None`: no MCP
     /// servers, or a stub runner.

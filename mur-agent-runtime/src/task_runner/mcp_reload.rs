@@ -39,7 +39,7 @@ impl TaskRunner {
             })
             .await;
         if let Some(tools) = out.tools {
-            *self.tools.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
+            self.set_tools(tools);
         }
         if !out.notices.is_empty() {
             self.mcp_notices

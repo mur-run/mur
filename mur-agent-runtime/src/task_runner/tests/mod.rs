@@ -262,6 +262,7 @@ mod session_override;
 mod startup_waiver;
 mod system_prompt;
 mod tool_allowlist;
+mod tool_order;
 mod truncation;
 mod turn_lease;
 mod turn_retrievable;
