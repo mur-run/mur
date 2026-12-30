@@ -9,7 +9,12 @@ export const SETTINGS_GLYPHS: Record<SettingsSectionId, ReactNode> = {
       <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" />
     </>
   ),
-  models: <path d="M4 7a8 8 0 0 1 16 0v10a8 8 0 0 1-16 0Zm0 0h16" />,
+  models: (
+    <>
+      <ellipse cx="12" cy="6" rx="8" ry="3" />
+      <path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" />
+    </>
+  ),
   updates: (
     <>
       <circle cx="12" cy="12" r="9" />

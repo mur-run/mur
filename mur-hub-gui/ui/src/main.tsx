@@ -17,6 +17,11 @@ if (window.location.hash.startsWith("#/pet/")) {
 
 // Apply the saved theme before first render to avoid a flash of the wrong palette.
 applyTheme(getStoredTheme());
+// The pop-out chat is a dark glass window in both themes (chat-window.css), so
+// it takes the dark tokens; light ones are unreadable on it.
+if (window.location.hash.startsWith("#/chat/")) {
+  document.documentElement.setAttribute("data-theme", "dark");
+}
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

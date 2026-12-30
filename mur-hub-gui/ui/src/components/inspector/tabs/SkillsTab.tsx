@@ -1,3 +1,4 @@
+import { FolderIcon } from "../../FolderIcon";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -201,7 +202,7 @@ export function SkillsTab({
                     onClick={() => revealSkill(s.name)}
                     style={{ marginLeft: 6 }}
                   >
-                    📁
+                    <FolderIcon />
                   </button>
                 </div>
                 {s.addon_id && detail.addons.find(a => a.id === s.addon_id)?.enabled === false && (

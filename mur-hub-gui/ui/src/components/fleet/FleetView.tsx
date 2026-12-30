@@ -5,6 +5,7 @@ import { useT } from "../../i18n";
 import type { AgentEntry } from "../../types";
 import { JOBS_POLL_MS, type FleetSummary, type LabelView } from "./types";
 import { UNGROUPED } from "./fleetLabels";
+import { fleetSubtitle } from "./fleetRow";
 import { FleetCreateModal } from "./FleetCreateModal";
 import { Ico } from "../agents/GridCard";
 import { SourceList } from "../shell/SourceList";
@@ -182,9 +183,8 @@ export function FleetView({ onSelect, requestedName, onRequestHandled }: {
   const rows: SourceRowData[] = fleets.map((f) => ({
     id: f.name,
     name: f.display_name,
-    subtitle: t("fleet.rowSubtitle", { count: f.member_count }),
+    subtitle: fleetSubtitle(f, t),
     status: fleetStatusOf(f),
-    needsYou: f.active_jobs,
     avatar: <span className="fleet-avatar" aria-hidden="true"><Ico>{FLEET_GLYPH}</Ico></span>,
     facets: f.labels.length > 0 ? f.labels : [UNGROUPED],
   }));

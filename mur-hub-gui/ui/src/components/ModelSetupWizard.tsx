@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../i18n";
+import { Dialog } from "./Dialog";
 import { ModelLibrary } from "./ModelLibrary";
 
 export function ModelSetupWizard({
@@ -42,61 +43,60 @@ export function ModelSetupWizard({
   }, [libraryOpen]); // re-probe after connecting
 
   if (!open) return null;
-  return (
-    <div className="wizard-overlay" role="dialog" aria-modal="true" aria-label={t("wizard.models.title")}>
-      <div className="wizard-card">
-        <h2>{t("wizard.models.title")}</h2>
-        {phase === "detect" && <p>{t("wizard.models.detecting")}</p>}
-        {phase !== "detect" && <p className="wizard-summary">{summary}</p>}
-        {phase === "done" ? (
-          <>
-            <p>
-              {t("wizard.models.done")} {summary}
-            </p>
-            <button className="toolbar-btn" onClick={onClose}>
-              OK
-            </button>
-          </>
+  const footer =
+    phase === "done" ? (
+      <button type="button" className="btn btn--primary" onClick={onClose}>{t("common.close")}</button>
+    ) : (
+      <>
+        <button type="button" className="btn btn--secondary" onClick={onClose}>{t("wizard.models.skip")}</button>
+        <button
+          type="button"
+          className="btn btn--secondary"
+          onClick={() => {
+            onClose();
+            onCustomize();
+          }}
+        >
+          {t("wizard.models.customize")}
+        </button>
+        {hasPlan ? (
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={phase !== "ready"}
+            onClick={() => {
+              setPhase("applying");
+              invoke<{ summary: string }>("model_setup_apply_recommended")
+                .then((p) => {
+                  setSummary(p.summary);
+                  setPhase("done");
+                })
+                .catch(() => setPhase("ready"));
+            }}
+          >
+            {t("wizard.models.apply")}
+          </button>
         ) : (
-          <div className="wizard-actions">
-            {hasPlan ? (
-              <button
-                className="toolbar-btn toolbar-btn--primary"
-                disabled={phase !== "ready"}
-                onClick={() => {
-                  setPhase("applying");
-                  invoke<{ summary: string }>("model_setup_apply_recommended")
-                    .then((p) => {
-                      setSummary(p.summary);
-                      setPhase("done");
-                    })
-                    .catch(() => setPhase("ready"));
-                }}
-              >
-                {t("wizard.models.apply")}
-              </button>
-            ) : (
-              <button className="toolbar-btn toolbar-btn--primary" onClick={() => setLibraryOpen(true)}>
-                {t("wizard.models.connect")}
-              </button>
-            )}
-            <button
-              className="toolbar-btn"
-              onClick={() => {
-                onClose();
-                onCustomize();
-              }}
-            >
-              {t("wizard.models.customize")}
-            </button>
-            <button className="toolbar-btn" onClick={onClose}>
-              {t("wizard.models.skip")}
-            </button>
-          </div>
+          <button type="button" className="btn btn--primary" onClick={() => setLibraryOpen(true)}>
+            {t("wizard.models.connect")}
+          </button>
         )}
-        <p className="settings-hint">{t("wizard.models.hint")}</p>
-        <ModelLibrary open={libraryOpen} onClose={() => setLibraryOpen(false)} />
-      </div>
-    </div>
+      </>
+    );
+  // The library is a modal of its own: show one at a time, or the focus trap of
+  // this one keeps the keyboard out of it.
+  if (libraryOpen) return <ModelLibrary open onClose={() => setLibraryOpen(false)} />;
+  return (
+    // First launch only: leaving takes a button, never a stray click or Esc.
+    <Dialog title={t("wizard.models.title")} onClose={onClose} dismissible={false} footer={footer}>
+      {phase === "detect" && <p className="dialog-text">{t("wizard.models.detecting")}</p>}
+      {phase !== "detect" && (
+        <p className="dialog-text">
+          {phase === "done" && <>{t("wizard.models.done")} </>}
+          {summary}
+        </p>
+      )}
+      <p className="settings-hint">{t("wizard.models.hint")}</p>
+    </Dialog>
   );
 }
