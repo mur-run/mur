@@ -474,3 +474,42 @@ fn a_handed_key_wins_only_for_its_own_ref() {
     );
     assert_eq!(handed_or(None, &brave, direct).as_deref(), Some("direct"));
 }
+
+#[test]
+fn fetch_cache_default_yaml_env_precedence() {
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    for v in [
+        "MUR_RESEARCH_FETCH_CACHE_TTL_SECS",
+        "MUR_RESEARCH_FETCH_CACHE_MAX_ENTRIES",
+        "MUR_RESEARCH_FETCH_CACHE_MAX_CHARS",
+    ] {
+        envg.unset_var(v);
+    }
+    let home = std::path::Path::new("/tmp");
+    assert_eq!(
+        load_from_yaml("", home).fetch_cache,
+        FetchCacheCfg::default()
+    );
+    assert_eq!(DEFAULT_MAX_FETCH_CHARS, 20_000);
+
+    let yaml = "research_gateway:\n  fetch_cache_ttl_secs: 5\n  fetch_cache_max_entries: 0\n  fetch_cache_max_chars: 99\n";
+    let c = load_from_yaml(yaml, home).fetch_cache;
+    assert_eq!(c.ttl, Duration::from_secs(5));
+    assert_eq!(c.max_entries, 0, "0 must survive as 'cache disabled'");
+    assert_eq!(c.max_chars, 99);
+
+    envg.set_var("MUR_RESEARCH_FETCH_CACHE_TTL_SECS", "7");
+    envg.set_var("MUR_RESEARCH_FETCH_CACHE_MAX_ENTRIES", "3");
+    envg.set_var("MUR_RESEARCH_FETCH_CACHE_MAX_CHARS", "11");
+    let c = load_from_yaml(yaml, home).fetch_cache;
+    assert_eq!(c.ttl, Duration::from_secs(7));
+    assert_eq!(c.max_entries, 3);
+    assert_eq!(c.max_chars, 11);
+    for v in [
+        "MUR_RESEARCH_FETCH_CACHE_TTL_SECS",
+        "MUR_RESEARCH_FETCH_CACHE_MAX_ENTRIES",
+        "MUR_RESEARCH_FETCH_CACHE_MAX_CHARS",
+    ] {
+        envg.unset_var(v);
+    }
+}

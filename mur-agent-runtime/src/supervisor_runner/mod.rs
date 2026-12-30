@@ -359,6 +359,7 @@ mod chain_switch;
 mod intent_boot;
 mod prepare;
 mod provider;
+pub(crate) mod retrieve_reg;
 
 pub(crate) use boot_config::load_boot_config;
 pub(crate) use prepare::prepare_runtime;

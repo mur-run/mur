@@ -45,6 +45,7 @@ auto:
   mcp: true            # MCP tool outputs
   agent_runtime: true  # agent post_tool_use outputs
   claude_hook: true    # Claude Code PostToolUse hook stdout replacement
+  exempt_tools: []     # exact tool names never compressed, on all three surfaces
 ```
 
 For agent-runtime outputs the gate drops to 10% of the model's context window when
@@ -52,8 +53,22 @@ that is smaller than `min_tokens`. The window comes from `context_window` in
 `~/.mur/models.yaml`; a local model without one (a local `provider` or `vendor`, or
 `billing: local`) is assumed to have 32k. It is read when the agent starts.
 
+`exempt_tools` matches the full name the surface sees: `fetch` does not exempt
+`mcp__research-gateway__fetch`. To exempt one server's tool in one agent, list it
+on that `mcp_servers` entry in the agent's `profile.yaml`; the next tool call
+picks it up without a restart:
+
+```yaml
+mcp_servers:
+  - name: research-gateway
+    command: mur-research-gateway
+    compress_exempt_tools: [fetch]
+```
+
 When fired, the bulky part of the result becomes `{ compressed:true, content, hash, note }`;
-the `note` tells the reader how to `mur_retrieve` the original. The compressor only
+the `note` tells the reader how to `mur_retrieve` the original. An agent runtime
+offloads only when a retrieval route runs without approval: an `ask` rule on every
+route means the output is delivered in full. The compressor only
 collapses a *top-level* array, so for object results MUR compresses the largest
 array-valued field and leaves scalar fields intact. See the `mur-compress` skill
 for the agent-facing guide.
