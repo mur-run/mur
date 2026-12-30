@@ -12,18 +12,20 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub fn spawn(mur_home: PathBuf) {
-    tokio::spawn(async move {
-        loop {
-            let home = mur_home.clone();
-            let next = tokio::task::spawn_blocking(move || pass(&home))
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "shared sweep task failed");
-                    mur_core::cmd::shared::configured(&mur_home).sweep_interval()
-                });
-            tokio::time::sleep(next).await;
-        }
-    });
+    mur_daemon::supervise::spawn("shared-sweep", move || run(mur_home.clone()));
+}
+
+async fn run(mur_home: PathBuf) {
+    loop {
+        let home = mur_home.clone();
+        let next = tokio::task::spawn_blocking(move || pass(&home))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "shared sweep task failed");
+                mur_core::cmd::shared::configured(&mur_home).sweep_interval()
+            });
+        tokio::time::sleep(next).await;
+    }
 }
 
 /// One sweep at the configured retention; returns how long to wait before the

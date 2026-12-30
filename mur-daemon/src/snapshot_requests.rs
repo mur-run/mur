@@ -13,17 +13,19 @@ use mur_common::identity::AgentIdentity;
 use mur_track::snapshot_request::{SNAPSHOT_REQUEST_DIR, SnapshotRequest};
 
 pub fn spawn(mur_dir: PathBuf) {
-    tokio::spawn(async move {
-        let cfg = Config::load_or_default(&mur_dir.join("config.yaml"));
-        let period = std::time::Duration::from_secs(cfg.federation_snapshot.poll_secs);
-        let dir = mur_dir.join(SNAPSHOT_REQUEST_DIR);
-        loop {
-            if let Err(e) = sweep(&mur_dir, &dir, &cfg) {
-                tracing::warn!(error = %e, "snapshot-request sweep failed");
-            }
-            tokio::time::sleep(period).await;
+    mur_daemon::supervise::spawn("snapshot-requests", move || run(mur_dir.clone()));
+}
+
+async fn run(mur_dir: PathBuf) {
+    let cfg = Config::load_or_default(&mur_dir.join("config.yaml"));
+    let period = std::time::Duration::from_secs(cfg.federation_snapshot.poll_secs);
+    let dir = mur_dir.join(SNAPSHOT_REQUEST_DIR);
+    loop {
+        if let Err(e) = sweep(&mur_dir, &dir, &cfg) {
+            tracing::warn!(error = %e, "snapshot-request sweep failed");
         }
-    });
+        tokio::time::sleep(period).await;
+    }
 }
 
 /// Agent names arrive from request FILES (an attacker-writable surface):
@@ -37,23 +39,7 @@ fn valid_agent_name(name: &str) -> bool {
 }
 
 fn sweep(mur_dir: &Path, dir: &Path, cfg: &Config) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|e| e != "yaml") {
-            continue;
-        }
-        // Single-shot either way: a rejected request must not be retried
-        // forever, and a served one is done. Consume, then log the outcome.
-        let verdict = process_one(mur_dir, &path, cfg);
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = verdict {
-            tracing::warn!(request = %path.display(), error = %e, "snapshot request rejected");
-        }
-    }
-    Ok(())
+    mur_daemon::request_inbox::drain(dir, "snapshot", |path| process_one(mur_dir, path, cfg))
 }
 
 fn process_one(mur_dir: &Path, path: &Path, cfg: &Config) -> anyhow::Result<()> {
