@@ -20,7 +20,7 @@ interface Props {
   onSettled?: (hitlId: string) => void;
   /** Called before paint when a line or a form came or went, which moves the
    *  cards below. */
-  onResized?: (hitlId: string) => void;
+  onResized?: () => void;
 }
 
 export function HitlCard({ request, perms, isRunning, answeredElsewhere, othersWaiting, onSettled, onResized }: Props) {
@@ -77,8 +77,8 @@ export function HitlCard({ request, perms, isRunning, answeredElsewhere, othersW
   useLayoutEffect(() => {
     if (drawnExtras.current === extras) return;
     drawnExtras.current = extras;
-    onResized?.(request.hitl_id);
-  }, [extras, onResized, request.hitl_id]);
+    onResized?.();
+  }, [extras, onResized]);
 
   // State, because a card that has shrunk stays so, whatever is asked later.
   const [compact, setCompact] = useState(false);
