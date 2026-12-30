@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { HitlRequest, PermissionsView } from "../types";
 import { useT } from "../i18n";
+import { InboxIcon } from "./home/InboxIcon";
 import { alwaysRuleFor, grantHintFor, settledElsewhere, type SettledElsewhere } from "./hitlModel";
 
 interface Props {
@@ -189,7 +190,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
   return (
     <div className="hitl-card">
       <div className="hitl-card__header">
-        <span className="hitl-card__icon">⏸</span>
+        <InboxIcon kind="approval" />
         <span className="hitl-card__title">{t("hitl.gate")}</span>
         <span className="hitl-card__timer">{countdown}</span>
       </div>
@@ -206,7 +207,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
         <div className="hitl-card__reason-form">
           <label className="hitl-card__reason-label">{t("hitl.denyReason")}</label>
           <textarea
-            className="hitl-card__reason-input"
+            className="input"
             placeholder={t("hitl.reasonPlaceholder")}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
@@ -215,14 +216,14 @@ export function HitlCard({ request, perms, isRunning }: Props) {
           />
           <div className="hitl-card__actions">
             <button
-              className="hitl-card__btn hitl-card__btn--deny"
+              className="btn btn--danger hitl-card__btn--deny"
               onClick={() => respond(false, reason || undefined)}
               disabled={busy}
             >
               {t("hitl.confirmDeny")}
             </button>
             <button
-              className="hitl-card__btn hitl-card__btn--cancel"
+              className="btn btn--secondary"
               onClick={() => { setShowReasonInput(false); setReason(""); }}
               disabled={busy}
             >
@@ -233,7 +234,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
       ) : (
         <div className="hitl-card__actions">
           <button
-            className="hitl-card__btn hitl-card__btn--allow"
+            className="btn btn--primary hitl-card__btn--allow"
             onClick={() => respond(true)}
             disabled={busy || !shown}
           >
@@ -241,7 +242,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
           </button>
           {request.session_grant && request.channel_id && (
             <button
-              className="hitl-card__btn hitl-card__btn--always"
+              className="btn btn--secondary hitl-card__btn--always"
               title={t("hitl.sessionHint", { label: request.session_grant.label })}
               onClick={() => respondSession()}
               disabled={busy || !shown}
@@ -251,7 +252,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
           )}
           {always && (
             <button
-              className="hitl-card__btn hitl-card__btn--always"
+              className="btn btn--secondary hitl-card__btn--always"
               title={t("hitl.alwaysHint", { tool: request.tool_name })}
               onClick={() => respondAlways()}
               disabled={busy}
@@ -260,14 +261,14 @@ export function HitlCard({ request, perms, isRunning }: Props) {
             </button>
           )}
           <button
-            className="hitl-card__btn hitl-card__btn--deny"
+            className="btn btn--danger hitl-card__btn--deny"
             onClick={() => respond(false)}
             disabled={busy}
           >
             {t("hitl.deny")}
           </button>
           <button
-            className="hitl-card__btn hitl-card__btn--deny-reason"
+            className="btn btn--secondary hitl-card__btn--deny-reason"
             onClick={() => setShowReasonInput(true)}
             disabled={busy}
           >
@@ -278,7 +279,7 @@ export function HitlCard({ request, perms, isRunning }: Props) {
       {grant && (
         <div className="hitl-card__grant">
           <span>{t("hitl.grantHint")}</span>
-          <button className="hitl-card__btn" onClick={() => doGrant()} disabled={busy || granted}>
+          <button className="btn btn--secondary" onClick={() => doGrant()} disabled={busy || granted}>
             {granted ? "✓" : t("hitl.grant", { verb: grant.verb, path: grant.path })}
           </button>
         </div>

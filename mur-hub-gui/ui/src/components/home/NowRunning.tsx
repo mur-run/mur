@@ -6,6 +6,7 @@ import {
   ordinalLabel,
   relativeTime,
   stateBadge,
+  stateLabel,
 } from "../../work/format";
 import { isActivityChannel, isRunningChannel } from "./useChannels";
 import { PetFace } from "../PetFace";
@@ -97,7 +98,7 @@ export function NowRunning({
                   {channelTitle(ch, names)}
                 </span>
                 <span className={`work-badge work-badge--${stateBadge(ch.state)}`}>
-                  {ch.state}
+                  {stateLabel(ch.state, t)}
                 </span>
                 <span className="home-run-row__meta">
                   {relativeTime(ch.updated_at, nowMs)}

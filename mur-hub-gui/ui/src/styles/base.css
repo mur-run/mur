@@ -13,5 +13,19 @@ body {
 /* WebKit's UA button color is near-black regardless of theme; inherit the
    themed text color so buttons stay readable in dark mode. */
 button { font-family: inherit; color: inherit; }
+/* Native controls start from the theme, not the browser's black-on-white box.
+   `:where` keeps this at zero specificity, so any component class wins. */
+:root { color-scheme: light dark; accent-color: var(--color-brand); }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+:where(input:not([type="checkbox"], [type="radio"], [type="range"]), select, textarea) {
+  min-height: 28px; padding: 4px 8px; font: inherit; font-size: 13px;
+  color: var(--text-primary); background: var(--surface-secondary);
+  border: 1px solid var(--border-line); border-radius: var(--radius-sm);
+}
+:where(input:not([type="checkbox"], [type="radio"], [type="range"]), select, textarea):focus-visible {
+  border-color: var(--focus-ring); box-shadow: var(--shadow-focus-field);
+}
+::placeholder { color: var(--text-tertiary); opacity: 1; }
 :focus-visible { outline: none; box-shadow: var(--shadow-focus); border-radius: var(--radius-md); }
 ::selection { background: var(--color-brand-soft); }

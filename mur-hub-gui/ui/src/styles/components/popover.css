@@ -2,7 +2,7 @@
 .popover {
   display: flex;
   flex-direction: column;
-  width: 300px;
+  width: 100%;
   height: 100vh;
   background: var(--surface-card);
   border: 1px solid var(--border-line);
@@ -51,8 +51,13 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 12px;
+  width: calc(100% - 12px);
+  padding: 8px 10px;
   margin: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
   border-radius: var(--radius-md);
   text-align: left;
   cursor: pointer;
@@ -62,18 +67,8 @@
   background: var(--color-brand-soft);
 }
 
-.agent-row__avatar {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: var(--fw-bold);
-  color: #fff;
-  flex-shrink: 0;
-}
+/* PetFace fills its box, so the box sets the size. */
+.agent-row__avatar { display: flex; flex: none; width: 28px; height: 28px; }
 
 .agent-row__info {
   flex: 1;
@@ -82,7 +77,8 @@
   min-width: 0;
 }
 .agent-row__name {
-  font-weight: var(--fw-semi);
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -92,19 +88,6 @@
   color: var(--text-secondary);
 }
 
-.agent-row__status {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
-}
-.agent-row__status--run {
-  background: var(--green-500);
-  animation: breathe-ring 2.4s ease-in-out infinite;
-}
-.agent-row__status--idle {
-  background: var(--status-idle);
-}
 
 /* ── Footer ───────────────────────────────────────────────────────────── */
 .popover__footer {

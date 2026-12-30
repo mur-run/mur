@@ -2,6 +2,7 @@
 /* The .md wrapper holds rendered agent/chat content. Tighten the UA block
    margins so a bubble doesn't carry leading/trailing whitespace, and theme
    the block elements for the dark surface. */
+.md { white-space: normal; }
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
 

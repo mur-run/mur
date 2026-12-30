@@ -49,9 +49,9 @@ export function SpecEval({ agentName, onDone, doneLabel }: Props) {
     // value is 1–5; map to percentage
     const pct = Math.round(((value - 1) / 4) * 100);
     const color =
-      value >= 4 ? "var(--color-success, #22c55e)" :
-      value >= 3 ? "var(--color-warn, #f59e0b)" :
-                   "var(--color-error, #ef4444)";
+      value >= 4 ? "var(--text-success)" :
+      value >= 3 ? "var(--text-warning)" :
+                   "var(--text-danger)";
     return (
       <span
         className="wz-eval-bar"

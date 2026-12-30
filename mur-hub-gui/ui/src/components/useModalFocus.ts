@@ -36,7 +36,8 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>) {
       made.push(el);
     }
 
-    (focusables(dialog)[0] ?? dialog).focus();
+    const wanted = dialog.querySelector<HTMLElement>("[data-autofocus]");
+    (wanted ?? focusables(dialog)[0] ?? dialog).focus();
 
     function onKey(e: KeyboardEvent) {
       if (e.key !== "Tab" || !dialog) return;

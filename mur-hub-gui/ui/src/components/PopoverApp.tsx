@@ -20,7 +20,8 @@ function groupByCategory(agents: AgentEntry[]) {
 
 export function PopoverApp() {
   const { t } = useT();
-  const { agents } = useAgents();
+  const { agents, runtimeStatuses } = useAgents();
+  const runtime = new Map(runtimeStatuses.map((r) => [r.name, r.state]));
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -111,7 +112,7 @@ export function PopoverApp() {
           <div key={cat} className="agent-group">
             <div className="agent-group__header">{t(`category.${cat}` as Parameters<typeof t>[0])}</div>
             {groups[cat].map((agent) => (
-              <AgentRow key={agent.name} agent={agent} />
+              <AgentRow key={agent.name} agent={agent} runtime={runtime.get(agent.name)} />
             ))}
           </div>
         ))}

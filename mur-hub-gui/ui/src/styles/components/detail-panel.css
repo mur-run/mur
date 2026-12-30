@@ -88,7 +88,7 @@
   color: var(--text-primary);
 }
 .detail-tab--active {
-  color: var(--color-brand);
+  color: var(--color-brand-strong);
   border-bottom-color: var(--color-brand);
 }
 .detail-tab__icon {
@@ -106,7 +106,7 @@
   padding: 18px 20px 24px;
 }
 .detail-error {
-  color: var(--status-failed, #EF4444);
+  color: var(--text-danger);
   font-size: var(--text-base, 13px);
 }
 .detail-loading {
@@ -315,13 +315,13 @@
 }
 /* Selected library row (drives the LibraryInspector). */
 /* ── Phase-1 enable/disable toggle ────────────────────────────────────── */
-.item-card-off {
-  opacity: 0.55;
-}
-.item-card-toggle {
-  margin-right: 6px;
-  cursor: pointer;
-}
+.item-card-off { background: var(--surface-secondary); }
+.item-card-off .item-card-name { color: var(--text-secondary); font-weight: 500; }
+.item-card-toggle { cursor: pointer; }
+.item-card:has(> .item-card-toggle) { display: grid; grid-template-columns: 26px minmax(0, 1fr); justify-items: start; row-gap: 2px; }
+.item-card:has(> .item-card-toggle) > * { grid-column: 2; }
+.item-card > .item-card-toggle { grid-column: 1; grid-row: 1; padding-top: 1px; }
+.item-card-name { display: flex; align-items: center; }
 
 /* ── MCP add form ─────────────────────────────────────────────────────── */
 .mcp-add-form {
@@ -360,7 +360,7 @@
 }
 .item-card-code {
   font-size: var(--text-xs, 11px);
-  color: var(--color-brand);
+  color: var(--color-brand-strong);
   display: block;
   margin-top: 2px;
   word-break: break-all;
@@ -408,46 +408,28 @@
 }
 .badge-sm--official {
   margin-left: 6px;
-  color: var(--color-brand-contrast, #fff);
-  background: var(--color-brand);
+  color: var(--text-on-brand);
+  background: var(--color-brand-fill);
 }
 
 /* ── Save error inline ────────────────────────────────────────────────── */
 .save-error {
-  color: var(--status-failed, #EF4444);
+  color: var(--text-danger);
   font-size: var(--text-xs, 12px);
   margin-top: 4px;
 }
 
 /* ── Save success inline ──────────────────────────────────────────────── */
 .save-ok {
-  color: var(--status-running, #22C55E);
+  color: var(--text-success);
   font-size: var(--text-xs, 12px);
   margin-top: 4px;
 }
 
 /* ── Skill load-status badges ─────────────────────────────────────────── */
-.badge-dead {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm, 4px);
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--status-failed, #EF4444);
-  background: color-mix(in srgb, var(--status-failed, #EF4444) 16%, transparent);
-}
+.badge-dead { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: var(--radius-sm); font-size: var(--text-xs); font-weight: 500; color: var(--text-danger); background: var(--tint-danger); }
 
-.badge-loadable {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm, 4px);
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--status-running, #22C55E);
-  background: color-mix(in srgb, var(--status-running, #22C55E) 16%, transparent);
-}
+.badge-loadable { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: var(--radius-sm); font-size: var(--text-xs); font-weight: 500; color: var(--text-success); background: var(--tint-success); }
 
 /* ── Mobile mirror tab ──────────────────────────────────────────────────── */
 .mobile-tab {
@@ -477,7 +459,7 @@
 }
 .mobile-tab__bubble--user {
   align-self: flex-end;
-  background: var(--accent-blue, #3570C8);
+  background: var(--color-brand-fill);
   color: #fff;
 }
 .mobile-tab__bubble--agent {
@@ -491,7 +473,7 @@
 .notif-section {
   margin-top: 16px;
   padding-top: 14px;
-  border-top: 1px solid var(--border, #2a2a2a);
+  border-top: 1px solid var(--border-line);
 }
 .notif-section__title {
   font-size: 11px;
@@ -514,11 +496,11 @@
   width: 16px;
   height: 16px;
   cursor: pointer;
-  accent-color: var(--accent, #4F46E5);
+  accent-color: var(--color-brand);
 }
 .notif-slider {
   width: 110px;
-  accent-color: var(--accent, #4F46E5);
+  accent-color: var(--color-brand);
 }
 .notif-times {
   display: flex;
@@ -540,8 +522,8 @@
   color: var(--text-secondary, #888);
 }
 .notif-time input[type="time"] {
-  background: var(--bg-input, #1a1a1a);
-  border: 1px solid var(--border, #333);
+  background: var(--surface-secondary);
+  border: 1px solid var(--border-line);
   border-radius: 4px;
   padding: 4px 8px;
   color: var(--text-primary, #e0e0e0);
@@ -565,7 +547,7 @@
   justify-content: space-between;
   margin-top: 16px;
   padding-top: 12px;
-  border-top: 1px solid var(--border, #2a2a2a);
+  border-top: 1px solid var(--border-line);
   cursor: pointer;
   font-size: 12px;
   color: var(--text-secondary, #888);
@@ -667,10 +649,10 @@
   left: 0;
   right: 0;
   z-index: 40;
-  background: var(--surface-popover, #10141d);
+  background: var(--surface-card);
   border: 1px solid var(--border-line, rgba(255,255,255,.08));
   border-radius: var(--radius-md, 10px);
-  box-shadow: 0 24px 60px -20px rgba(0,0,0,.85);
+  box-shadow: var(--shadow-pop);
   overflow: hidden;
 }
 
@@ -681,7 +663,7 @@
   gap: 8px;
   padding: 10px;
   border-bottom: 1px solid var(--border-line, rgba(255,255,255,.08));
-  background: var(--surface-search, #0c0f16);
+  background: var(--surface-secondary);
 }
 .mc-search__icon {
   color: var(--text-tertiary, #6B7688);
@@ -755,7 +737,7 @@
 .mc-opt__check-wrap {
   width: 15px;
   flex: none;
-  color: var(--color-brand, #4A90D9);
+  color: var(--color-brand-strong);
   display: grid;
   place-items: center;
 }
@@ -801,38 +783,12 @@
   border-radius: 999px;
   white-space: nowrap;
 }
-.mc-badge--frontier {
-  background: rgba(74,144,217,.16);
-  color: #8fc0ef;
-  border: 1px solid rgba(74,144,217,.3);
-}
-.mc-badge--local {
-  background: rgba(148,163,184,.14);
-  color: var(--text-secondary, #94A3B8);
-  border: 1px solid rgba(148,163,184,.25);
-}
-.mc-badge--tier-unknown {
-  background: rgba(148,163,184,.10);
-  color: var(--text-tertiary, #6B7688);
-  border: 1px solid rgba(148,163,184,.15);
-}
-.mc-badge--cost {
-  background: rgba(22,163,74,.14);
-  color: #5fd38a;
-  border: 1px solid rgba(22,163,74,.3);
-  font-variant-numeric: tabular-nums;
-}
-.mc-badge--ctx {
-  background: rgba(245,158,11,.14);
-  color: #F59E0B;
-  border: 1px solid rgba(245,158,11,.3);
-}
-.mc-badge--cap {
-  background: rgba(148,163,184,.10);
-  color: var(--text-secondary, #94A3B8);
-  border: 1px solid rgba(148,163,184,.20);
-  text-transform: lowercase;
-}
+.mc-badge--frontier { color: var(--color-brand-strong); background: var(--color-brand-soft); }
+.mc-badge--local { color: var(--text-secondary); background: var(--tint-neutral); }
+.mc-badge--tier-unknown { color: var(--text-secondary); background: var(--tint-neutral); }
+.mc-badge--cost { color: var(--text-success); background: var(--tint-success); font-variant-numeric: tabular-nums; }
+.mc-badge--ctx { color: var(--text-secondary); background: var(--tint-neutral); }
+.mc-badge--cap { color: var(--text-secondary); background: var(--tint-neutral); }
 
 /* ── Keyboard hint footer ── */
 .mc-kbd-foot {
@@ -841,7 +797,7 @@
   gap: 12px;
   padding: 7px 12px;
   border-top: 1px solid var(--border-line, rgba(255,255,255,.08));
-  background: var(--surface-search, #0c0f16);
+  background: var(--surface-secondary);
   font-size: 10.5px;
   color: var(--text-tertiary, #6B7688);
   flex-wrap: wrap;
@@ -862,7 +818,7 @@
   border: none;
   padding: 0;
   cursor: pointer;
-  color: var(--color-brand, #4A90D9);
+  color: var(--color-brand-strong);
   font-size: 10.5px;
   font-family: inherit;
   text-decoration: none;
@@ -891,7 +847,7 @@
   background: none;
   border: 0;
   padding: 10px 12px;
-  color: var(--status-failed);
+  color: var(--text-danger);
   font-weight: var(--fw-semi);
   cursor: pointer;
 }
@@ -902,13 +858,13 @@
 .override-dialog__all { margin-top: 4px; font-weight: var(--fw-semi); }
 .override-dialog__banner {
   white-space: pre-wrap;
-  color: var(--status-failed);
+  color: var(--text-danger);
   border: 1px solid var(--status-failed);
   border-radius: var(--radius-sm);
   padding: 8px;
   font-size: var(--text-xs);
 }
-.override-dialog__result--err { color: var(--status-failed); }
-.override-dialog__result--ok { color: var(--status-running, inherit); }
+.override-dialog__result--err { color: var(--text-danger); }
+.override-dialog__result--ok { color: var(--text-success); }
 .override-badge { display: inline-flex; gap: 6px; align-items: center; }
-.badge--danger { background: var(--status-failed); color: #fff; }
+.badge--danger { background: var(--color-danger-fill); color: #fff; }

@@ -368,7 +368,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
   // Keep the latest content in view.
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, busy, streaming]);
+    // An approval counts too: it has a countdown, so it must not land off-screen.
+  }, [messages, busy, streaming, hitlRequests]);
 
   async function send() {
     const text = input.trim();

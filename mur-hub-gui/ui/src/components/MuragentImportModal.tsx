@@ -268,7 +268,7 @@ export function MuragentImportModal({ isOpen, onClose, initialPath }: Props) {
           {receipt && resolutionView && !modelApplied && (
             <>
               <ReceiptStep receipt={receipt} />
-              <hr style={{ margin: "12px 0", borderColor: "var(--border, #2a2a2a)" }} />
+              <hr style={{ margin: "12px 0", borderColor: "var(--border-line)" }} />
               <ModelResolutionStep
                 receipt={receipt}
                 view={resolutionView}
@@ -336,7 +336,7 @@ function ChooseFileStep({
         {t("modal.import.choose.button")}
       </button>
       {error && (
-        <p style={{ marginTop: 12, color: "var(--color-error, #f44336)", fontSize: 13 }}>
+        <p style={{ marginTop: 12, color: "var(--text-danger)", fontSize: 13 }}>
           {error}
         </p>
       )}
@@ -381,8 +381,8 @@ function ReviewStep({
             padding: 10,
             marginBottom: 12,
             borderRadius: 6,
-            background: "var(--color-error-bg, #2a1010)",
-            color: "var(--color-error, #f44336)",
+            background: "var(--tint-danger)",
+            color: "var(--text-danger)",
             fontSize: 13,
           }}
         >
@@ -427,7 +427,7 @@ function ReviewStep({
       )}
 
       {error && (
-        <p style={{ marginTop: 12, color: "var(--color-error, #f44336)", fontSize: 13 }}>
+        <p style={{ marginTop: 12, color: "var(--text-danger)", fontSize: 13 }}>
           {error}
         </p>
       )}
@@ -450,8 +450,8 @@ function TrustBadge({ inspection }: { inspection: MuragentInspection }) {
           padding: 8,
           marginBottom: 12,
           borderRadius: 6,
-          background: "var(--color-info-bg, #1a2330)",
-          color: "var(--color-info, #6aa9ff)",
+          background: "var(--color-brand-soft)",
+          color: "var(--color-brand-strong)",
           fontSize: 12,
         }}
       >
@@ -466,8 +466,8 @@ function TrustBadge({ inspection }: { inspection: MuragentInspection }) {
         padding: 8,
         marginBottom: 12,
         borderRadius: 6,
-        background: "var(--color-error-bg, #2a1010)",
-        color: "var(--color-error, #f44336)",
+        background: "var(--tint-danger)",
+        color: "var(--text-danger)",
         fontSize: 12,
       }}
     >
@@ -560,8 +560,8 @@ function ReceiptStep({ receipt }: { receipt: InstallReceipt }) {
           padding: 10,
           marginBottom: 8,
           borderRadius: 6,
-          background: "var(--color-success-bg, #102a1a)",
-          color: "var(--color-success, #4caf50)",
+          background: "var(--tint-success)",
+          color: "var(--text-success)",
           fontSize: 13,
         }}
       >
@@ -607,10 +607,10 @@ function ModelResolutionStep({
   if (applied) {
     return (
       <div style={{ padding: "16px 0" }}>
-        <p style={{ color: "var(--success, #4caf50)", marginBottom: 8 }}>
+        <p style={{ color: "var(--text-success)", marginBottom: 8 }}>
           ✅ {t("modal.import.model.configured", { name: receipt.display_name })}
         </p>
-        <p style={{ fontSize: 12, color: "var(--muted, #888)" }}>
+        <p style={{ fontSize: 12, color: "var(--text-tertiary)" }}>
           {t("modal.import.model.changeHint")}
         </p>
       </div>
@@ -627,7 +627,7 @@ function ModelResolutionStep({
   return (
     <div style={{ padding: "8px 0" }}>
       <p style={{ fontWeight: 600, marginBottom: 4 }}>{t("modal.import.model.setup")}</p>
-      <p style={{ fontSize: 13, color: "var(--muted, #888)", marginBottom: 12 }}>
+      <p style={{ fontSize: 13, color: "var(--text-tertiary)", marginBottom: 12 }}>
         {recLabel[view.recommendation]}
         {view.hint && (
           <span>
@@ -675,7 +675,7 @@ function ModelResolutionStep({
         )}
 
         {error && (
-          <p style={{ color: "var(--error, #f44336)", fontSize: 12 }}>{error}</p>
+          <p style={{ color: "var(--text-danger)", fontSize: 12 }}>{error}</p>
         )}
       </div>
 

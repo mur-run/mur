@@ -162,7 +162,7 @@
 }
 
 .ml-prov__name--link {
-  color: var(--color-brand, #4A90D9);
+  color: var(--color-brand-strong);
 }
 
 .ml-logo {
@@ -197,11 +197,7 @@
   color: var(--text-secondary);
   border: 1px solid var(--border-line);
 }
-.ml-pill--local {
-  background: rgba(167, 139, 250, 0.16);
-  color: #c4b5fd;
-  border: 1px solid rgba(167, 139, 250, 0.3);
-}
+.ml-pill--local { color: var(--text-secondary); background: var(--tint-neutral); }
 
 /* ── Right work pane ────────────────────────────────────────────────────── */
 
@@ -312,7 +308,7 @@
   font-family: inherit;
 }
 .ml-seg__btn--on {
-  background: var(--color-brand, #4A90D9);
+  background: var(--color-brand-fill);
   color: #fff;
 }
 .ml-seg__btn:not(.ml-seg__btn--on):hover {
@@ -342,11 +338,11 @@
   gap: 7px;
 }
 .ml-btn--primary {
-  background: var(--color-brand, #4A90D9);
+  background: var(--color-brand-fill);
   color: #fff;
 }
 .ml-btn--primary:hover {
-  background: var(--color-brand-strong, #2F6FB0);
+  background: var(--color-brand-fill-hover);
 }
 .ml-btn:disabled {
   opacity: 0.45;
@@ -356,7 +352,7 @@
 .ml-test-ok {
   font-size: 12px;
   font-weight: 600;
-  color: #5fd38a;
+  color: var(--text-success);
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -480,10 +476,10 @@
 }
 
 .ml-code {
-  background: rgba(30, 35, 50, 0.9);
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
   padding: 1px 5px;
   border-radius: 4px;
-  color: #cfe3f7;
+  color: var(--text-primary);
   font-size: 10.5px;
 }
 
@@ -505,39 +501,12 @@
   border-radius: 999px;
   white-space: nowrap;
 }
-.ml-badge--frontier {
-  background: rgba(74, 144, 217, 0.16);
-  color: #8fc0ef;
-  border: 1px solid rgba(74, 144, 217, 0.3);
-}
-.ml-badge--local {
-  background: rgba(167, 139, 250, 0.16);
-  color: #c4b5fd;
-  border: 1px solid rgba(167, 139, 250, 0.3);
-}
-.ml-badge--in {
-  background: rgba(22, 163, 74, 0.13);
-  color: #5fd38a;
-  border: 1px solid rgba(22, 163, 74, 0.28);
-  font-variant-numeric: tabular-nums;
-}
-.ml-badge--out {
-  background: rgba(245, 158, 11, 0.13);
-  color: #f7c45f;
-  border: 1px solid rgba(245, 158, 11, 0.28);
-  font-variant-numeric: tabular-nums;
-}
-.ml-badge--ctx {
-  background: rgba(148, 163, 184, 0.13);
-  color: var(--text-secondary);
-  border: 1px solid rgba(148, 163, 184, 0.25);
-}
-.ml-badge--reg {
-  background: rgba(74, 144, 217, 0.14);
-  color: #8fc0ef;
-  border: 1px solid rgba(74, 144, 217, 0.3);
-  font-size: 9.5px;
-}
+.ml-badge--frontier { color: var(--color-brand-strong); background: var(--color-brand-soft); }
+.ml-badge--local { color: var(--text-secondary); background: var(--tint-neutral); }
+.ml-badge--in { color: var(--text-success); background: var(--tint-success); font-variant-numeric: tabular-nums; }
+.ml-badge--out { color: var(--text-warning); background: var(--tint-warning); font-variant-numeric: tabular-nums; }
+.ml-badge--ctx { color: var(--text-secondary); background: var(--tint-neutral); }
+.ml-badge--reg { color: var(--color-brand-strong); background: var(--color-brand-soft); }
 
 /* ── Registry list (already-added models — view / edit cost / delete) ────── */
 
@@ -569,12 +538,9 @@
 .ml-btn--ghost:hover {
   color: var(--text-primary);
 }
-.ml-btn--danger {
-  background: rgba(251, 107, 83, 0.14);
-  color: var(--color-accent, #FB6B53);
-}
+.ml-btn--danger { color: var(--text-danger); background: var(--tint-danger); }
 .ml-btn--danger:hover {
-  background: rgba(251, 107, 83, 0.26);
+  background: color-mix(in srgb, var(--status-failed) 18%, transparent);
 }
 
 .ml-edit-row {
@@ -620,14 +586,8 @@
 .ml-chatgpt__logout {
   margin-top: 18px;
 }
-.ml-badge--sub {
-  background: rgba(16, 163, 127, 0.14);
-  color: #0f8a6b;
-}
-.ml-badge--unverified {
-  background: rgba(251, 107, 83, 0.14);
-  color: var(--color-accent, #fb6b53);
-}
+.ml-badge--sub { color: var(--text-success); background: var(--tint-success); }
+.ml-badge--unverified { color: var(--text-warning); background: var(--tint-warning); }
 .ml-mrow__pick {
   display: flex;
   gap: 10px;
@@ -646,7 +606,7 @@
 .ml-confirm {
   margin-top: 14px;
   padding: 12px 14px;
-  border: 1px solid var(--border-strong, rgba(0, 0, 0, 0.15));
+  border: 1px solid var(--border-line);
   border-radius: 10px;
 }
 .ml-confirm__actions {

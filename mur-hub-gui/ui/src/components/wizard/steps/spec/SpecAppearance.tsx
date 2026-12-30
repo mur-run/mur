@@ -153,7 +153,7 @@ export function SpecAppearance({ agentName, onDone }: Props) {
       )}
 
       {rendered && (
-        <p className="wz-hint" style={{ color: "var(--color-success, #4caf50)" }}>
+        <p className="wz-hint" style={{ color: "var(--text-success)" }}>
           {t("wizard.appearance.rendered")}
         </p>
       )}
