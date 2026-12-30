@@ -6980,6 +6980,7 @@ dependencies = [
  "mur-common",
  "mur-compress",
  "mur-git-broker",
+ "mur-model-catalog",
  "mur-monitor",
  "mur-open-items",
  "mur-pty",
@@ -7183,6 +7184,16 @@ dependencies = [
  "tracing",
  "uniffi",
  "uuid",
+]
+
+[[package]]
+name = "mur-model-catalog"
+version = "2.116.6"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
