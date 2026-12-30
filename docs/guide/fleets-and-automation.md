@@ -446,6 +446,13 @@ pages in bounded chunks because the gateway's `fetch` results are exempt from
 compression. `mur agent mcp add --force research-gateway` drops that exemption
 until you rerun `setup`.
 
+A long page arrives in parts of 20,000 characters by default. When the result
+carries `next_start_index`, the worker is told to call `fetch` again from there
+and pass the previous `content_digest` as `expect_digest`; `content_changed`
+means the page changed between reads, and the worker is told to start over. `MUR_RESEARCH_MAX_FETCH_CHARS` sets
+the part size (`0` removes the cap). `search` results are not exempt: large ones
+are compressed, and the worker opens them with `mur_retrieve`.
+
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 
 ### Rendered pages and sources
