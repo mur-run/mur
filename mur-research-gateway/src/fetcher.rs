@@ -92,29 +92,6 @@ fn would_exceed(current_len: usize, chunk_len: usize, max: usize) -> bool {
     current_len.saturating_add(chunk_len) > max
 }
 
-fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title>")? + 7;
-    let end = lower[start..].find("</title>")? + start;
-    Some(html[start..end].trim().to_string())
-}
-
-// ponytail: naive tag-strip. Good enough for claim extraction; swap for a real
-// readability crate only if extraction quality measurably suffers.
-fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Cap `text` to at most `max_chars` characters for the tool result the worker
 /// feeds into its LLM context — a full page can otherwise overflow the model
 /// (deep-research turns died with anthropic 400 "prompt is too long"). Counts
@@ -156,6 +133,7 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, FetchError> {
 /// out research, so a keyed provider that errors degrades to the next one and
 /// ultimately to DDG.
 mod brave;
+mod markup;
 mod page;
 mod providers;
 
@@ -409,7 +387,7 @@ fn inner_text_after_tag(s: &str) -> String {
 }
 
 /// Strip any remaining inline tags (e.g. `<b>` in a title) and collapse
-/// whitespace. Reuses the same tag-stripping idea as `html_to_text`.
+/// whitespace.
 fn strip_tags(s: String) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;

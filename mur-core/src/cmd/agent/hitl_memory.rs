@@ -3,16 +3,13 @@
 //! agent key that signs a revocation, and it is the one reading the log.
 
 use anyhow::Result;
-use mur_common::hitl::{HITL_FORGET_METHOD, HITL_LIST_METHOD};
+use mur_common::hitl::{HASH_SHOWN, HITL_FORGET_METHOD, HITL_LIST_METHOD};
 use serde::Deserialize;
 
 use crate::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
 
 use super::resolve_mur_home;
 
-/// Leading hash characters shown in the table: enough to be a unique prefix
-/// for `forget` on any realistic number of decisions.
-const HASH_SHOWN: usize = 12;
 /// Shown in place of a label for decisions recorded before #1806.
 const NO_LABEL: &str = "(recorded before labels)";
 

@@ -3,6 +3,7 @@
 //! checkpoint is taken, and the signed release row is written. Any failure
 //! voids the release and the call goes to the human as a new request.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use mur_common::hitl::HitlResponse;
@@ -77,6 +78,10 @@ impl GuardedToolCall {
         call: &ToolCallResult,
         r: ReviewerRelease,
     ) -> Result<(), String> {
+        // Another call of this response may have been refused since.
+        if self.denial_ledger.reviewer_held(task_id) {
+            return Err("a person refused a call in this conversation".into());
+        }
         let root = self
             .track_roots
             .lock()
@@ -143,12 +148,30 @@ impl GuardedToolCall {
         Ok(())
     }
 
-    /// A new request for one call, off the reviewer's path. Nothing remembered
-    /// answers it: the void release was not a decision.
+    /// A new request for one call, off the reviewer's path. A no to it counts
+    /// like any other, and so does stopping the turn while it waits.
     async fn ask_again(&self, task_id: &str, call: &ToolCallResult) -> HitlDecision {
+        // The reviewer never gets a raised call, so there is no tier to carry.
+        let (calls, tiers) = (std::slice::from_ref(call), HashMap::new());
+        let ask = self.ask_person(task_id, call);
+        let out = self.or_record(task_id, calls, &tiers, &tiers, ask).await;
+        self.arm_denial_escalation(task_id, calls, &tiers, &tiers, &out);
+        self.arm_reviewer_hold(task_id, &out);
+        out.into_values()
+            .next()
+            .unwrap_or_else(|| refused("no approval decision for this call"))
+    }
+
+    /// Nothing remembered answers it: the void release was not a decision.
+    async fn ask_person(
+        &self,
+        task_id: &str,
+        call: &ToolCallResult,
+    ) -> HashMap<String, HitlDecision> {
         let sink = self.approval_sink(task_id).await;
         let (Some(approvals), Some(notifier)) = (&self.pending_approvals, &sink) else {
-            return refused("no approval channel available");
+            let d = refused("no approval channel available");
+            return HashMap::from([(call.call_id.clone(), d)]);
         };
         let p = pending(
             &self.agent_name,
@@ -173,11 +196,7 @@ impl GuardedToolCall {
             background_watch: Some(&self.parking),
             reviewer_registry: None,
         };
-        let out = self.ask_parked(task_id, &gate, vec![p]).await;
-        self.arm_reviewer_hold(task_id, &out);
-        out.into_values()
-            .next()
-            .unwrap_or_else(|| refused("no approval decision for this call"))
+        self.ask_parked(task_id, &gate, vec![p]).await
     }
 }
 

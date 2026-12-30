@@ -53,10 +53,13 @@ fn a_send_spelled_with_braces_or_marked_by_hand_asks() {
         assert!(tier(cmd) >= RiskTier::NetworkEgress, "{cmd}");
         assert!(one_shot(cmd), "{cmd}");
     }
-    assert_eq!(
-        tier("mur {pty,send} dbg sudo Space reboot Enter"),
-        RiskTier::Privileged
-    );
+    for cmd in [
+        "mur {pty,send} dbg sudo Space reboot Enter",
+        "mur {pty,send} dbg sud o Space reboot Enter",
+        "mur pty send dbg ls Enter; mur {pty,send} dbg sud o Space reboot Enter",
+    ] {
+        assert_eq!(tier(cmd), RiskTier::Privileged, "{cmd}");
+    }
     for cmd in ["mur {pty,capture} dbg", "echo {a,b}", "ls src/{pty,run}"] {
         assert!(!one_shot(cmd), "{cmd}");
     }

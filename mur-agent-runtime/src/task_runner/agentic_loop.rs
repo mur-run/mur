@@ -210,7 +210,7 @@ impl TaskRunner {
                         None => crate::llm::generate_unattended(client, req_try).await,
                     };
                     match result {
-                        Ok(r) => break r,
+                        Ok(r) => break r.with_distinct_call_ids(),
                         // Checked before the blip retry: asking the same
                         // question again only gets the same silence (turn 243).
                         Err(LlmError::InvalidResponse(ref msg))
