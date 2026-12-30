@@ -74,10 +74,14 @@ use std::fmt;
 
 use super::bash_class;
 
+mod awk;
 mod heredoc;
+mod live;
 mod shell_flow;
 mod ssh_args;
 mod subst;
+
+pub(in crate::hitl) use live::UNKNOWN;
 
 use heredoc::{has_marker, strip_heredocs};
 use ssh_args::ssh_target_and_payload;
@@ -155,12 +159,6 @@ const EXTRA_READONLY_HEADS: &[&str] = &[
     "netstat", "ss", "last",
 ];
 
-/// `awk` reads UNLESS its program writes. `print > "f"`, `printf >> "f"` and
-/// `system("…")` all escape, and all of them need a character this test can
-/// look for. Checked against the WHOLE segment, so a redirect hidden inside
-/// the quoted program is still seen.
-const AWK_WRITE_MARKERS: &[&str] = &["system(", ">", "close(", "|&", "ENVIRON["];
-
 /// One parsed token. `quoted` records whether the operator wrapped it, which
 /// is what distinguishes `ssh host 'cd /x && tail f'` (one remote payload)
 /// from `ssh host cd /x && tail f` (a local `tail` after the hop).
@@ -197,12 +195,25 @@ pub enum Token {
 /// Which separator a [`Token::Sep`] was. Most callers only split on it; the
 /// kind matters to one that must tell a well-formed line from one bash would
 /// refuse (`rm a;` runs, `rm a &&` is a syntax error).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Ordered by how little the left side says about whether the right side runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SepKind {
     /// `;` or a newline: a command may end on it.
     Semi,
-    /// `&&`, `||`, `|`: needs a command on its right.
-    Binary,
+    /// `&&`: the right side runs only if the left side ran and succeeded.
+    And,
+    /// `||`: the right side runs only if the left side failed.
+    Or,
+    /// `|`: both sides run, each in a subshell.
+    Pipe,
+}
+
+impl SepKind {
+    /// Does it need a command on its right?
+    pub fn is_binary(self) -> bool {
+        self != Self::Semi
+    }
 }
 
 /// Could bash end this double-quoted string later than its first `"`?
@@ -346,7 +357,7 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             '&' => {
                 if b.get(i + 1) == Some(&'&') {
                     flush!();
-                    out.push(Token::Sep(SepKind::Binary));
+                    out.push(Token::Sep(SepKind::And));
                     i += 2;
                 } else {
                     return None; // background: the command outlives the gate
@@ -354,8 +365,9 @@ pub fn tokenize(line: &str) -> Option<Vec<Token>> {
             }
             '|' => {
                 flush!();
-                out.push(Token::Sep(SepKind::Binary));
-                i += if b.get(i + 1) == Some(&'|') { 2 } else { 1 };
+                let or = b.get(i + 1) == Some(&'|');
+                out.push(Token::Sep(if or { SepKind::Or } else { SepKind::Pipe }));
+                i += if or { 2 } else { 1 };
             }
             c if is_blank(c) => {
                 flush!();
@@ -466,53 +478,62 @@ fn printf_format_writes(fmt: &str) -> bool {
 }
 
 /// Is this one simple command a read, ignoring where it runs?
+///
+/// `printf` and heads that read whatever they are given see the words as
+/// written. Every other rule looks for the argument that writes, so it gets
+/// only what bash surely passes ([`Word::judged`]).
 pub fn segment_is_readonly(seg: &[Word]) -> bool {
-    let Some(head) = seg.first() else {
+    let Some((head, args)) = seg.split_first() else {
         return false;
     };
-    let whole = seg
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    match head.text.as_str() {
-        // `awk` reads unless its program writes or shells out.
-        "awk" | "gawk" | "mawk" => !AWK_WRITE_MARKERS.iter().any(|m| whole.contains(m)),
-        // `cd` moves the cursor, it does not touch bytes.
-        "cd" => true,
-        // `printf` prints, but `-v NAME` assigns a shell variable, `%n`
-        // stores a byte count into the variable its argument names, and a
-        // non-literal format is a value steering the output: require a
-        // literal, flag-free format string with no `%n` directive. The
-        // shell rewrites words before `printf` sees them: a bare glob can
-        // turn into a file named `%n` or `-v`, and `${x:=v}` assigns while
-        // expanding. So the format must not expand at all, and an operand
-        // may only reference a plain name (`$x`, `${x}`), nothing fancier.
-        // An unquoted `~` becomes `$HOME`, which may itself be `%n`; bash
-        // expands it mid-word too when the word looks like `a=~`.
-        "printf" => seg.get(1).is_some_and(|f| {
-            !f.bare_expansion
-                && !f.bare_tilde
-                && !f.text.starts_with('-')
-                && !f.text.contains('$')
-                && !printf_format_writes(&f.text)
-                && seg[2..]
-                    .iter()
-                    .all(|w| !w.text.contains('$') || shell_flow::var_ref(&w.text).is_some())
-        }),
-        other => {
-            if EXTRA_READONLY_HEADS.contains(&other) {
-                return true;
-            }
-            // Delegate to the audited list, carrying the quoting through: a
-            // metacharacter inside a quoted word is data this pass already
-            // unquoted, not an operator, and re-checking the re-joined text
-            // would reject it.
-            let words: Vec<(&str, bool)> =
-                seg.iter().map(|w| (w.text.as_str(), w.quoted)).collect();
-            bash_class::is_readonly_words(&words)
-        }
+    if !head.is_exact() {
+        return false; // which program runs is not known
     }
+    let name = head.text.as_str();
+    if name == "printf" {
+        return printf_only_prints(args);
+    }
+    if EXTRA_READONLY_HEADS.contains(&name) {
+        return true;
+    }
+    let live = |w: &Word| !w.quoted && w.text.contains(bash_class::SHELL_META);
+    if seg.iter().any(live) {
+        return false; // an operator or an expansion handed through: fail-safe
+    }
+    if bash_class::reads_whatever_args(name) {
+        return true;
+    }
+    let Some(args) = args.iter().map(Word::judged).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match name {
+        // `awk` reads unless its program writes or shells out.
+        "awk" | "gawk" | "mawk" => awk::only_reads(&args),
+        _ => bash_class::args_only_read(name, &args),
+    }
+}
+
+/// `printf` prints, but `-v NAME` assigns a shell variable, `%n` stores a
+/// byte count into the variable its argument names, and a non-literal format
+/// is a value steering the output: require a literal, flag-free format string
+/// with no `%n` directive. The shell rewrites words before `printf` sees them:
+/// a bare glob can turn into a file named `%n` or `-v`, and `${x:=v}` assigns
+/// while expanding. So the format must not expand at all, and an operand may
+/// only reference a plain name (`$x`, `${x}`), nothing fancier. An unquoted
+/// `~` becomes `$HOME`, which may itself be `%n`; bash expands it mid-word too
+/// when the word looks like `a=~`.
+fn printf_only_prints(args: &[Word]) -> bool {
+    args.split_first().is_some_and(|(f, operands)| {
+        !f.bare_expansion
+            && !f.bare_tilde
+            && !f.text.starts_with('-')
+            && !f.text.contains('$')
+            && !printf_format_writes(&f.text)
+            && operands
+                .iter()
+                .all(|w| !w.text.contains('$') || shell_flow::var_ref(&w.text).is_some())
+    })
 }
 
 /// Classify a whole `bash` command into a grantable scope, or `None` — which

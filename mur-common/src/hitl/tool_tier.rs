@@ -536,4 +536,7 @@ mod discard_tests;
 mod spelling_tests;
 
 #[cfg(test)]
+mod unsure_value_tests;
+
+#[cfg(test)]
 mod tests;

@@ -16,8 +16,10 @@
 //!   values are visible: no `$`, and no value that could start with `-` once
 //!   expanded (a leading glob or dash), because a value that becomes a flag
 //!   (`rg --pre=CMD`) is exactly how a read is turned into an exec.
-//! - A word that is exactly `$NAME` / `${NAME}` for a bound name is replaced
-//!   by each of its values, and the segment is checked once per value.
+//! - `$NAME` / `${NAME}` is replaced by each value the line binds to it, and
+//!   the segment is checked once per value, as the words bash makes of it
+//!   (`values`). Only where the binding surely ran before (`sure`): bash
+//!   reads whatever it inherited for `$x` in `$x rm y; x=echo`.
 //! - A name bound to a `$(…)` marker (see `subst`) is OPAQUE: its value is
 //!   output nobody saw. `"$NAME"` may then appear only as an argument to a
 //!   sink that prints or compares it — `echo`, `printf` after its format,
@@ -33,11 +35,15 @@
 //! deny-list, where refusing a name would hide its values:
 //! `for X in push; do git "$X"; done` must still be seen as `git push`. There
 //! an uppercase loop name is expanded like any other, and its binding segment
-//! is kept in the output as well. That relaxation is the only difference
-//! between the two modes, and it is limited to `for` loop names:
-//! assignments stay lowercase in both, because binding `IFS=:` would make an
-//! unquoted `$c` unexpandable and lower the line's tier. The raise-only
-//! table in `tool_tier/pr0_raises.rs` pins the result (#2936).
+//! is kept in the output as well. That relaxation is limited to `for` loop
+//! names: assignments stay lowercase in both modes, because binding `IFS=:`
+//! would make an unquoted `$c` unexpandable and lower the line's tier. The
+//! raise-only table in `tool_tier/pr0_raises.rs` pins the result (#2936).
+//!
+//! The scan also reads the values the proof does not rely on: one the line
+//! may not have set yet, and one inside a longer unquoted word (`p$c`). Those
+//! are added to the command as written, never put in its place, so they can
+//! only raise a tier (`tool_tier/unsure_value_tests.rs`).
 //!
 //! Anything else — an unbound `$X`, an unknown keyword form — is left in
 //! place, where the head check refuses it. This pass can only remove words it
@@ -47,12 +53,19 @@ use std::collections::{HashMap, HashSet};
 
 mod arith;
 #[cfg(test)]
+mod binding_tests;
+#[cfg(test)]
 mod depth_tests;
+mod sure;
+mod values;
 
 use super::heredoc::has_marker;
 use super::subst::{MARK, is_marker};
 use super::{SepKind, Token, Word};
 pub(super) use arith::expansion_may_assign;
+use sure::Sure;
+pub(super) use values::plain_ref;
+use values::{fill_all, may_rebind};
 
 /// Keywords that may open a simple command and are not themselves a command.
 const LEADING_KEYWORDS: &[&str] = &["do", "then", "else", "elif", "if", "while", "until", "!"];
@@ -60,6 +73,9 @@ const LEADING_KEYWORDS: &[&str] = &["do", "then", "else", "elif", "if", "while",
 /// Keywords that run nothing and must stand alone in their segment: block
 /// closers, and the two loop jumps (`break 2` is not modelled).
 const STANDALONE_KEYWORDS: &[&str] = &["done", "fi", "break", "continue"];
+
+/// Keywords that start a branch taken only when the one above was not.
+const BRANCHES: &[&str] = &["else", "elif"];
 
 /// Where an opaque value may go: (head, first argument index allowed). These
 /// print or compare a value; none can be steered into running it.
@@ -73,9 +89,6 @@ const TEST_BINARY_OPS: &[&str] = &["=", "!="];
 /// Heads bash runs as the `test` builtin, however the word is quoted or
 /// wherever it came from.
 const TEST_HEADS: &[&str] = &["test", "["];
-
-/// More combinations than this is not a command a reviewer reads; refuse.
-const MAX_EXPANSIONS: usize = 64;
 
 /// A block whose body may run zero times, or not at all: a loop, an `if`,
 /// a `{ …; }` group (after `||` / `&&`) or a `case` arm. Each closer only
@@ -282,10 +295,10 @@ fn referenced_names(w: &str) -> Vec<&str> {
 /// Every name any segment hands to `export`. The export attribute outlives
 /// the line that set it (`export x=ok; x=$(…)` puts the output in the
 /// environment), so this is collected over the whole script, in any order.
-fn exported_names(segs: &[Vec<Word>]) -> HashSet<String> {
+fn exported_names(segs: &[Seg]) -> HashSet<String> {
     let mut out = HashSet::new();
     for seg in segs {
-        let s = strip_keywords(seg);
+        let s = strip_keywords(&seg.words);
         if s.first().is_some_and(|h| !h.quoted && h.text == "export") {
             for w in &s[1..] {
                 let name = w.text.split_once('=').map_or(w.text.as_str(), |(k, _)| k);
@@ -427,31 +440,41 @@ fn resolved_heads(head: &Word, vars: &HashMap<String, Vec<String>>) -> Vec<Strin
     }
 }
 
-/// Group tokens into simple commands, as [`super::segments`] does, marking
-/// the ones that surely run in this shell: both neighbours are `;` or a line
-/// end. After `&&` / `||` a command may be skipped, and each side of a `|`
-/// runs in a subshell whose bindings never come back.
-fn split(tokens: Vec<Token>) -> Vec<(Vec<Word>, bool)> {
+/// One simple command as written, and the separators around it.
+struct Seg {
+    words: Vec<Word>,
+    before: SepKind,
+    then: SepKind,
+}
+
+/// Group tokens into simple commands, as [`super::segments`] does.
+fn split(tokens: Vec<Token>) -> Vec<Seg> {
     let mut out = Vec::new();
-    let mut cur: Vec<Word> = Vec::new();
-    // A `&&` / `||` / `|` stood since the last command ended.
-    let mut after_binary = false;
+    let mut words: Vec<Word> = Vec::new();
+    let mut before = SepKind::Semi;
     for t in tokens {
         match t {
-            Token::Word(w) => cur.push(w),
-            Token::Sep(k) => {
-                let binary = k == SepKind::Binary;
-                if cur.is_empty() {
-                    after_binary |= binary;
-                } else {
-                    out.push((std::mem::take(&mut cur), !after_binary && !binary));
-                    after_binary = binary;
-                }
+            Token::Word(w) => words.push(w),
+            // `a &&` and a line end: the `&&` still decides whether `b` runs.
+            Token::Sep(then) if words.is_empty() => before = before.max(then),
+            Token::Sep(then) => {
+                let words = std::mem::take(&mut words);
+                out.push(Seg {
+                    words,
+                    before,
+                    then,
+                });
+                before = then;
             }
         }
     }
-    if !cur.is_empty() {
-        out.push((cur, !after_binary));
+    if !words.is_empty() {
+        let then = SepKind::Semi;
+        out.push(Seg {
+            words,
+            before,
+            then,
+        });
     }
     out
 }
@@ -487,40 +510,37 @@ fn expand_with(
     in_subst: bool,
     names: Names,
 ) -> Option<(Vec<Vec<Word>>, HashSet<String>)> {
-    let (segs, sure_seps): (Vec<Vec<Word>>, Vec<bool>) = split(tokens).into_iter().unzip();
+    let segs = split(tokens);
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
     let exported = exported_names(&segs);
-    // Where each name is first bound by a segment that surely ran, in this
-    // shell, before anything later on the line: see `is_int` below.
-    let mut sure_at: HashMap<String, usize> = HashMap::new();
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut body: Vec<(usize, Vec<Word>)> = Vec::new();
-    for (idx, seg) in segs.iter().enumerate() {
-        let s = strip_keywords(seg);
-        let keywords = &seg[..seg.len() - s.len()];
-        let opened = head_blocks(seg);
-        let group_head = s
-            .first()
-            .is_some_and(|w| !w.quoted && matches!(w.text.as_str(), "{" | "case"));
-        let top = blocks.is_empty() && keywords.is_empty() && !group_head && sure_seps[idx];
+    let mut sure = Sure::default();
+    // Each command, and the names surely bound when it runs.
+    let mut body: Vec<(HashSet<String>, Vec<Word>)> = Vec::new();
+    for seg in &segs {
+        sure.end(seg.before);
+        let s = strip_keywords(&seg.words);
+        let keywords = &seg.words[..seg.words.len() - s.len()];
+        if keywords.iter().any(|w| BRANCHES.contains(&w.text.as_str())) {
+            sure.other_branch();
+        }
         // `{ {`, `{ if`, `if {`, `{ case`: every opener at the head, in order.
-        blocks.extend(opened);
+        for block in head_blocks(&seg.words) {
+            sure.open(block);
+        }
         if s.is_empty() {
             continue;
         }
         if !s[0].quoted
             && let Some(kind) = closes(&s[0].text)
-            && blocks.pop() != Some(kind)
+            && !sure.close(kind)
+            && names == Names::Proof
         {
             // A closer with nothing of its kind open is not a shape this
             // pass models. The proof refuses rather than guess which block
             // it ends; the deny-list scan keeps going, because dropping the
             // line would hide every value already expanded from it (I4).
-            if names == Names::Proof {
-                return None;
-            }
-            blocks.clear();
+            return None;
         }
         if STANDALONE_KEYWORDS.contains(&s[0].text.as_str()) && !s[0].quoted {
             if s.len() > 1 {
@@ -534,13 +554,13 @@ fn expand_with(
             steering,
         }) = binding(s, names)
         {
-            // A loop header never proves a value: `for n in; do …; done`
-            // runs no iteration and leaves the inherited `n` in place.
-            if top && s[0].text != "for" {
-                sure_at.entry(name.clone()).or_insert(idx);
+            if s[0].text == "for" {
+                sure.bind_loop(&name);
+            } else {
+                sure.bind(&name, seg.before, seg.then);
             }
             if steering {
-                body.push((idx, s.to_vec()));
+                body.push((sure.now().clone(), s.to_vec()));
             }
             if vals.iter().any(|v| v.contains(MARK)) {
                 // `x=a$(…)`: output glued to text word-splits into anything.
@@ -559,29 +579,30 @@ fn expand_with(
             }
             continue;
         }
-        body.push((idx, s.to_vec()));
+        body.push((sure.now().clone(), s.to_vec()));
     }
     // A name that was ever opaque stays opaque, whatever else it was bound to.
     vars.retain(|n, _| !opaque.contains(n));
-    // A name arithmetic may read at segment `at`: every binding on the line
-    // is plain digits (a loop can run a later one first), and one of them
-    // surely ran before `at`, so no inherited value is still in place
-    // (`echo "${a[n]}"; n=1` reads whatever `n` the shell started with).
-    //
-    // `_` is never proved: bash rewrites it to the last argument of every
-    // command, so `_=1; echo x; echo "${a[_]}"` reads `x`.
-    let is_int_at = |at: usize, n: &str| {
-        n != "_"
-            && sure_at.get(n).is_some_and(|&b| b < at)
-            && vars.get(n).is_some_and(|vs| {
-                !vs.is_empty()
-                    && vs
-                        .iter()
-                        .all(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
-            })
-    };
-    for (at, seg) in &body {
-        let is_int = |n: &str| is_int_at(*at, n);
+    // Names whose value the scan is not sure of: another command may change
+    // it, or how it splits, or bash sets it (`$FUNCNAME` is empty whatever
+    // the line assigns). No command a proof accepts sets a variable.
+    let changed = |n: &str| body.iter().any(|(_, seg)| may_rebind(seg, n));
+    let ifs = names == Names::Scan && (vars.contains_key("IFS") || changed("IFS"));
+    let rebound: HashSet<&String> = vars
+        .keys()
+        .filter(|n| names == Names::Scan && (ifs || !is_name(n, true) || changed(n)))
+        .collect();
+    let mut out = Vec::new();
+    for (bound, seg) in &body {
+        let known = |n: &String| bound.contains(n) && !rebound.contains(n);
+        // A name arithmetic may read here: every binding on the line is plain
+        // digits (a loop can run a later one first), and one of them surely
+        // ran, so no inherited value is still in place
+        // (`echo "${a[n]}"; n=1` reads whatever `n` the shell started with).
+        let is_int = |n: &str| {
+            let digits = |v: &String| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
+            known(&n.to_string()) && vars.get(n).is_some_and(|vs| vs.iter().all(digits))
+        };
         if seg
             .iter()
             .any(|w| w.text.contains(MARK) || expansion_may_assign(&w.text, &is_int))
@@ -591,48 +612,31 @@ fn expand_with(
         {
             return None;
         }
-    }
-
-    let mut out = Vec::new();
-    for (_, seg) in body {
-        let mut combos: Vec<Vec<Word>> = vec![Vec::new()];
-        for w in seg {
-            let name = whole_ref_name(&w).filter(|n| vars.contains_key(*n));
-            // An unquoted value on a line that binds `IFS` splits on
-            // characters this pass does not track: `for IFS in s` turns
-            // `xs-delete` into `x -delete`.
-            if name.is_some() && !w.quoted && vars.contains_key("IFS") {
-                return None;
-            }
-            let vals = name.and_then(|n| vars.get(n));
-            match vals {
-                Some(vals) if !vals.is_empty() => {
-                    if combos.len() * vals.len() > MAX_EXPANSIONS {
-                        return None;
-                    }
-                    combos = combos
-                        .into_iter()
-                        .flat_map(|c| {
-                            vals.iter().map(move |v| {
-                                let mut c = c.clone();
-                                c.push(Word {
-                                    text: v.clone(),
-                                    quoted: w.quoted,
-                                    bare_expansion: w.bare_expansion,
-                                    bare_tilde: w.bare_tilde,
-                                    // The value, not `$t`: an expanded
-                                    // word must not read as a reference.
-                                    raw: v.clone(),
-                                });
-                                c
-                            })
-                        })
-                        .collect();
-                }
-                _ => combos.iter_mut().for_each(|c| c.push(w.clone())),
-            }
+        // `for IFS in s` splits `xs-delete` into `x -delete`.
+        if vars.contains_key("IFS")
+            && seg
+                .iter()
+                .any(|w| !w.quoted && whole_ref_name(w).is_some_and(|n| vars.contains_key(n)))
+        {
+            return None;
         }
-        out.extend(combos);
+        let (sure, unsure): (Vec<_>, Vec<_>) = vars
+            .iter()
+            .filter(|(n, _)| {
+                seg.iter()
+                    .any(|w| referenced_names(&w.text).contains(&n.as_str()))
+            })
+            .partition(|(n, _)| known(n));
+        // A name pieced together (`"$t""$u"`) is not one the proof runs.
+        if names == Names::Proof && !seg[0].is_exact() && whole_ref_name(&seg[0]).is_none() {
+            return None;
+        }
+        out.extend(fill_all(seg, &sure, Names::Proof)?);
+        // The deny-list also reads what the proof does not rely on. That is
+        // added, never put in place of the command: it can only raise a tier.
+        if names == Names::Scan && !(sure.is_empty() && unsure.is_empty()) {
+            out.extend(fill_all(seg, &[sure, unsure].concat(), Names::Scan)?);
+        }
     }
     // Beside an opaque value `test -v 'a[x]'` evaluates `x` with no `$` on
     // the line, so every `test` / `[` bash will run is held to a proved

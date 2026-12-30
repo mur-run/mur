@@ -3,10 +3,12 @@
 //! anything not provably read-only returns `false` (→ a normal HITL prompt).
 //! Never auto-approve a write.
 
+use super::dest;
+
 /// Shell metacharacters that can chain, redirect, expand, substitute, or
 /// background — any of them means "more than one simple command", so we refuse
 /// to classify and fall through to a prompt.
-const SHELL_META: &[char] = &[
+pub(super) const SHELL_META: &[char] = &[
     '>', '<', '|', ';', '&', '$', '`', '(', ')', '{', '}', '\n', '\\', '!',
 ];
 
@@ -25,10 +27,9 @@ const SHELL_META: &[char] = &[
 ///   `tree` — `-o FILE` writes the listing to a file.
 ///   `env`  — execs its argv.
 const READONLY_HEADS: &[&str] = &[
-    "cat", "ls", "ll", "pwd", "echo", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg",
-    "which", "type", "file", "stat", "du", "df", "realpath", "dirname", "basename", "printenv",
-    "whoami", "uname", "cut", "diff", "cmp", "shasum", "md5sum", "od", "nl", "tac", "column",
-    "true", "false",
+    "cat", "ls", "ll", "pwd", "echo", "head", "tail", "wc", "grep", "egrep", "fgrep", "which",
+    "type", "stat", "du", "df", "realpath", "dirname", "basename", "printenv", "whoami", "uname",
+    "cut", "diff", "cmp", "shasum", "md5sum", "od", "nl", "tac", "column", "true", "false",
     // Plumbing a poll loop cannot avoid. `sleep` and `seq` touch no bytes at
     // all, and `jq` has no write flag (a `>` is a redirect, and the tokenizer
     // splits on it). They were missing, so one bare `sleep 30` between two
@@ -40,9 +41,16 @@ const READONLY_HEADS: &[&str] = &[
     "sleep", "seq", "jq",
 ];
 
-/// Does `head` only ever read, whatever its arguments? They are data then:
-/// `grep ssh f` runs no `ssh`.
+/// Heads that read unless one flag is given; [`args_only_read`] looks for it.
+const FLAG_CHECKED_HEADS: &[&str] = &["rg", "file"];
+
+/// Is `head` a reader, whose arguments are data? `grep ssh f` runs no `ssh`.
 pub(super) fn is_readonly_head(head: &str) -> bool {
+    reads_whatever_args(head) || FLAG_CHECKED_HEADS.contains(&head)
+}
+
+/// Does `head` only ever read, with any arguments at all?
+pub(super) fn reads_whatever_args(head: &str) -> bool {
     READONLY_HEADS.contains(&head)
 }
 
@@ -57,6 +65,7 @@ const DATE_READONLY_FLAGS: &[&str] = &[
     "-Iseconds",
 ];
 
+mod gh_api;
 mod git;
 mod mur_status;
 mod print_only;
@@ -125,38 +134,6 @@ const TEA_READONLY_NOUNS: &[&str] = &[
 ];
 const TEA_READONLY_VERBS: &[&str] = &["list", "ls", "view", "show", "status"];
 
-/// `gh api` flags that turn a GET into a write. `-f/-F/--field/--raw-field`
-/// switch the default method to POST; `--input` sends a body; `-X/--method`
-/// names one outright. Matched as a prefix so `-XPOST`, `--method=PATCH` and
-/// `-fbody=x` are caught without a flag parser.
-const GH_API_WRITE_FLAGS: &[&str] = &[
-    "-X",
-    "--method",
-    "-f",
-    "-F",
-    "--field",
-    "--raw-field",
-    "--input",
-];
-
-/// Is this `gh api …` tail a plain GET? Fail-safe: any write flag, and the
-/// `graphql` endpoint (a mutation is a query string away), both prompt.
-fn gh_api_is_get<'a>(rest: impl Iterator<Item = &'a str>) -> bool {
-    let mut saw_endpoint = false;
-    for t in rest {
-        if GH_API_WRITE_FLAGS.iter().any(|f| t.starts_with(f)) {
-            return false;
-        }
-        if !t.starts_with('-') && !saw_endpoint {
-            if t == "graphql" {
-                return false;
-            }
-            saw_endpoint = true;
-        }
-    }
-    saw_endpoint
-}
-
 /// `glab` nouns/verbs, same shape as `gh` above (excludes `api`).
 const GLAB_READONLY_NOUNS: &[&str] =
     &["mr", "issue", "repo", "release", "label", "milestone", "ci"];
@@ -207,32 +184,18 @@ pub fn is_readonly_bash(cmd: &str) -> bool {
     if cmd.contains(SHELL_META) {
         return false; // not a single simple command — fail-safe
     }
-    let words: Vec<(&str, bool)> = cmd.split_whitespace().map(|w| (w, false)).collect();
-    is_readonly_words(&words)
+    // Judged on the words bash makes of the line, not on its text: to bash
+    // `-del""ete` is `-delete`, and `*` may be a file named `--pre=sh`.
+    match dest::tokenize(cmd).map(dest::segments).as_deref() {
+        Some([seg]) => dest::segment_is_readonly(seg),
+        _ => false,
+    }
 }
 
-/// The same decision for ONE simple command a real tokenizer already split and
-/// unquoted, each word paired with whether it came from quotes.
-///
-/// Why this exists: a quoted argument is DATA, not syntax. `jq -r '"m=\(.x)"'`
-/// never hands the shell a `(` to interpret, so re-running the raw-text
-/// metacharacter guard over the re-joined words rejects the commonest read
-/// shape in a review session. Only UNQUOTED words get that guard here; the
-/// caller's tokenizer has already refused the expansions a quoted string can
-/// still trigger (`$(…)`, backticks) and split on every real operator.
-pub fn is_readonly_words(words: &[(&str, bool)]) -> bool {
-    if words
-        .iter()
-        .any(|(t, quoted)| !quoted && t.contains(SHELL_META))
-    {
-        return false; // an operator the tokenizer handed through — fail-safe
-    }
-    let whole = words.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(" ");
-    let cmd = whole.as_str();
-    let mut toks = words.iter().map(|(t, _)| *t);
-    let Some(head) = toks.next() else {
-        return false;
-    };
+/// Does `head`, not on [`READONLY_HEADS`], only read when bash passes it
+/// `args`? A word bash still changes ends in [`dest::UNKNOWN`].
+pub(super) fn args_only_read(head: &str, args: &[&str]) -> bool {
+    let mut toks = args.iter().copied();
     match head {
         // `find` reads UNLESS it deletes or executes.
         "find" => {
@@ -242,7 +205,7 @@ pub fn is_readonly_words(words: &[(&str, bool)]) -> bool {
             const FIND_WRITE: &[&str] = &[
                 "-delete", "-exec", "-ok", "-fprint", "-fprintf", "-fls", "-fprint0",
             ];
-            !FIND_WRITE.iter().any(|w| cmd.contains(w))
+            !toks.any(|t| FIND_WRITE.iter().any(|w| t.contains(w)))
         }
         // `git` only for a fixed read-only subcommand set, plus the two
         // subcommands whose read and write modes share a name (`branch`,
@@ -258,7 +221,7 @@ pub fn is_readonly_words(words: &[(&str, bool)]) -> bool {
         "gh" => {
             let noun = toks.next();
             if noun == Some("api") {
-                return gh_api_is_get(toks);
+                return gh_api::is_get(toks);
             }
             let verb = toks.next();
             noun.is_some_and(|n| GH_READONLY_NOUNS.contains(&n))
@@ -317,7 +280,7 @@ pub fn is_readonly_words(words: &[(&str, bool)]) -> bool {
                 t.starts_with('-') && t.contains(FILE_COMPILE_SHORT)
             }
         }),
-        other => READONLY_HEADS.contains(&other),
+        _ => false,
     }
 }
 

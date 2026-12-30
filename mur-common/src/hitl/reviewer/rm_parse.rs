@@ -167,7 +167,7 @@ fn well_formed(toks: &[Token]) -> bool {
             }
         }
     }
-    word_since_sep || last_sep != Some(SepKind::Binary)
+    word_since_sep || !last_sep.is_some_and(SepKind::is_binary)
 }
 
 /// The operands of one `rm` segment.
