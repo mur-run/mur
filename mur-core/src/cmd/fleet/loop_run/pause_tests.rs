@@ -517,6 +517,7 @@ async fn a_pause_between_iterations_names_the_next_one_and_resumes_there() {
                 continue;
             }
             let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let mut text = "findings";
             if req["method"] == "channel/delegate" {
                 seen_turns.fetch_add(1, Ordering::SeqCst);
             } else if req["method"] == "message/send" {
@@ -530,17 +531,13 @@ async fn a_pause_between_iterations_names_the_next_one_and_resumes_there() {
                     )
                     .unwrap();
                 } else {
-                    let delta = serde_json::json!({
-                        "jsonrpc": "2.0", "method": "message/delta",
-                        "params": { "text": "DONE" },
-                    });
-                    let _ = writeln!(w, "{delta}");
+                    text = "DONE";
                 }
             }
             let task = serde_json::json!({
                 "id": req["params"]["task_id"],
                 "status": { "state": "completed" },
-                "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": "findings" }] }],
+                "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": text }] }],
             });
             let reply = serde_json::json!({"jsonrpc":"2.0","id":req["id"],"result":task});
             let _ = writeln!(w, "{reply}");

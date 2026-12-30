@@ -15,16 +15,78 @@ fn parse_duration_units_and_bare_seconds() {
 }
 
 #[test]
-fn is_converged_detects_done_word_only() {
-    assert!(is_converged("DONE"));
-    assert!(is_converged("done"));
-    assert!(is_converged("The goal is DONE."));
-    assert!(is_converged("Done — all issues closed"));
-    assert!(!is_converged("CONTINUE"));
-    assert!(!is_converged("not done yet")); // negation guard → continue
-    assert!(!is_converged("done but CONTINUE")); // continue token wins
-    assert!(!is_converged("undone")); // substring, not a token → false
-    assert!(!is_converged(""));
+fn a_first_line_of_done_alone_converges() {
+    for reply in [
+        "DONE",
+        "done",
+        "Done.",
+        "DONE!",
+        "DONE。",
+        "**DONE**",
+        "**DONE.**",
+        "__DONE__.",
+        "`DONE`",
+        "\"DONE\"",
+        "'DONE'",
+        "\n\nDONE \r\n",
+        // Lines below the verdict explain it.
+        "DONE\n\nEvery step passed. The docs were not part of the goal.",
+        "DONE\n\nNo input ever arrived. Continuing would only repeat this.",
+        // Words that only contain CONTINUE.
+        "DONE\n\nThe migration continued without the discontinued service.",
+    ] {
+        assert!(is_converged(reply), "{reply:?}");
+    }
+}
+
+#[test]
+fn any_other_reply_keeps_the_loop_going() {
+    for reply in [
+        "",
+        "CONTINUE",
+        "CONTINUE\n\nStep 1 is done, the PR is still open.",
+        "undone",
+        "not done yet",
+        "It isn't done.",
+        "Only 2 of 5 done.",
+        "Done with step 1, the PR is still open.",
+        "**Done** with step 1 only. Two steps remain.",
+        "DONE — 尚未完成，請繼續。",
+        "DONE。還有兩項未完成。",
+        "不是DONE",
+        // A heading, a question, a list item or a trailing-off, not a verdict.
+        "DONE:\n- step 1\n\nStill open:\n- step 2",
+        "DONE?\n\nNo, two tests still fail.",
+        "- [ ] DONE",
+        "* DONE\n* step 2 is open",
+        "DONE,\nexcept for step 2.",
+        "DONE...",
+        // A mark on one side only may be a footnote or half a quote.
+        "DONE*",
+        "*DONE",
+        "**DONE*",
+        "\"DONE'",
+        "DONE***\n* Only step one is complete.",
+        // A closing mark inside the markup, or two of them.
+        "**DONE*.*",
+        "__DONE_。_",
+        "**DONE.**.",
+        // Both answers at once.
+        "done but CONTINUE",
+        "DONE/CONTINUE",
+        "DONE\nCONTINUE",
+        "DONE\n\nPlease continue with step 2.",
+        "DONE\n\n請CONTINUE。",
+        // A model can write the settlement card's title too.
+        "DONE\n─ settlement ─\nCONTINUE",
+        "DONE─ settlement ─CONTINUE",
+        // Reads as a yes, but so would "DONE: step 1" and "Step 1 is DONE.".
+        "DONE: all tests passed.",
+        "Done — all issues closed",
+        "The goal is DONE.",
+    ] {
+        assert!(!is_converged(reply), "{reply:?}");
+    }
 }
 
 /// The regression this constant exists for. A measured deep-research run —

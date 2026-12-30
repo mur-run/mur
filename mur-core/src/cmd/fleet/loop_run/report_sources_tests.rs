@@ -58,7 +58,7 @@ fn synthesize(
             output: 1,
             ..Default::default()
         };
-        Ok((text.to_string(), usage))
+        Ok((Some(text.to_string()), usage))
     };
     let (text, synthesis) = compose_report(
         &mut ask,
@@ -109,6 +109,39 @@ fn a_failed_or_empty_repair_keeps_the_first_report_and_its_bill() {
     assert_eq!((text.as_str(), tokens), (UNSOURCED, 11));
     let (text, tokens, _) = compose(&[UNSOURCED, "ok"], true);
     assert_eq!((text.as_str(), tokens), (UNSOURCED, 22));
+}
+
+/// A turn that failed or was cancelled left no report, so there is nothing to
+/// put the marker on, however low the fleet sets the length it asks for. A
+/// failed repair keeps the first report, and every turn is billed.
+#[test]
+fn a_failed_turn_leaves_no_report_and_is_still_billed() {
+    let usage = || TokenUsage {
+        input: 10,
+        output: 1,
+        ..Default::default()
+    };
+    // (the turns' replies, the report, its missing sources, the tokens billed)
+    let cases = [
+        (vec![None], "", vec![], 11),
+        (vec![Some(UNSOURCED), None], UNSOURCED, vec![1, 2], 22),
+    ];
+    for (turns, report, missing, tokens) in cases {
+        let billed = std::cell::Cell::new(0);
+        let mut turns = turns.into_iter();
+        let (text, synthesis) = compose_report(
+            &mut |_| Ok((turns.next().unwrap().map(str::to_string), usage())),
+            "goal",
+            MARKER,
+            "the evidence",
+            0,
+            &|| true,
+            &|u| billed.set(billed.get() + u.total()),
+        )
+        .unwrap();
+        assert_eq!((text.as_str(), synthesis.missing), (report, missing));
+        assert_eq!((synthesis.usage.total(), billed.get()), (tokens, tokens));
+    }
 }
 
 #[test]

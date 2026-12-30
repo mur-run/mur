@@ -211,19 +211,34 @@ pub fn check_guards(
     None
 }
 
-/// Does the router's reply signal completion? True iff a standalone `done`
-/// token appears AND no `continue`/negation token does. This fails SAFE: an
-/// ambiguous, negated ("not done"), or empty reply returns false ("keep
-/// going"), and the cap/deadline/stuck guards still bound the loop. Stopping
-/// early on a false positive is worse than one extra iteration.
+/// Does the router's reply signal completion? The router is asked for one
+/// word, so the run ends only on a first line that is DONE and nothing else
+/// (markup that opens and closes around it and one closing mark aside), and
+/// only when the word CONTINUE appears nowhere in the reply. Lines below the
+/// verdict may explain it. This fails SAFE: any other reply returns false
+/// ("keep going"), even a yes with its reason on the same line ("DONE: all
+/// tests passed"), which cannot be told apart from "DONE: step 1". The
+/// cap/deadline/stuck guards still bound the loop. Stopping early on a false
+/// positive is worse than one extra iteration.
 pub fn is_converged(reply: &str) -> bool {
-    let tokens: Vec<String> = reply
+    const MARKUP: [char; 5] = ['*', '_', '`', '"', '\''];
+    const CLOSING: [char; 4] = ['.', '!', '。', '！'];
+    let first = reply.trim().lines().next().unwrap_or_default().trim_end();
+    let first = first.to_ascii_lowercase();
+    let Some((open, close)) = first.split_once("done") else {
+        return false;
+    };
+    // One closing mark may stand before or after the closing markup, not in it.
+    let close = close
+        .strip_prefix(CLOSING)
+        .or_else(|| close.strip_suffix(CLOSING))
+        .unwrap_or(close);
+    // A lone mark may be a footnote ("DONE*"), so both sides have to match.
+    let alone = open.chars().all(|c| MARKUP.contains(&c)) && open.chars().rev().eq(close.chars());
+    let says_continue = reply
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
-    let has = |t: &str| tokens.iter().any(|w| w == t);
-    has("done") && !has("continue") && !has("not") && !has("incomplete")
+        .any(|w| w.eq_ignore_ascii_case("continue"));
+    alone && !says_continue
 }
 
 /// Did a member write anything newer than `after_seq` that counts as work?

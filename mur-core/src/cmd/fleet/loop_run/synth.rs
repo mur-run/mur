@@ -1,5 +1,7 @@
 use super::*;
 use crate::executor::dag::TokenUsage;
+use mur_agent_runtime::turn_ledger::{self, StopKind};
+use serde::Deserialize as _;
 
 pub(super) fn build_synthesis_prompt(goal: &str, marker: &str, evidence: &str) -> String {
     format!(
@@ -78,15 +80,14 @@ pub(super) fn finalize_synthesis(reply: &str, marker: &str) -> String {
     }
 }
 
+/// The agent's last message in a finished task.
+fn last_reply(task: &serde_json::Value) -> Option<&serde_json::Value> {
+    let messages = task.get("messages")?.as_array()?;
+    messages.iter().rev().find(|m| m["role"] == "agent")
+}
+
 pub(crate) fn extract_task_reply(task: &serde_json::Value) -> String {
-    task.get("messages")
-        .and_then(|m| m.as_array())
-        .and_then(|messages| {
-            messages
-                .iter()
-                .rev()
-                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("agent"))
-        })
+    last_reply(task)
         .and_then(|m| m.get("parts").and_then(|p| p.as_array()))
         .map(|parts| {
             parts
@@ -140,6 +141,10 @@ fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
     }
 }
 
+/// What one ask gave: the router's reply, `None` when its turn failed, and what
+/// the turn used.
+type Asked = (Option<String>, TokenUsage);
+
 /// Ask for the report through `ask` and decide whether it may end the run.
 /// Returns the text to record, what the turns used, and what is unsourced.
 ///
@@ -151,7 +156,7 @@ fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 /// `bill` gets each turn's usage as soon as it returns, so a first turn that
 /// reaches the cost cap is seen by `may_repair`.
 pub(super) fn compose_report(
-    ask: &mut dyn FnMut(&str) -> Result<(String, TokenUsage)>,
+    ask: &mut dyn FnMut(&str) -> Result<Asked>,
     goal: &str,
     marker: &str,
     evidence: &str,
@@ -164,7 +169,11 @@ pub(super) fn compose_report(
         bill(&turn.1);
         anyhow::Ok(turn)
     };
-    let (mut raw, mut usage) = ask(&build_synthesis_prompt(goal, marker, evidence))?;
+    let (raw, mut usage) = ask(&build_synthesis_prompt(goal, marker, evidence))?;
+    let Some(mut raw) = raw else {
+        let missing = Vec::new();
+        return Ok((String::new(), Synthesis { usage, missing }));
+    };
     if !is_substantive(&raw, marker, min_chars) {
         tracing::warn!(
             chars = raw.chars().count(),
@@ -185,7 +194,7 @@ pub(super) fn compose_report(
         )) {
             Ok((repaired, repair_usage)) => {
                 usage = add_usage(usage, repair_usage);
-                if is_substantive(&repaired, marker, min_chars) {
+                if let Some(repaired) = repaired.filter(|r| is_substantive(r, marker, min_chars)) {
                     // A repair that lost sources is worse than the first report.
                     let still_missing = unsourced_citations(&repaired, marker);
                     if still_missing.len() < missing.len() {
@@ -211,8 +220,14 @@ pub(super) fn compose_report(
     Ok((reply, Synthesis { usage, missing }))
 }
 
-/// One router turn: its reply text and what it used.
-fn ask_router(mur_home: &Path, fleet: &Fleet, prompt: &str) -> Result<(String, TokenUsage)> {
+/// One router turn: the finished task and its reply text. The reply is `None`
+/// when the turn failed or was cancelled: what it streamed before that answers
+/// nothing. The task still carries what the turn used.
+fn ask_router(
+    mur_home: &Path,
+    fleet: &Fleet,
+    prompt: &str,
+) -> Result<(serde_json::Value, Option<String>)> {
     let mut streamed = String::new();
     let task = crate::a2a_dial::dial_message_streaming(
         mur_home,
@@ -226,13 +241,34 @@ fn ask_router(mur_home: &Path, fleet: &Fleet, prompt: &str) -> Result<(String, T
         |_hitl| {},
         |_step| {},
     )?;
+    if let Err(cause) = crate::cmd::agent::cli::stream::task_outcome(&task) {
+        tracing::warn!(fleet = %fleet.name, %cause, "fleet loop: the router's turn failed");
+        return Ok((task, None));
+    }
     let final_reply = extract_task_reply(&task);
     let text = if final_reply.trim().is_empty() {
         streamed
     } else {
         final_reply
     };
-    Ok((text, crate::executor::dag::extract_usage(&task)))
+    Ok((task, Some(text)))
+}
+
+/// Did the model end this turn itself? A reply that was cut short (a lost
+/// connection, the output limit, a deadline) may lack the line that takes its
+/// DONE back. The runtime says why a turn stopped in the ledger it attaches to
+/// the reply; a reason this build cannot read counts as cut short. A reply
+/// without a ledger is whole unless the usage says it was truncated.
+fn is_whole(task: &serde_json::Value) -> bool {
+    let ledger = last_reply(task)
+        .and_then(|reply| reply["parts"].as_array())
+        .and_then(|parts| parts.iter().find(|p| p["mimeType"] == turn_ledger::MIME));
+    match ledger {
+        Some(ledger) => {
+            StopKind::deserialize(&ledger["data"]["stop"]).is_ok_and(|stop| stop.is_clean())
+        }
+        None => task["usage"]["truncated"] != true,
+    }
 }
 
 /// Run the router's synthesis turn and record its reply on the fleet channel.
@@ -251,7 +287,10 @@ pub(super) fn synthesize_via_router(
     // Each turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).
     let (reply, synthesis) = compose_report(
-        &mut |prompt| ask_router(mur_home, fleet, prompt),
+        &mut |prompt| {
+            let (task, reply) = ask_router(mur_home, fleet, prompt)?;
+            Ok((reply, crate::executor::dag::extract_usage(&task)))
+        },
         goal,
         marker,
         evidence,
@@ -296,7 +335,11 @@ pub(super) fn record_synthesis(
     )
 }
 
-/// Ask the router agent whether the goal is complete. Streams a one-word reply.
+/// Ask the router agent whether the goal is complete. Only the reply of a turn
+/// the model finished counts, never its thinking: a router thinking aloud
+/// ("maybe continue") has not answered yet. A settlement card under the reply
+/// is judged with it, because nothing in the text proves who wrote one; a card
+/// that says "continue" costs one more iteration.
 pub(super) fn ask_router_done(
     mur_home: &Path,
     fleet: &Fleet,
@@ -328,19 +371,8 @@ pub(super) fn ask_router_done(
             &recent
         },
     );
-    let params = serde_json::json!({
-        "message": { "role": "user", "parts": [{ "kind": "text", "text": prompt }] }
-    });
-    let mut out = String::new();
-    crate::a2a_dial::dial_message_streaming(
-        mur_home,
-        fleet.router_or_concierge(),
-        params,
-        |delta, _thinking, _id| out.push_str(delta),
-        |_hitl| {},
-        |_step| {},
-    )?;
-    Ok(is_converged(&out))
+    let (task, reply) = ask_router(mur_home, fleet, &prompt)?;
+    Ok(is_whole(&task) && reply.is_some_and(|reply| is_converged(&reply)))
 }
 
 #[cfg(test)]

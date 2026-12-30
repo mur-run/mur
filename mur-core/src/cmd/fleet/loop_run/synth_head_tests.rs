@@ -516,6 +516,124 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
     );
 }
 
+/// Which router turns end the run. Its thinking is no answer, and the finished
+/// task's reply wins over the text that was streamed, which only stands in for
+/// a reply the task does not carry. A turn that failed, was cancelled or was
+/// cut short gave no whole answer, even if it had streamed DONE by then.
+#[cfg(unix)]
+#[test]
+fn only_a_whole_reply_is_the_routers_verdict() {
+    use mur_agent_runtime::turn_ledger::{Action, MIME, Outcome, StopKind, TurnLedger, render};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping only_a_whole_reply_is_the_routers_verdict: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let ended = |state: &str, parts: Value| {
+        let reply = json!({ "role": "agent", "parts": parts });
+        json!({ "state": state, "messages": [reply] })
+    };
+    let said = |text: &str| ended("completed", json!([{ "kind": "text", "text": text }]));
+    // A DONE as the runtime settles it: the card under the text, then the
+    // ledger the card was made from.
+    let settled = |outcome: Outcome, stop: StopKind| {
+        let ledger = TurnLedger {
+            actions: vec![Action {
+                tool: "bash".into(),
+                target: "make".into(),
+                outcome,
+                excerpt: None,
+            }],
+            stop,
+            ..Default::default()
+        };
+        let card = render(&ledger);
+        let task = ended(
+            "completed",
+            json!([
+                { "kind": "text", "text": format!("DONE{card}") },
+                { "kind": "data", "mimeType": MIME, "data": ledger },
+            ]),
+        );
+        (card, task)
+    };
+    let (_, finished) = settled(Outcome::Ok, StopKind::EndTurn);
+    let (job_card, job_running) = settled(Outcome::Running("j-1".into()), StopKind::EndTurn);
+    let (cut_card, cut_short) = settled(Outcome::Ok, StopKind::StreamInterrupted);
+    let mut unknown_stop = finished.clone();
+    unknown_stop["messages"][0]["parts"][1]["data"]["stop"] = json!("added_later");
+    let mut no_stop = finished.clone();
+    no_stop["messages"][0]["parts"][1]["data"] = json!({});
+    // Without a ledger, the usage is what says that a reply was cut off.
+    let mut truncated = said("DONE");
+    truncated["usage"] = json!({ "truncated": true });
+    // With one, the ledger decides: a model that was cut off, asked again and
+    // then ended the turn itself has answered.
+    let mut asked_again = finished.clone();
+    asked_again["usage"] = json!({ "truncated": true });
+    // Only the last message is the reply.
+    let mut second_reply = cut_short.clone();
+    let messages = second_reply["messages"].as_array_mut().unwrap();
+    messages.push(finished["messages"][0].clone());
+    let other_data = ended(
+        "completed",
+        json!([
+            { "kind": "text", "text": "DONE" },
+            { "kind": "data", "mimeType": "application/json", "data": { "stop": "sign" } },
+        ]),
+    );
+    assert!(job_card.contains("to continue"), "fixture: {job_card}");
+    // Only the ledger can tell this one apart, not the wording of the card.
+    assert!(!cut_card.contains("continue"), "fixture: {cut_card}");
+
+    // (thinking, streamed text, the finished task, is it done?)
+    let cases = [
+        ("DONE", "", said(""), false),
+        ("Maybe CONTINUE?", "DONE", said("\n"), true),
+        ("", "DONE", said("CONTINUE"), false),
+        ("", "CONTINUE", said("DONE"), true),
+        ("", "DONE", finished, true),
+        ("", "DONE", job_running, false),
+        ("", "DONE", cut_short, false),
+        ("", "DONE", unknown_stop, false),
+        ("", "DONE", no_stop, false),
+        ("", "DONE", truncated, false),
+        ("", "DONE", other_data, true),
+        ("", "DONE", asked_again, true),
+        ("", "DONE", second_reply, true),
+        ("", "DONE", ended("failed", json!([])), false),
+        ("", "DONE", ended("cancelled", json!([])), false),
+    ];
+    let served = cases.clone();
+    let h = Home::new();
+    let sock = h.path().join("r.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    running_lock(h.path(), FLEET_ROUTER, &sock);
+    std::thread::spawn(move || {
+        for (thinking, streamed, task, _) in served {
+            let (conn, _) = listener.accept().unwrap();
+            let mut w = conn.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(conn).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            for (text, is_thinking) in [(thinking, true), (streamed, false)] {
+                let delta = json!({
+                    "jsonrpc": "2.0", "method": "message/delta",
+                    "params": { "text": text, "thinking": is_thinking },
+                });
+                writeln!(w, "{delta}").unwrap();
+            }
+            let reply = json!({ "jsonrpc": "2.0", "id": req["id"], "result": task });
+            writeln!(w, "{reply}").unwrap();
+        }
+    });
+    for case in cases {
+        let done = synth::ask_router_done(h.path(), &fleet(Some(FLEET_ROUTER)), &[]).unwrap();
+        assert_eq!(done, case.3, "{case:?}");
+    }
+}
+
 /// A loop iteration is priced turn by turn at each answering model's own
 /// rate and billing, as a one-shot run is. Before, every token of the
 /// iteration — the subscription member's included — was billed at the
