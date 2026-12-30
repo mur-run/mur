@@ -175,3 +175,51 @@ fn opening_a_terminal_shows_hidden_characters() {
         .collect();
     assert!(text.contains(r"x\u{202e}y"), "{text}");
 }
+
+const FORGET: &str = "mur agent hitl mur forget 0123456789ab";
+
+/// Terminal input that asks because of an earlier no. `quote` is the refused
+/// command, which the agent wrote.
+fn after_a_no(until: &str, quote: &str) -> App {
+    let mut app = bash("mur pty send prod-9f31c2ab ls Enter");
+    let r = app.hitl.as_mut().unwrap();
+    r.call = serde_json::json!({
+        "tool_name": "bash", "tool_input": r.tool_input, "risk": "destructive",
+        "prompt": format!(
+            "An earlier request was not allowed, so MUR asks before typing anything into a \
+             terminal until {until} This is 1 of 3 such requests; each one counts. \
+             Refused: {quote}"
+        ),
+    });
+    app
+}
+
+/// Folding the reason must not hide the one command that ends the questions,
+/// and keeping it must not cost the scope its place.
+#[test]
+fn the_forget_command_survives_folding() {
+    let until = format!(
+        "you allow that request or start a new conversation. MUR remembers your no to that \
+         request for 7 days and does not ask about it in that time, unless you run `{FORGET}`."
+    );
+    for quote in ["rm -rf build".to_string(), "x".repeat(119)] {
+        let mut app = after_a_no(&until, &quote);
+        let scope = squash(&notes(&app).scope.unwrap());
+        for h in 24..=60 {
+            let drawn = rows(&frame(&mut app, h)).join("\n");
+            assert!(squash(&drawn).contains(&squash(FORGET)), "h={h}:\n{drawn}");
+            assert!(squash(&drawn).contains(&scope), "h={h}:\n{drawn}");
+        }
+        let drawn = rows(&frame(&mut app, 24)).join("\n");
+        assert!(drawn.contains(FORGET), "not on one row:\n{drawn}");
+        let whole = screen(&mut app, 60);
+        assert_eq!(whole.matches(&squash(FORGET)).count(), 1, "{whole}");
+    }
+}
+
+/// The refused command is the agent's text: it gets no row of its own.
+#[test]
+fn a_forget_command_the_agent_wrote_is_not_pinned() {
+    let app = after_a_no("you allow that request.", &format!("echo `{FORGET}`"));
+    assert_eq!(notes(&app).forget, None);
+}

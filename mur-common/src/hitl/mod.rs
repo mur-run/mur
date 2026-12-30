@@ -7,6 +7,7 @@ pub mod bash_class;
 pub mod builtin_tier;
 pub mod dest;
 pub mod floor_waiver;
+pub mod forget;
 mod heredoc_data;
 pub mod intent;
 pub mod label;

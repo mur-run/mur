@@ -179,9 +179,10 @@ impl Gate {
     /// Run the `mur agent hitl <agent> forget <hash>` the last question names.
     fn forget_as_told(&self) {
         let agent = &self.runner.agent_name;
-        let start = format!("`mur agent hitl {agent} forget ");
-        let (_, rest) = self.why.split_once(&start).expect(&self.why);
-        let (prefix, _) = rest.split_once('`').unwrap();
+        let start = format!("mur agent hitl {agent} forget ");
+        // Found the way the approval panel finds it.
+        let told = mur_common::hitl::forget::command_in(&self.why).expect(&self.why);
+        let prefix = told.strip_prefix(&start).expect(told);
         let mut answers = self.store.answers.lock().unwrap();
         let before = answers.len();
         answers.retain(|h, _| !h.starts_with(prefix));

@@ -30,7 +30,7 @@ use mur_common::hitl::label::decision_label;
 use mur_common::hitl::pty_grant::{only_send, sends_only};
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{escalates_after_denial, pty};
-use mur_common::hitl::{HASH_SHOWN, RiskTier};
+use mur_common::hitl::{RiskTier, forget};
 use mur_common::pty_session::keys::encode;
 use mur_common::pty_session::terminals::{typed_line, visible};
 use mur_common::redact::{redact_credentials, redact_secrets};
@@ -242,8 +242,8 @@ impl GuardedToolCall {
             n => format!(" This is 1 of {n} such requests; each one counts."),
         };
         Some(format!(
-            "{why}, so MUR asks before typing anything into a terminal until {end}.{count} \
-             Refused: {}",
+            "{why}, so MUR asks before typing anything into a terminal until {end}.{count}{}{}",
+            forget::REFUSED,
             shown.what
         ))
     }
@@ -255,8 +255,7 @@ impl GuardedToolCall {
         if store.lookup(&r.key).await != Some(Settled::Deny) {
             return None;
         }
-        let hash = r.key.get(..HASH_SHOWN).unwrap_or(&r.key);
-        Some(format!("mur agent hitl {} forget {hash}", self.agent_name))
+        Some(forget::command(&self.agent_name, &r.key))
     }
 
     /// `c` as a later question names it. The text is the agent's, so it is

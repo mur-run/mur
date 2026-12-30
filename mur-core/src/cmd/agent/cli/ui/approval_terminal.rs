@@ -2,6 +2,7 @@
 //! that on screen. The call can be folded; these rows cannot, because a person
 //! who does not see them does not know what the answer allows.
 
+use mur_common::hitl::forget;
 use mur_common::hitl::intent::command;
 use mur_common::hitl::shown;
 use mur_common::pty_session::card::{Card, start_warning};
@@ -23,6 +24,9 @@ pub(super) const SCOPE_HIDDEN_WORD: &str = "(needs a taller window)";
 /// The no-body hint for a call that carries a warning.
 pub(super) const WARNING_HINT: &str = "⚠ Ctrl+O shows a warning about this call: read it first";
 
+/// Leads the row with [`Notes::forget`].
+const FORGET_LEAD: &str = "to be asked again: ";
+
 /// The notes as text, for the panel and for the Ctrl+O view.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Notes {
@@ -32,6 +36,9 @@ pub(crate) struct Notes {
     pub(crate) warning: Option<&'static str>,
     /// `2 = …`: everything the session answer covers.
     pub(crate) scope: Option<String>,
+    /// The command that ends the questions, out of the reason for this one.
+    /// The reason has it already, so it is drawn only when that is folded.
+    pub(super) forget: Option<String>,
 }
 
 impl Notes {
@@ -47,10 +54,15 @@ impl Notes {
             opened_with,
             warning,
             scope: scope_text(req, origin),
+            forget: req.call["prompt"]
+                .as_str()
+                .and_then(forget::command_in)
+                .map(str::to_owned),
         }
     }
 
-    /// Every note, one per line, in the order the panel shows them.
+    /// Every note the call itself does not have, one per line, in the order the
+    /// panel shows them.
     pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
         [
             self.typed.as_deref(),
@@ -96,6 +108,8 @@ pub(super) struct Body {
     /// Where the input goes, and any warning.
     pub(super) pinned: Vec<Line<'static>>,
     pub(super) scope: Vec<Line<'static>>,
+    /// Drawn only when the call, which has the same command, is folded.
+    forget: Vec<Line<'static>>,
 }
 
 /// The rows to draw, and whether they include the scope.
@@ -123,10 +137,14 @@ impl Body {
             pinned.extend(row(warning, theme.warn));
         }
         let scope = notes.scope.as_deref();
+        let forget = notes.forget.as_deref();
         Self {
             call,
             pinned,
             scope: scope.map(|s| row(s, theme.muted)).unwrap_or_default(),
+            forget: forget
+                .map(|c| row(&format!("{FORGET_LEAD}{c}"), theme.text))
+                .unwrap_or_default(),
         }
     }
 
@@ -137,7 +155,7 @@ impl Body {
     /// Fewest rows that show every note whole and still some of the call.
     /// 0 when there are no notes: then the panel's usual limits apply.
     pub(super) fn wants(&self) -> usize {
-        let notes = self.pinned.len() + self.scope.len();
+        let notes = self.pinned.len() + self.scope.len() + self.forget.len();
         if notes == 0 {
             0
         } else {
@@ -149,8 +167,9 @@ impl Body {
         self.call.len().min(usize::from(BODY_MIN_ROWS))
     }
 
-    /// Fit into `room` rows by folding the call only. The scope goes first when
-    /// there is no room for it; `None` when the other notes do not fit either.
+    /// Fit into `room` rows by folding the call only. With too little room the
+    /// forget command goes first, then the scope; `None` when the other notes
+    /// do not fit either.
     pub(super) fn draw(mut self, room: usize, theme: &'static Theme) -> Option<Drawn> {
         let min = self.pinned.len() + self.call_min();
         if min > room {
@@ -159,6 +178,10 @@ impl Body {
         let scope = !self.scope.is_empty() && min + self.scope.len() <= room;
         if scope {
             self.pinned.append(&mut self.scope);
+        }
+        let folded = self.call.len() + self.pinned.len() > room;
+        if folded && self.pinned.len() + self.forget.len() + self.call_min() <= room {
+            self.pinned.splice(0..0, self.forget);
         }
         let mut rows = fold(self.call, room - self.pinned.len(), theme);
         rows.append(&mut self.pinned);
