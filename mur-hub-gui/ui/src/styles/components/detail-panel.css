@@ -209,6 +209,7 @@
   border-color: var(--color-brand);
   box-shadow: 0 0 0 3px rgba(74, 144, 217, 0.18);
 }
+.style-thumb.is-selected:focus-visible { box-shadow: var(--shadow-focus); }
 .style-thumb__label {
   font-size: var(--text-xs, 11px);
   font-weight: var(--fw-semi, 600);
@@ -310,7 +311,7 @@
   cursor: pointer;
 }
 .item-card-remove:hover {
-  background: var(--status-failed);
+  background: var(--color-danger-fill);
   color: #fff;
 }
 /* Selected library row (drives the LibraryInspector). */
@@ -467,7 +468,8 @@
   background: var(--surface-secondary);
 }
 .mobile-tab__text { font-size: var(--text-sm); }
-.mobile-tab__time { font-size: var(--text-xs); opacity: 0.6; }
+.mobile-tab__time { font-size: var(--text-xs); }
+.mobile-tab__bubble--agent .mobile-tab__time { color: var(--text-secondary); }
 
 /* ── Notification budget section ── */
 .notif-section {
@@ -665,6 +667,9 @@
   border-bottom: 1px solid var(--border-line, rgba(255,255,255,.08));
   background: var(--surface-secondary);
 }
+/* The input has no box of its own, so its row shows the focus. Inset: the
+   popover clips anything drawn outside it. */
+.mc-search:focus-within { box-shadow: var(--shadow-focus-inset); }
 .mc-search__icon {
   color: var(--text-tertiary, #6B7688);
   flex: none;
@@ -702,7 +707,6 @@
   padding: 10px 10px 5px;
 }
 .mc-group__count {
-  opacity: .7;
   font-weight: 600;
 }
 

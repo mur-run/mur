@@ -211,6 +211,11 @@ export function channelEventsToMessages(events: ChannelEvent[]): ChatMsg[] {
   return out;
 }
 
+/** Whether a batch on screen still has a card without an answer. */
+function stillWaiting(batch: Element | null): boolean {
+  return !!batch?.isConnected && batch.querySelector(".hitl-card:not(.hitl-card--resolved)") !== null;
+}
+
 interface Props {
   agentName: string;
   displayName: string;
@@ -271,6 +276,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
   // state without re-subscribing (a stale closure would skip the guard).
   const busyRef = useRef(false);
   const endRef = useRef<HTMLDivElement>(null);
+  // The approval batch the log was last moved to.
+  const shownBatchRef = useRef<Element | null>(null);
   const thinkRef = useRef<HTMLDivElement>(null);
 
   // Keep the busy mirror in sync for the channel-updated listener's guard.
@@ -365,18 +372,29 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
     };
   }, [agentName]);
 
-  // Keep the latest content in view.
+  // Keep the latest content in view, but never move an approval being read.
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-    // An approval counts too: it has a countdown, so it must not land off-screen.
-  }, [messages, busy, streaming, hitlRequests]);
+    if (!stillWaiting(shownBatchRef.current)) endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, busy, streaming]);
+
+  // An approval has a countdown, so it must not land off-screen. Show it from its
+  // top: a long command must be read from the start. Answering does not move the
+  // log: that would put the next card's Allow under a double click.
+  useEffect(() => {
+    if (stillWaiting(shownBatchRef.current)) return;
+    const newest = hitlRequests.length > 0 ? (endRef.current?.previousElementSibling ?? null) : null;
+    shownBatchRef.current = newest;
+    newest?.scrollIntoView({ block: "start" });
+  }, [hitlRequests]);
 
   async function send() {
     const text = input.trim();
     if (!text || busy) return;
     setInput("");
-    // Sending moves the conversation on; the old proposal no longer applies.
+    // Sending moves the conversation on; the old proposal no longer applies, and
+    // an approval left open by a stopped turn must not hold the log.
     chipDispatch({ type: "dismiss" });
+    shownBatchRef.current = null;
     setMessages((m) => [...m, { role: "user", text }]);
     setBusy(true);
     streamingRef.current = "";

@@ -76,12 +76,10 @@
   flex-direction: column;
   min-width: 0;
 }
+.agent-row__name, .agent-row__category { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent-row__name {
   font-size: 13px;
   font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .agent-row__category {
   font-size: var(--text-xs);

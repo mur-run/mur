@@ -87,7 +87,7 @@ export function ModelSetupWizard({
   // this one keeps the keyboard out of it.
   if (libraryOpen) return <ModelLibrary open onClose={() => setLibraryOpen(false)} />;
   return (
-    // Shown once, ever: leaving takes a button, never a stray click or Esc.
+    // First launch only: leaving takes a button, never a stray click or Esc.
     <Dialog title={t("wizard.models.title")} onClose={onClose} dismissible={false} footer={footer}>
       {phase === "detect" && <p className="dialog-text">{t("wizard.models.detecting")}</p>}
       {phase !== "detect" && (

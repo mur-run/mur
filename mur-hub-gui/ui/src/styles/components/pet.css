@@ -143,7 +143,7 @@ body.pet-window {
   transition: background var(--dur-fast);
 }
 .pet-menu-item:hover { background: var(--surface-hover); }
-.pet-menu-item--danger { color: var(--color-accent); }
+.pet-menu-item--danger { color: var(--text-danger); }
 .pet-menu-divider { border: none; border-top: 1px solid var(--border-line); margin: 3px 0; }
 
 /* ── Drag ghost ───────────────────────────────────────────────────────── */

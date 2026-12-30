@@ -193,7 +193,6 @@
   line-height: 1;
 }
 .stat__n--run { color: var(--text-success); }
-.stat__n--cor { color: var(--color-accent); }
 .stat__l {
   font-size: var(--text-xs);
   color: var(--text-secondary);
@@ -518,7 +517,7 @@
 }
 
 .conv-close:hover {
-  background: var(--status-failed);
+  background: var(--color-danger-fill);
   color: #fff;
 }
 
@@ -583,7 +582,7 @@
 }
 
 .conv-panel__close:hover {
-  background: var(--status-failed);
+  background: var(--color-danger-fill);
   color: #fff;
 }
 

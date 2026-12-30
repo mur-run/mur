@@ -73,7 +73,7 @@
   background: var(--color-brand-fill); border-color: transparent; color: #fff;
 }
 .wizard-step.is-current .wizard-step__circle {
-  border-color: var(--color-accent); color: var(--color-accent-strong);
+  border-color: var(--color-accent); color: var(--text-primary);
   box-shadow: 0 0 0 4px rgba(251, 107, 83, 0.15);
 }
 .wizard-step__label {

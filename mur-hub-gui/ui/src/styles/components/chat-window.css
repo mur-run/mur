@@ -199,7 +199,7 @@
 
 .cw-rail__ch-hash {
   font-size: 13px;
-  opacity: 0.5;
+  color: var(--text-tertiary);
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -211,7 +211,6 @@
   font-size: 10px;
   font-family: var(--font-mono, ui-monospace, monospace);
   color: var(--text-tertiary);
-  opacity: 0.7;
   flex-shrink: 0;
 }
 
@@ -405,7 +404,7 @@
   animation: cw-pill-in 200ms var(--ease-out);
   max-height: 200px;
   overflow: hidden;
-  transition: max-height var(--dur-slow) var(--ease-out), opacity var(--dur-fast);
+  transition: max-height var(--dur-slow) var(--ease-out), opacity var(--dur-fast), visibility var(--dur-slow);
 }
 .cw-task-pill:hover { background: var(--surface-hover); }
 
@@ -414,7 +413,7 @@
   opacity: 0;
   margin-bottom: 0;
   padding: 0 12px;
-  pointer-events: none;
+  visibility: hidden; /* or its dismiss button still takes the keyboard focus */
 }
 
 .cw-task-pill__icon {

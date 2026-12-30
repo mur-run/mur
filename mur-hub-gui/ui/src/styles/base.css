@@ -13,6 +13,7 @@ body {
 /* WebKit's UA button color is near-black regardless of theme; inherit the
    themed text color so buttons stay readable in dark mode. */
 button { font-family: inherit; color: inherit; }
+:focus-visible { outline: none; box-shadow: var(--shadow-focus); border-radius: var(--radius-md); }
 /* Native controls start from the theme, not the browser's black-on-white box.
    `:where` keeps this at zero specificity, so any component class wins. */
 :root { color-scheme: light dark; accent-color: var(--color-brand); }
@@ -27,5 +28,4 @@ button { font-family: inherit; color: inherit; }
   border-color: var(--focus-ring); box-shadow: var(--shadow-focus-field);
 }
 ::placeholder { color: var(--text-tertiary); opacity: 1; }
-:focus-visible { outline: none; box-shadow: var(--shadow-focus); border-radius: var(--radius-md); }
 ::selection { background: var(--color-brand-soft); }

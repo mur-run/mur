@@ -52,9 +52,10 @@ export function PopoverApp() {
     const groups = groupByCategory(agents);
     const numGroups = Object.keys(groups).length;
     const SEARCH = 56, FOOTER = 76, GROUP_HDR = 30, ROW = 56, PAD = 16;
-    const h = Math.max(180, Math.min(520,
+    const EMPTY = 260; // mascot, heading and the create button
+    const h = agents.length === 0 ? EMPTY : Math.min(520,
       SEARCH + FOOTER + numGroups * GROUP_HDR + agents.length * ROW + PAD
-    ));
+    );
     getCurrentWindow().setSize(new LogicalSize(280, h)).catch(console.error);
   }, [agents]);
 

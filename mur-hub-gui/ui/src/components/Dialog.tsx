@@ -22,22 +22,37 @@ export function Dialog({ title, onClose, dismissible = true, footer, children }:
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape" && dismissible) onClose();
+      // Esc also cancels an input method's candidate; that must not close the
+      // form. WebKit can send the key once the composition has already ended:
+      // `isComposing` is false then, and only keyCode 229 marks it.
+      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+      if (dismissible) onClose();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [dismissible, onClose]);
 
   return createPortal(
-    <div className="modal__overlay" onClick={() => dismissible && onClose()}>
+    <div
+      className="modal__overlay"
+      // Not on click: a text selection dragged out of a field ends on the scrim
+      // and would close the dialog.
+      onMouseDown={(e) => {
+        if (!dismissible || e.button !== 0 || e.target !== e.currentTarget) return;
+        e.preventDefault(); // else this press takes the focus the opener just got back
+        onClose();
+      }}
+    >
       <div
         ref={ref}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
+        // Without a way out by Esc, a stray Enter must not find one either: start
+        // on the dialog itself, not on its first button.
+        data-autofocus={dismissible ? undefined : true}
         className="modal modal--wide"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="modal__header">
           <h2 id={titleId} className="modal__title">{title}</h2>

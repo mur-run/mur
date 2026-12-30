@@ -149,7 +149,6 @@
 /* Once the answer starts, the reasoning collapses to a small trace above it. */
 .chat__think--collapsed .chat__think-scroll {
   max-height: 34px;
-  opacity: 0.7;
 }
 
 /* Blinking caret trailing the typewriter reveal. */

@@ -62,23 +62,6 @@ describe("dialogs and layout", () => {
   });
 });
 
-describe("solid buttons", () => {
-  it("white text sits on a fill token, hovered or not", () => {
-    // White is 3.3:1 on `--color-brand`, and 1.9:1 on `--color-brand-strong` in
-    // dark, where that token is a pale blue meant for text.
-    const rules = css.flatMap(([f, s]) =>
-      [...s.matchAll(/([^{}]+)\{([^{}]*)\}/g)].flatMap((m) => m[1].split(",").map((sel) => [f, sel.trim(), m[2]])),
-    );
-    const white = new Set(
-      rules.filter(([, , body]) => /(?<![\w-])color\s*:\s*(#fff\b|var\(--text-on-brand\))/.test(body)).map(([, sel]) => sel),
-    );
-    const bad = rules
-      .filter(([, sel, body]) => white.has(sel.replace(/:hover.*$/, "")) && /background(-color)?\s*:[^;]*var\(--color-brand(-strong)?[,)]/.test(body))
-      .map(([f, sel]) => `${f}: ${sel}`);
-    expect(bad).toEqual([]);
-  });
-});
-
 // Spec §5.3: text contrast ≥ 4.5:1 on both themes, on every surface.
 describe("text contrast", () => {
   const file = (path) => css.find(([f]) => f === path)[1];
@@ -90,15 +73,29 @@ describe("text contrast", () => {
     const base = decls(semantic.slice(0, semantic.indexOf("@media")));
     return { ...raw, ...base, ...decls(semantic.slice(at, semantic.indexOf("}", at))) };
   };
-  const hex = (vars, name) => {
-    let v = vars[name];
+  // A token or a CSS value as [r, g, b, alpha]; null for a form not used here.
+  const rgba = (vars, value) => {
+    let v = value.trim();
     for (let m; (m = /^var\((--[\w-]+)\)$/.exec(v)); ) v = vars[m[1]];
-    const h = v.slice(1);
-    return h.length === 3 ? [...h].map((c) => c + c).join("") : h;
+    let m = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(v);
+    if (m) {
+      const h = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
+      return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)).concat(1);
+    }
+    if ((m = /^rgba?\(([^)]+)\)$/.exec(v))) {
+      const n = m[1].split(",").map(Number);
+      return [n[0], n[1], n[2], n[3] ?? 1];
+    }
+    if ((m = /^color-mix\(in srgb,\s*(var\([^)]+\))\s+(\d+)%,\s*transparent\)$/.exec(v))) {
+      const c = rgba(vars, m[1]);
+      return [c[0], c[1], c[2], (c[3] * m[2]) / 100];
+    }
+    return null;
   };
-  const luminance = (h) => {
-    const [r, g, b] = [0, 2, 4].map((i) => {
-      const c = parseInt(h.slice(i, i + 2), 16) / 255;
+  const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3]));
+  const luminance = (rgb) => {
+    const [r, g, b] = rgb.map((x) => {
+      const c = x / 255;
       return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -107,6 +104,9 @@ describe("text contrast", () => {
     const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
     return (hi + 0.05) / (lo + 0.05);
   };
+  const token = (vars, name) => rgba(vars, `var(${name})`);
+  const rules = css.flatMap(([f, s]) => [...s.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [`${f}: ${m[1].trim().replace(/\s+/g, " ")}`, m[2]]));
+  const prop = (body, name) => body.match(new RegExp(`(?<![\\w-])${name}\\s*:\\s*([^;]+)`))?.[1].trim();
   const SURFACES = ["window", "sidebar", "list", "detail", "card", "secondary", "hover"].map((s) => `--surface-${s}`);
   const TEXT = ["--text-primary", "--text-secondary", "--text-tertiary", "--text-success", "--text-warning", "--text-danger", "--color-brand-strong"];
   const ON_FILL = [["--text-on-brand", "--color-brand-fill"], ["--text-on-brand", "--color-danger-fill"], ["--text-on-accent", "--color-accent"], ["--text-on-attention", "--status-attention"]];
@@ -115,9 +115,55 @@ describe("text contrast", () => {
     const vars = theme(name);
     const pairs = [...TEXT.flatMap((t) => SURFACES.map((s) => [t, s])), ...ON_FILL];
     const low = pairs
-      .map(([fg, bg]) => [`${fg} on ${bg}`, ratio(hex(vars, fg), hex(vars, bg))])
+      .map(([fg, bg]) => [`${fg} on ${bg}`, ratio(token(vars, fg), token(vars, bg))])
       .filter(([, r]) => r < 4.5)
       .map(([pair, r]) => `${pair}: ${r.toFixed(2)}`);
     expect(low).toEqual([]);
+  });
+
+  // Avatars are coloured in TSX, one colour per category or provider.
+  const FILL_FROM_TSX = /^styles\/components\/[\w-]+\.css: \.(ml-logo|mc-av|grid-card__avatar|drag-ghost-avatar|detail-page__initials)$/;
+
+  const isWhite = (body) => /^(#fff(fff)?|white|var\(--text-on-brand\))$/i.test(prop(body, "color") ?? "");
+  const selectors = (where) => where.replace(/^.*?: /, "").split(/,\s*/);
+
+  it.each(["light", "dark"])("white text in %s has a fill dark enough for it, hovered or not", (name) => {
+    const vars = theme(name);
+    const white = new Set(rules.filter(([, body]) => isWhite(body)).flatMap(([where]) => selectors(where)));
+    const bad = rules.flatMap(([where, body]) => {
+      const fill = prop(body, "background(?:-color)?");
+      // A hover rule that changes only the fill keeps the white text of its base.
+      const hovered = fill && !prop(body, "color") && selectors(where).some((x) => /:hover/.test(x) && white.has(x.replace(/:hover.*$/, "")));
+      if ((!isWhite(body) && !hovered) || FILL_FROM_TSX.test(where)) return [];
+      if (!fill) return [`${where}: no fill`];
+      const stops = /gradient/.test(fill) ? fill.match(/#[\da-f]{3,6}\b|var\([^)]+\)/gi) : [fill];
+      const worst = Math.min(...stops.map((c) => ratio([255, 255, 255], rgba(vars, c) ?? [255, 255, 255])));
+      return worst < 4.5 ? [`${where}: ${worst.toFixed(2)}`] : [];
+    });
+    expect(bad).toEqual([]);
+  });
+
+  it.each(["light", "dark"])("text on its own tint in %s", (name) => {
+    const vars = theme(name);
+    const bad = rules.flatMap(([where, body]) => {
+      const [fg, bg] = [prop(body, "color"), prop(body, "background(?:-color)?")].map((v) => v && rgba(vars, v));
+      if (!fg || !bg || bg[3] === 1 || bg[3] === 0 || /chat-window/.test(where)) return []; // the chat window is always dark
+      const worst = Math.min(...["--surface-card", "--surface-secondary"].map((s) => { const b = over(bg, token(vars, s)); return ratio(over(fg, b), b); }));
+      return worst < 4.5 ? [`${where}: ${worst.toFixed(2)}`] : [];
+    });
+    expect(bad).toEqual([]);
+  });
+
+  it("accent colours are for lines and fills, not for text", () => {
+    // Coral is 2.9:1 on white, and brand blue 3.3:1.
+    const bad = rules.filter(([, body]) => /^var\(--color-(accent(-strong)?|brand)[,)]/.test(prop(body, "color") ?? "")).map(([where]) => where);
+    expect(bad).toEqual([]);
+  });
+
+  it("dark is the same whether the system or the setting chose it", () => {
+    const at = semantic.indexOf("@media");
+    const system = decls(semantic.slice(at, semantic.indexOf("}", at)));
+    const chosen = semantic.indexOf(':root[data-theme="dark"]');
+    expect(system).toEqual(decls(semantic.slice(chosen, semantic.indexOf("}", chosen))));
   });
 });

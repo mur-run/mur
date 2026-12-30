@@ -16,6 +16,7 @@ export function AgentRow({ agent, runtime }: AgentRowProps) {
   const { t } = useT();
   const preset = avatarPreset(agent);
   const kind = statusOf(runtime);
+  const subtitle = agent.role?.trim() || agent.model_id;
   return (
     <button
       type="button"
@@ -27,7 +28,7 @@ export function AgentRow({ agent, runtime }: AgentRowProps) {
       </span>
       <span className="agent-row__info">
         <span className="agent-row__name">{agent.display_name}</span>
-        <span className="agent-row__category">{agent.role ?? agent.model_id}</span>
+        <span className="agent-row__category" title={subtitle}>{subtitle}</span>
       </span>
       <StatusDot kind={kind} title={t(`status.${kind}`)} />
     </button>
