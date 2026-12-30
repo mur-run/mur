@@ -1,14 +1,36 @@
-//! The hot-switch seam for chain/routing agents, moved out of `provider.rs`
-//! unchanged (size rule). See `chain_switch_handle`.
+//! The hot-switch seam for chain/routing agents (`chain_switch_handle`), and
+//! the per-ref client builder they share with single-model agents.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::llm::LlmClient;
+use crate::profile::Profile;
 
 /// Turns a registry ref into a concrete client; shared by the chain's own
 /// fallback and by `/model`, so both resolve a ref the same way.
 pub(super) type RefClientBuilder =
-    Arc<dyn Fn(&str) -> anyhow::Result<Arc<dyn LlmClient>> + Send + Sync>;
+    Arc<dyn Fn(&str) -> crate::llm::fallback::ClientBuild + Send + Sync>;
+
+/// The [`RefClientBuilder`] every agent uses: look the ref up in the registry
+/// on disk, so an edited entry applies without a restart, and build its client.
+pub(super) fn ref_client_builder(profile: &Profile, mur_home: &Path) -> RefClientBuilder {
+    let (profile, mur_home) = (Arc::new(profile.clone()), mur_home.to_path_buf());
+    Arc::new(move |model_ref: &str| {
+        let (profile, mur_home) = (profile.clone(), mur_home.clone());
+        let model_ref = model_ref.to_string();
+        Box::pin(async move {
+            let reg = mur_common::model::ModelRegistry::load_from(
+                &mur_common::model::ModelRegistry::default_path()?,
+            )?;
+            let entry = reg
+                .models
+                .get(&model_ref)
+                .ok_or_else(|| anyhow::anyhow!("model_ref {model_ref:?} not in registry"))?;
+            crate::llm::client_builder::build_client_from_entry(entry, &profile, &mur_home).await
+        })
+    })
+}
 
 /// The hot-switch seam for a chain/routing agent. `/model` on such an agent
 /// swaps the PRIMARY and keeps the chain: the chain is the safety net, the
@@ -53,11 +75,16 @@ pub(super) fn chain_switch_handle(
     });
     let switchable = crate::llm::switchable::SwitchableLlmClient::new(make(None));
     let build_client: crate::llm::fallback::ClientFactory = Box::new(move |model_ref: &str| {
-        // A ref the registry does not know fails the switch here, where
-        // `model/set` keeps the old client, instead of on the next turn, where
-        // the chain would quietly answer for a primary that never existed.
-        validate(model_ref)?;
-        Ok(make(Some(model_ref)))
+        let (validated, make, model_ref) =
+            (validate(model_ref), make.clone(), model_ref.to_string());
+        Box::pin(async move {
+            // A ref the registry does not know fails the switch here, where
+            // `model/set` keeps the old client, instead of on the next turn,
+            // where the chain would quietly answer for a primary that never
+            // existed.
+            validated.await?;
+            Ok(make(Some(&model_ref)))
+        })
     });
     (switchable, build_client)
 }

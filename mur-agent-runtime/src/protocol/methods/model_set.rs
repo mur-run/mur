@@ -65,6 +65,7 @@ impl MethodHandler for ModelSetHandler {
         // Build first, swap second: a ref the builder rejects leaves the old
         // client running and nothing half-switched.
         let next = (self.switch.build_client)(model_ref)
+            .await
             .map_err(|e| HandlerError::InvalidParams(format!("model_ref {model_ref:?}: {e:#}")))?;
         if let Some(sid) = session {
             self.sessions
@@ -136,6 +137,13 @@ mod tests {
         )
     }
 
+    /// A factory that builds a client named `name` for any ref.
+    fn builds(name: &'static str) -> crate::llm::fallback::ClientFactory {
+        Box::new(move |_ref| {
+            Box::pin(async move { Ok(Arc::new(FixedClient { name }) as Arc<dyn LlmClient>) })
+        })
+    }
+
     fn req() -> LlmRequest {
         LlmRequest {
             messages: vec![],
@@ -158,9 +166,7 @@ mod tests {
     /// caller's to write — the runtime cannot reach its own profile.
     #[tokio::test]
     async fn switches_the_live_client_and_says_it_did_not_persist() {
-        let (h, handle) = handle_with(Box::new(|_ref| {
-            Ok(Arc::new(FixedClient { name: "switched" }) as _)
-        }));
+        let (h, handle) = handle_with(builds("switched"));
         assert_eq!(answers(&handle).await, "boot");
 
         let out = h
@@ -179,7 +185,8 @@ mod tests {
     #[tokio::test]
     async fn builder_failure_aborts_without_swapping() {
         let (h, handle) = handle_with(Box::new(|r| {
-            anyhow::bail!("model_ref {r:?} not in registry")
+            let err = anyhow::anyhow!("model_ref {r:?} not in registry");
+            Box::pin(async move { Err(err) })
         }));
 
         let err = h
@@ -198,9 +205,7 @@ mod tests {
     /// session-scoped switch must leave the agent's client alone.
     #[tokio::test]
     async fn a_session_switch_leaves_the_agent_client_alone() {
-        let (h, handle) = handle_with(Box::new(|_ref| {
-            Ok(Arc::new(FixedClient { name: "switched" }) as _)
-        }));
+        let (h, handle) = handle_with(builds("switched"));
         let out = h
             .handle(
                 Some(json!({"model_ref": "new_ref", "session_id": "win-a"})),
@@ -226,7 +231,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_model_ref_param_is_invalid() {
-        let (h, _) = handle_with(Box::new(|_r| Ok(Arc::new(FixedClient { name: "x" }) as _)));
+        let (h, _) = handle_with(builds("x"));
         let err = h
             .handle(Some(json!({})), &RequestContext::none())
             .await
@@ -239,7 +244,7 @@ mod tests {
     /// session — what such a runtime reads a clear as — still produces it.
     #[tokio::test]
     async fn a_null_model_ref_without_a_session_is_the_missing_field_error() {
-        let (h, _) = handle_with(Box::new(|_r| Ok(Arc::new(FixedClient { name: "x" }) as _)));
+        let (h, _) = handle_with(builds("x"));
         let err = h
             .handle(Some(json!({"model_ref": null})), &RequestContext::none())
             .await
