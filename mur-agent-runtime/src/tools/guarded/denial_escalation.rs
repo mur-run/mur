@@ -252,8 +252,8 @@ impl GuardedToolCall {
     }
 
     /// What makes MUR ask about `r` again, when the decision store would
-    /// answer it with the person's earlier no. A one-shot turn does not read
-    /// the store, so there it asks anyway.
+    /// answer it with the person's earlier no. A one-shot turn takes no
+    /// answer from the store, so there it asks anyway.
     async fn forget_command(&self, task_id: &str, r: &Refusal) -> Option<String> {
         if self.one_shot_approvals.lock().await.contains(task_id) {
             return None;
