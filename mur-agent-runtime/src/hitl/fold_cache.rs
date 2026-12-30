@@ -97,5 +97,8 @@ impl ChannelDecisionStore {
 }
 
 #[cfg(test)]
+#[path = "fold_equivalence_tests.rs"]
+mod equivalence_tests;
+#[cfg(test)]
 #[path = "fold_cache_tests.rs"]
 mod tests;
