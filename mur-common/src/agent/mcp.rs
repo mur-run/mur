@@ -41,6 +41,12 @@ pub struct McpServerEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
 
+    /// Tools of this server whose output the runtime must never auto-compress
+    /// (bare tool names, e.g. `fetch`). Matched exactly against this server's
+    /// wire names only. Hot-reloadable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compress_exempt_tools: Vec<String>,
+
     /// Per-server outbound egress override. `None` = inherit the agent-level
     /// policy (default; unchanged behavior). `Restricted` routes this server's
     /// child through the runtime egress proxy with `allow_hosts` (advisory).
@@ -597,5 +603,30 @@ mod server_kind_tests {
         let y = format!("{LEGACY}kind: not_a_server\n");
         let err = serde_yaml_ng::from_str::<McpServerEntry>(&y).unwrap_err();
         assert!(err.to_string().contains("kind"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod compress_exempt_tests {
+    use super::*;
+
+    #[test]
+    fn old_yaml_loads_empty_and_empty_is_not_serialized() {
+        let e: McpServerEntry = serde_yaml_ng::from_str("name: fs\ncommand: npx\n").unwrap();
+        assert!(e.compress_exempt_tools.is_empty());
+        let out = serde_yaml_ng::to_string(&e).unwrap();
+        assert!(!out.contains("compress_exempt_tools"), "{out}");
+    }
+
+    #[test]
+    fn exempt_tools_round_trip() {
+        let e: McpServerEntry = serde_yaml_ng::from_str(
+            "name: research\ncommand: gw\ncompress_exempt_tools:\n- fetch\n",
+        )
+        .unwrap();
+        assert_eq!(e.compress_exempt_tools, vec!["fetch".to_string()]);
+        let back: McpServerEntry =
+            serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
     }
 }

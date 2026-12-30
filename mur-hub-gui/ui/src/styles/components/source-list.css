@@ -23,7 +23,7 @@
 .chip--on { background: var(--text-primary); color: var(--surface-window); border-color: transparent; }
 .chip--on i { color: inherit; opacity: .7; }
 .source-list__rows { flex: 1; overflow: auto; padding: 0 var(--space-4) var(--space-4); display: flex; flex-direction: column; gap: 1px; outline: none; }
-.source-list__rows:focus-visible { box-shadow: inset var(--shadow-focus); }
+.source-list__rows:focus-visible { box-shadow: var(--shadow-focus-inset); }
 .source-list__empty { padding: var(--space-6); color: var(--text-tertiary); font-size: var(--text-sm); }
 .source-row {
   display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; align-items: center;

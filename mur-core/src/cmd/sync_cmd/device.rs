@@ -437,8 +437,9 @@ async fn device_sync_inner(
                     // Also push unsynced workflows
                     match push_unsynced_workflows(server_url, &token, quiet, held_back).await {
                         // Said even when quiet: these uploads did not happen.
-                        Ok(held) => {
-                            if let Some(notice) = held_back.notice(&held) {
+                        Ok(not_pushed) => {
+                            let held = held_back.notice(&not_pushed.held);
+                            for notice in held.into_iter().chain(not_pushed.refused_notice()) {
                                 eprintln!("{notice}");
                             }
                         }

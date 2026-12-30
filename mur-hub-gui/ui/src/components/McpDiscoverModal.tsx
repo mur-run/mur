@@ -1,9 +1,10 @@
 //! #2 — Discover MCP servers already configured in *other* tools (Claude
 //! Desktop/Code, Cursor, VS Code, Windsurf, Antigravity, Gemini CLI, Codex) and
 //! import a chosen one into this agent. Import reuses the existing
-//! `agent_mcp_add` command; the 📁 button reveals a server's source config in
+//! `agent_mcp_add` command; the folder button reveals a server's source config in
 //! Finder via `reveal_in_finder` (#3).
 
+import { FolderIcon } from "./FolderIcon";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../i18n";
@@ -135,7 +136,7 @@ export function McpDiscoverModal({ agentName, onClose, onImported }: Props) {
                         aria-label={t("detail.reveal")}
                         onClick={() => reveal(s.source)}
                       >
-                        📁
+                        <FolderIcon />
                       </button>
                     </div>
                   </li>

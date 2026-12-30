@@ -3,18 +3,18 @@
   display:inline-flex; align-items:center; gap:6px; white-space:nowrap;
   border-radius:var(--radius-sm); border:1px solid transparent; cursor:pointer;
   transition:transform var(--dur-fast) var(--ease-out), background var(--dur-fast), box-shadow var(--dur-fast); }
-.btn--primary { background:var(--color-brand); color:var(--text-on-brand); }
-.btn--primary:hover { background:var(--color-brand-strong); }
+.btn--primary { background:var(--color-brand-fill); color:var(--text-on-brand); }
+.btn--primary:hover { background:var(--color-brand-fill-hover); }
 /* The coral CTA: used once per screen (spec §5.1). */
-.btn--accent { background:var(--color-accent); color:#fff; }
-.btn--accent:hover { background:var(--color-accent-strong); }
-.btn--blue { background:var(--color-brand); color:#fff; }
-.btn--blue:hover { background:var(--color-brand-strong); }
+.btn--accent { background:var(--color-accent); color:var(--text-on-accent); }
+.btn--accent:hover { background:color-mix(in srgb,var(--color-accent) 88%,#fff); }
 .btn--secondary { background:var(--surface-card); color:var(--text-primary); border-color:var(--border-line); }
 .btn--secondary:hover { background:var(--color-brand-soft); color:var(--color-brand-strong); }
-.btn--danger { background:var(--color-accent-soft); color:var(--color-accent-strong); border-color:#FBD7CF; }
-.btn--link { background:transparent; color:var(--color-brand); padding:9px 6px; }
-.btn--sm { font-size:var(--text-sm); padding:6px 12px; }
+.btn--danger { background:var(--surface-card); color:var(--text-danger); border-color:color-mix(in srgb,var(--status-failed) 40%,transparent); }
+.btn--danger:hover { background:var(--tint-danger); }
+.btn--link { background:transparent; color:var(--color-brand-strong); padding:0 6px; }
+.btn--link:hover { text-decoration:underline; }
+.btn--sm { height:24px; padding:0 10px; }
 .btn:disabled,.btn--disabled { background:var(--surface-secondary); color:var(--text-tertiary); box-shadow:none; cursor:not-allowed; }
 
 /* Category badge + status pill */
@@ -27,8 +27,9 @@
 .field { display:flex; align-items:center; gap:8px; background:var(--surface-card);
   border:1px solid var(--border-line); border-radius:var(--radius-md); padding:9px 12px;
   font-size:var(--text-base); color:var(--text-primary); box-shadow:var(--shadow-sm); }
-.field:focus-within { border-color:var(--color-brand); box-shadow:var(--shadow-focus); }
+.field:focus-within { border-color:var(--focus-ring); box-shadow:var(--shadow-focus-field); }
 .field input { border:none; outline:none; background:transparent; font:inherit; color:inherit; width:100%; }
+.field input:focus-visible, .mc-search__input:focus-visible { box-shadow:none; }
 .field input::placeholder { color:var(--text-tertiary); }
 
 /* Toast */
@@ -94,10 +95,10 @@
 .input {
   width: 100%;
   padding: 7px 10px;
-  border: 1px solid var(--border-line, #333);
+  border: 1px solid var(--border-line);
   border-radius: 6px;
-  background: var(--surface-secondary, #111827);
-  color: var(--text-primary, #F9FAFB);
+  background: var(--surface-secondary);
+  color: var(--text-primary);
   font-size: 13px;
   font-family: inherit;
   outline: none;
@@ -105,8 +106,8 @@
   box-sizing: border-box;
 }
 .input:focus {
-  border-color: var(--color-brand, #4F46E5);
-  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.15);
+  border-color: var(--focus-ring);
+  box-shadow: var(--shadow-focus-field);
 }
 textarea.input {
   resize: vertical;
@@ -116,13 +117,13 @@ textarea.input {
 /* Toolbar primary button variant — JSX: `toolbar-btn primary`, `button.primary` */
 .toolbar-btn.primary,
 button.primary {
-  background: var(--color-brand, #4F46E5);
+  background: var(--color-brand-fill);
   color: #fff;
   border: none;
 }
 .toolbar-btn.primary:hover,
 button.primary:hover {
-  background: var(--color-brand-strong, #818CF8);
+  background: var(--color-brand-fill-hover);
 }
 .toolbar-btn.primary:disabled,
 button.primary:disabled {

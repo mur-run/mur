@@ -1,7 +1,7 @@
 use mur_common::hitl::surface::HUB_SURFACE;
-use mur_core::a2a_dial::dial_answer;
-use serde::Serialize;
-use serde_json::json;
+use mur_core::a2a_dial::{DialMode, dial_answer, dial_method};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[tauri::command]
 pub fn agent_hitl_respond(
@@ -51,6 +51,45 @@ pub fn respond(
     )
     .map(|_| ())
     .map_err(|e| format!("{e:#}"))
+}
+
+/// One approval that was answered, on whatever surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnsweredView {
+    pub hitl_id: String,
+    pub allow: bool,
+}
+
+/// The latest answers agent `name` took. The runtime pushes nothing when an
+/// approval is settled, so the chat asks while it shows an open card, to close
+/// one that was answered in murmur, on the command line or in another window.
+#[tauri::command]
+pub async fn agent_hitl_answers(name: String) -> Result<Vec<AnsweredView>, String> {
+    let home = crate::mur_home_path();
+    tokio::task::spawn_blocking(move || {
+        dial_method(
+            &home,
+            &name,
+            mur_common::hitl::HITL_PENDING_METHOD,
+            Value::Null,
+            DialMode::RequireRunning,
+        )
+        .map(|v| answers(&v))
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("answers task panicked: {e}"))?
+}
+
+/// The answers in a `hitl/pending` reply. A runtime that predates them sends
+/// none, and an entry that cannot be read says nothing about any card.
+fn answers(reply: &Value) -> Vec<AnsweredView> {
+    let listed = reply.get("answered").and_then(Value::as_array);
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(|a| AnsweredView::deserialize(a).ok())
+        .collect()
 }
 
 /// Respond to a CHANNEL/workflow HITL gate (risk-tiered v3c gate) from the
@@ -117,4 +156,40 @@ pub fn pending_views() -> Vec<HitlRequestView> {
 #[tauri::command]
 pub fn hitl_pending_list() -> Result<Vec<HitlRequestView>, String> {
     Ok(pending_views())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mur_agent_runtime::hitl::parked::Parking;
+    use mur_agent_runtime::protocol::a2a_server::{MethodHandler, RequestContext};
+    use mur_agent_runtime::protocol::methods::hitl_pending::HitlPendingHandler;
+
+    /// Read from what the runtime really sends, not from a copy of its shape.
+    #[tokio::test]
+    async fn answers_given_on_any_surface_are_read_from_the_runtimes_reply() {
+        let parking = Parking::default();
+        parking.note_answer("h1", true);
+        parking.note_answer("h2", false);
+        let reply = HitlPendingHandler::new(parking)
+            .handle(None, &RequestContext::none())
+            .await
+            .unwrap();
+        let got: Vec<_> = answers(&reply)
+            .into_iter()
+            .map(|a| (a.hitl_id, a.allow))
+            .collect();
+        assert_eq!(got, [("h1".to_string(), true), ("h2".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_reply_without_readable_answers_settles_nothing() {
+        for reply in [
+            json!({ "pending": [] }),
+            json!({ "answered": [{ "hitl_id": "h1" }, "h2"] }),
+            Value::Null,
+        ] {
+            assert_eq!(answers(&reply), []);
+        }
+    }
 }

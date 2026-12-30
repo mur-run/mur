@@ -17,8 +17,9 @@ pub(crate) mod client_builder;
 pub mod codex;
 pub mod fallback;
 pub mod keyed;
+pub mod local_media;
 pub mod loopback;
-mod max_tokens;
+pub mod max_tokens;
 pub mod ollama;
 pub mod openai;
 pub(crate) mod retrievable;
@@ -661,6 +662,12 @@ pub struct StreamDelta {
 pub trait LlmClient: Send + Sync {
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError>;
     fn model_name(&self) -> &str;
+
+    /// The most tokens one response may have, thinking included. `None` when
+    /// MUR sends no limit and so does not know it.
+    fn output_ceiling(&self) -> Option<u32> {
+        None
+    }
 
     /// Generate a reply, sending each chunk to `sink` as it arrives, and return
     /// the assembled response. The default implementation is non-streaming: it

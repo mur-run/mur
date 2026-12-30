@@ -1226,3 +1226,18 @@ fn pinned_block_is_not_in_system_text() {
     let sys = sys.expect("system text");
     assert!(!sys.contains("<project_instructions"), "{sys}");
 }
+
+/// A full context window cuts a reply off just as `max_tokens` does.
+#[test]
+fn a_full_context_window_counts_as_cut_off() {
+    let reason = "model_context_window_exceeded";
+    let mut acc = StreamAccum::default();
+    apply_sse_event(
+        &mut acc,
+        &json!({"type": "message_delta", "delta": {"stop_reason": reason}}),
+    );
+    assert_eq!(acc.stop_reason, StopReason::MaxTokens);
+    let mut body = ok_message();
+    body["stop_reason"] = json!(reason);
+    assert_eq!(parse_response_body(&body).unwrap().2, StopReason::MaxTokens);
+}

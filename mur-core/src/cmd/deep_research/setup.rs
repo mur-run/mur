@@ -197,19 +197,31 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
         .collect();
 
     if target_names.iter().all(|n| existing.contains(n)) {
-        println!("workers already provisioned — updating model/budget/fleet only");
+        println!("workers already provisioned — bringing their settings up to date");
     }
     let mut restart_needed: Vec<String> = Vec::new();
     for name in &target_names {
         if existing.contains(name) {
-            let (path, mut profile) = crate::cmd::agent::load_profile_for_edit(name)?;
-            let model_changed = profile.model_ref.as_deref() != Some(a.model.as_str());
-            profile.model_ref = Some(a.model.clone());
-            crate::cmd::agent::save_profile(&path, &mut profile)?;
-            // The runtime loads its profile once at startup — a running worker
-            // keeps the OLD model until restarted (we never auto-restart: it
-            // could kill an in-flight conversation).
-            if model_changed && super::status::is_agent_running(mur_home, name) {
+            let done = super::provision::reconcile(mur_home, name, &a.model, None)?;
+            if !done.kept.is_empty() {
+                println!(
+                    "⚠ {name}: kept your stricter settings ({}) — research may not work on this worker",
+                    done.kept.join(", ")
+                );
+            }
+            if done.changes.is_empty() {
+                println!("{name}: up to date");
+                continue;
+            }
+            // The runtime reads most of its profile once at startup, and we
+            // never auto-restart: it could kill an in-flight conversation.
+            let restart = done.needs_restart && super::status::is_agent_running(mur_home, name);
+            println!(
+                "{name}: updated ({}){}",
+                done.changes.join(", "),
+                if restart { " — restart needed" } else { "" }
+            );
+            if restart {
                 restart_needed.push(name.clone());
             }
         } else {
@@ -219,9 +231,8 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
     }
     if !restart_needed.is_empty() {
         println!(
-            "⚠ {} running with the previous model — restart to apply {}:\n  mur agent stop {}  # then start them again",
+            "⚠ restart to apply the new settings to {}:\n  mur agent stop {}  # then start them again",
             restart_needed.join(", "),
-            a.model,
             restart_needed.join(" ")
         );
     }

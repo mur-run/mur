@@ -21,16 +21,13 @@ pub enum JobAction {
         /// Run id (from `mur job list`).
         run_id: String,
     },
-    /// Mark a run stopped. Does NOT signal or kill the orchestrator process.
+    /// Stop a run: no further step starts, member turns in flight are cancelled.
     ///
-    /// The first reason is safety: a record rebuilt from the channel carries
-    /// `pid: 0`, and on Unix `kill(0, sig)` targets the CALLER's entire
-    /// process group — `mur job stop` on a rebuilt run would kill the user's
-    /// own shell. Never pass a `RunState.pid` to a signalling call.
-    /// The second is layering: enforcement belongs with the executor, and
-    /// Plan B makes the run loop honour a `Stopped` record. Until then this
-    /// marks intent, and the CLI must say so rather than implying the work
-    /// has halted.
+    /// A shell step already running finishes first. A fleet's run is stopped
+    /// with `mur fleet stop <name>`.
+    // Never by signal: a record rebuilt from the channel carries `pid: 0`, and
+    // `kill(0, sig)` hits the CALLER's whole process group. The executor polls
+    // the record this marks (`dag::stop::with_job_stop`).
     Stop {
         /// Run id (from `mur job list`).
         run_id: String,
@@ -91,7 +88,7 @@ fn liveness_label(l: Liveness) -> &'static str {
     }
 }
 
-fn state_label(s: State) -> &'static str {
+pub fn state_label(s: State) -> &'static str {
     match s {
         State::Running => "running",
         State::Blocked => "blocked",
@@ -277,51 +274,75 @@ pub async fn run(mur_home: &Path, action: JobAction) -> Result<()> {
             Ok(())
         }
         JobAction::Stop { run_id } => {
-            // MUST go through `update`, not load + save: the executor process
-            // for this run may still be beating its heartbeat, and a bare
-            // read-modify-write here would be reverted by the next beat —
-            // leaving a stopped run reporting `running` forever.
-            // By id alone, refuse a run recorded in more than one place:
-            // another fleet's agent can plant a copy under this id in its
-            // own tree, and stopping that copy would leave the real run as
-            // it was while saying "marked stopped".
-            let dirs = store::run_dirs_of(mur_home, &run_id);
-            if dirs.len() > 1 {
-                let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-                anyhow::bail!(
-                    "run `{run_id}` is recorded in more than one place ({}); not stopping \
-                     either — for a fleet's run use `mur fleet stop <name>`",
-                    list.join(", ")
-                );
-            }
-            let mut was_terminal = None;
-            let existed = store::update(mur_home, &run_id, |record| {
-                if record.state.is_terminal() {
-                    was_terminal = Some(record.state);
-                    return;
-                }
-                record.state = State::Stopped;
-            })
-            .with_context(|| format!("stop run `{run_id}`"))?;
-            if !existed {
-                anyhow::bail!("no run recorded for `{run_id}`");
-            }
-            if let Some(state) = was_terminal {
-                println!("run {run_id} already {}", state_label(state));
-                return Ok(());
-            }
-            println!("run {run_id} marked stopped");
-            // Do not overstate this. An operator who reads "stopped", walks
-            // away, and leaves the work running is worse off than one who was
-            // told the truth.
-            println!(
-                "note: this marks the run stopped; a running orchestrator is not signalled and \
-                 will continue until it finishes. To stop a fleet's loop, use `mur fleet stop <name>`."
-            );
+            println!("{}", stop(mur_home, &run_id)?);
             Ok(())
         }
     }
 }
+
+/// `mur job stop`: mark the run `stopped`, which its executor polls for
+/// (#3313), and return what to tell the operator.
+fn stop(mur_home: &Path, run_id: &str) -> Result<String> {
+    // By id alone, refuse a run recorded in more than one place: another
+    // fleet's agent can plant a copy under this id in its own tree, and
+    // stopping that copy would leave the real run as it was while saying it
+    // is stopping.
+    let dirs = store::run_dirs_of(mur_home, run_id);
+    if dirs.len() > 1 {
+        let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        anyhow::bail!(
+            "run `{run_id}` is recorded in more than one place ({}); not stopping \
+             either — for a fleet's run use `mur fleet stop <name>`",
+            list.join(", ")
+        );
+    }
+    let Some(status) = load_status(mur_home, run_id)? else {
+        anyhow::bail!("no run recorded for `{run_id}`");
+    };
+    if status.state.is_terminal() {
+        return Ok(format!(
+            "run {run_id} already {}",
+            state_label(status.state)
+        ));
+    }
+    let gone = status.liveness == Liveness::Dead;
+    // A fleet's loop does not read this record, so marking it would only make
+    // it lie. Once the process is gone, this is the only way to close it.
+    if status.run.kind == crate::run_status::RunKind::Fleet && !gone {
+        let fleet = fleet_of_record(mur_home, &status).unwrap_or_else(|| "<name>".into());
+        anyhow::bail!("run `{run_id}` belongs to a fleet; stop it with `mur fleet stop {fleet}`");
+    }
+    // Through `update`, not load + save: the executor may still be beating this
+    // record, and a bare read-modify-write would be reverted by the next beat.
+    let mut settled = None;
+    let existed = store::update(mur_home, run_id, |record| {
+        if record.state.is_terminal() {
+            settled = Some(record.state);
+        } else {
+            record.state = State::Stopped;
+        }
+    })
+    .with_context(|| format!("stop run `{run_id}`"))?;
+    // Known only from the daemon's dispatch verdict, or rebuilt from the
+    // channel: there is no record for an executor to read.
+    anyhow::ensure!(
+        existed,
+        "run `{run_id}` has no record to stop yet. If it is waiting for your approval, deny \
+         that instead; otherwise try again in a moment"
+    );
+    Ok(match settled {
+        Some(state) => format!("run {run_id} already {}", state_label(state)),
+        None if gone => format!("run {run_id} marked stopped; its process was already gone"),
+        None => format!(
+            "run {run_id} is stopping: no further step starts, and member turns in flight are \
+             cancelled. A shell step already running finishes first."
+        ),
+    })
+}
+
+#[cfg(test)]
+#[path = "job_stop_tests.rs"]
+mod stop_tests;
 
 #[cfg(test)]
 mod tests {
@@ -359,7 +380,7 @@ mod tests {
     /// without true.exe would panic before testing classification), so the
     /// helper is cfg'd — `true` on Unix, the always-present `cmd` on
     /// Windows.
-    fn dead_pid() -> u32 {
+    pub(super) fn dead_pid() -> u32 {
         #[cfg(unix)]
         {
             let mut c = std::process::Command::new("true").spawn().unwrap();

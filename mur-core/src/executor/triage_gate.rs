@@ -38,14 +38,17 @@
 //! - **Recording is best-effort and says so.** A lost ledger write is logged
 //!   at `warn` and dropped. It costs a sample, not a run.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use mur_common::limits::ResolvedLimits;
+use tokio::sync::Semaphore;
 
 use super::triage::{Decision, TriageOutcome};
 use super::triage_calibration::{CalibrationLog, OutcomeRecord};
-use super::triage_model::LocalTriageModel;
+use super::triage_model::TriageModel;
 
 /// How long triage may take before it is treated as unavailable.
 ///
@@ -115,9 +118,61 @@ pub async fn gate(
     limits: &ResolvedLimits,
     enforce: bool,
 ) -> GateResult {
-    let model = LocalTriageModel::from_home(mur_home);
-    let outcome = super::triage::triage(description, limits, TRIAGE_TIMEOUT, |prompt| async move {
-        model?.ask(prompt, TRIAGE_TIMEOUT).await
+    gate_within(
+        TRIAGE_TIMEOUT,
+        mur_home,
+        task_id,
+        description,
+        limits,
+        enforce,
+    )
+    .await
+}
+
+/// The triage model, built on a thread of its own because that reads its key.
+/// A keychain may ask the user first, and the read blocks until somebody
+/// answers; the caller's time limit cannot interrupt it.
+///
+/// Not `spawn_blocking`: the async runtime waits for those threads when it
+/// shuts down, so the wait would only move to the end of the command. A thread
+/// left behind here ends with the process, and there is never more than one for
+/// each home: the daemon would otherwise gather one for every dispatch. Later
+/// dispatches wait for it within their own time limit.
+async fn open_model(mur_home: &Path) -> Result<TriageModel, String> {
+    static OPENING: LazyLock<Mutex<HashMap<PathBuf, Arc<Semaphore>>>> =
+        LazyLock::new(Mutex::default);
+    let home = mur_home.to_owned();
+    let opening = OPENING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(home.clone())
+        .or_insert_with(|| Arc::new(Semaphore::new(1)))
+        .clone();
+    let permit = opening.acquire_owned().await.map_err(|e| e.to_string())?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("triage-model".into())
+        .spawn(move || {
+            let _permit = permit;
+            // Nobody listens any more once the time is up.
+            let _ = tx.send(TriageModel::from_home(&home));
+        })
+        .map_err(|e| format!("triage model could not be opened: {e}"))?;
+    rx.await
+        .map_err(|_| "triage model could not be opened".to_string())?
+}
+
+/// [`gate`] with its time limit passed in, for tests.
+async fn gate_within(
+    timeout: Duration,
+    mur_home: &Path,
+    task_id: &str,
+    description: &str,
+    limits: &ResolvedLimits,
+    enforce: bool,
+) -> GateResult {
+    let outcome = super::triage::triage(description, limits, timeout, |prompt| async move {
+        open_model(mur_home).await?.ask(prompt, timeout).await
     })
     .await;
 
@@ -269,9 +324,9 @@ mod tests {
     async fn a_gated_dispatch_and_its_outcome_pair_in_the_ledger() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        // No Hub running under a temp home, so the model is unavailable and
-        // triage degrades to Proceed — exactly the path a real machine takes
-        // when the local model is down, and it must still record.
+        // A temp home sets no triage model, so triage degrades to Proceed —
+        // exactly the path a real machine takes when its model is down, and
+        // it must still record.
         let g = gate(
             home,
             "task-1",
@@ -325,5 +380,111 @@ mod tests {
         assert_eq!(c.paired, 0);
         assert_eq!(c.unpaired_verdicts, 1);
         assert_eq!(c.unpaired_outcomes, 1);
+    }
+
+    /// A home whose triage model gets its key from `command`.
+    #[cfg(unix)]
+    fn home_with_key_from(command: &str, privacy_local_only: bool) -> tempfile::TempDir {
+        use mur_common::model::{BillingMode, ModelEntry, ModelRegistry, RoleEntry, TRIAGE_ROLE};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut reg = ModelRegistry::default();
+        reg.models.insert(
+            "m".into(),
+            ModelEntry {
+                provider: "openai".into(),
+                model: "some-model".into(),
+                // Port 1 is reserved and nothing listens there.
+                base_url: Some("http://127.0.0.1:1/v1".into()),
+                secret: Some(mur_common::secret::SecretRef::Cmd(command.into())),
+                billing: Some(BillingMode::Local),
+                ..Default::default()
+            },
+        );
+        reg.roles.insert(
+            TRIAGE_ROLE.into(),
+            RoleEntry {
+                primary: "m".into(),
+                privacy_local_only,
+                ..Default::default()
+            },
+        );
+        reg.save_to(&tmp.path().join("models.yaml")).unwrap();
+        tmp
+    }
+
+    /// A key can come from a slow command, or from a keychain that asks the
+    /// user first. Dispatch waits for neither.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_does_not_arrive_cannot_hold_up_a_dispatch() {
+        const KEY_SECS: u64 = 30;
+        let home = home_with_key_from(&format!("sleep {KEY_SECS}"), false);
+        let started = std::time::Instant::now();
+        let g = gate_within(
+            Duration::from_millis(200),
+            home.path(),
+            "t",
+            "migrate everything",
+            &limits(None),
+            true,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(KEY_SECS / 2),
+            "waited {:?} for the key",
+            started.elapsed()
+        );
+        assert!(!g.blocks());
+        assert!(
+            matches!(g.outcome.basis, Basis::Degraded(_)),
+            "{:?}",
+            g.outcome.basis
+        );
+    }
+
+    /// The daemon runs for days; a key prompt that nobody answers must not
+    /// cost it a thread for every dispatch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_does_not_arrive_is_waited_for_only_once() {
+        for local_only in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let reads = dir.path().join("reads");
+            let command = format!("sh -c 'echo x >> \"{}\"; sleep 30'", reads.display());
+            let home = home_with_key_from(&command, local_only);
+            for _ in 0..3 {
+                let g = gate_within(
+                    Duration::from_secs(1),
+                    home.path(),
+                    "t",
+                    "migrate everything",
+                    &limits(None),
+                    true,
+                )
+                .await;
+                assert!(
+                    matches!(g.outcome.basis, Basis::Degraded(_)),
+                    "{:?}",
+                    g.outcome.basis
+                );
+            }
+            let reads = std::fs::read_to_string(&reads).unwrap();
+            assert_eq!(reads.lines().count(), 1, "local only: {local_only}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_no_rule_flags_does_not_read_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = dir.path().join("read");
+        let home = home_with_key_from(&format!("touch '{}'", read.display()), false);
+        let g = gate(home.path(), "t", "fix a typo", &limits(Some(1.0)), true).await;
+        assert!(
+            matches!(g.outcome.basis, Basis::NoRuleFired),
+            "{:?}",
+            g.outcome.basis
+        );
+        assert!(!read.exists());
     }
 }

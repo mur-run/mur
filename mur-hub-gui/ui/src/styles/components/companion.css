@@ -32,7 +32,7 @@
   font-weight: var(--fw-bold);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--color-brand);
+  color: var(--color-brand-strong);
 }
 .inbox-time {
   font-size: var(--text-xs);

@@ -3,6 +3,9 @@
 
 use crate::llm::{LlmError, LlmResponse, StopReason, StreamDelta, ToolCallResult};
 
+/// The reply filled the context window before `max_tokens`. Cut off all the same.
+const CONTEXT_FULL: &str = "model_context_window_exceeded";
+
 /// The wire `stop_reason` of a reply the model declined to give.
 pub(super) const STOP_REASON_REFUSAL: &str = "refusal";
 
@@ -200,7 +203,7 @@ pub(super) fn apply_sse_event(acc: &mut StreamAccum, v: &serde_json::Value) -> O
                 acc.diag.raw_stop_reason = Some(sr.to_string());
                 acc.stop_reason = match sr {
                     "tool_use" => StopReason::ToolUse,
-                    "max_tokens" => StopReason::MaxTokens,
+                    "max_tokens" | CONTEXT_FULL => StopReason::MaxTokens,
                     _ => StopReason::EndTurn,
                 };
             }
@@ -420,7 +423,7 @@ pub(super) fn parse_response_body(
 
     let stop_reason = match v["stop_reason"].as_str() {
         Some("tool_use") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
+        Some("max_tokens" | CONTEXT_FULL) => StopReason::MaxTokens,
         _ => StopReason::EndTurn,
     };
 
