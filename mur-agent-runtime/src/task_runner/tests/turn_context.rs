@@ -199,7 +199,9 @@ fn a_triggered_skill_leaves_the_system_prompt_of_later_turns_alone() {
     let before = ask("hello").system;
     assert!(before.contains("line of alpha"), "{before}");
     assert!(before.contains("line of beta"), "{before}");
-    assert_eq!(ask("fix it").fired, ["beta"]);
+    let fired = ask("fix it");
+    assert_eq!(fired.fired, ["beta"]);
+    assert_eq!(before, fired.system, "the turn that fires");
     // Longer than the five turns the boost lasted, so the move back shows too.
     for turn in 1..=8 {
         assert_eq!(before, ask("ok").system, "{turn} turns after the trigger");
@@ -225,6 +227,7 @@ fn a_trigger_does_not_change_which_skills_are_listed() {
     assert!(!before.contains("line of below-the-cut"), "{before}");
     let fired = ask("fix it");
     assert_eq!(fired.fired, ["below-the-cut"]);
+    assert_eq!(before, fired.system, "the turn that fires");
     let context = fired.turn_context.unwrap();
     assert!(context.contains("body of below-the-cut"), "{context}");
     assert_eq!(before, ask("ok").system);
