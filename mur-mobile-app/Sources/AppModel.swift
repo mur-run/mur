@@ -128,50 +128,24 @@ final class AppModel {
             mascot = .error("init: \(error.localizedDescription)")
             return
         }
-        // Debug: auto-connect from UserDefaults (set via xcrun simctl spawn defaults write)
-        let ud = UserDefaults.standard
-        if let host = ud.string(forKey: "debugConnectHost"),
-           let token = ud.string(forKey: "debugConnectToken") {
-            let port = UInt16(ud.integer(forKey: "debugConnectPort"))
-            print("[MurVoice] auto-connect from UserDefaults host=\(host) port=\(port)")
-            client?.connectLan(host: host, port: port == 0 ? 9430 : port, pairToken: token)
-            // If a debug message is also set, send it after a short delay for connection to establish
-            if let msg = ud.string(forKey: "debugSendMessage") {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                    print("[MurVoice] auto-send debugSendMessage: \(msg)")
-                    self?.sendTyped(msg)
-                    ud.removeObject(forKey: "debugSendMessage")
-                }
-            }
-        } else {
-            // Production launch: if a device was previously paired, reconnect by
-            // key (no token needed) over the remembered LAN endpoint.
-            resumeIfPaired()
-        }
+        // If this phone was paired before, reconnect by key over the remembered
+        // LAN endpoint.
+        resumeIfPaired()
     }
 
-    func connect(host: String, port: UInt16, token: String) {
-        print("[MurVoice] connect host=\(host) port=\(port)")
-        start()
-        client?.connectLan(host: host, port: port, pairToken: token)
-    }
-
-    /// Pair from a scanned QR. A v=2 QR (`wid`+`did`) enrolls via the HMAC proof
-    /// handshake — the token is never transmitted; an older QR falls back to the
-    /// legacy bearer path. On success the LAN endpoint is remembered so the next
-    /// launch reconnects by key (`resumeIfPaired`).
+    /// Pair from a scanned QR with the HMAC proof handshake; the token is never
+    /// transmitted. On success the LAN endpoint is remembered so the next launch
+    /// reconnects by key (`resumeIfPaired`).
     func pair(_ info: PairingInfo) {
         start()
         pendingPair = (info.host, info.port)
-        if let wid = info.wid, let did = info.did {
-            print("[MurVoice] enroll (proof) host=\(info.host) port=\(info.port)")
-            client?.enrollLan(
-                host: info.host, port: info.port, token: info.token, wid: wid, daemonId: did)
-        } else {
-            print("[MurVoice] pair (legacy) host=\(info.host) port=\(info.port)")
-            client?.connectLan(host: info.host, port: info.port, pairToken: info.token)
-        }
+        print("[MurVoice] enroll host=\(info.host) port=\(info.port)")
+        client?.enrollLan(
+            host: info.host, port: info.port, token: info.token,
+            wid: info.wid, daemonId: info.did)
     }
+
+    var isPaired: Bool { UserDefaults.standard.bool(forKey: "isPaired") }
 
     /// Reconnect a previously-paired device by KEY (no token) — e.g. on launch.
     /// Uses the persisted LAN endpoint; the phone's identity (already on disk) is
@@ -188,11 +162,12 @@ final class AppModel {
         client?.resumeLan(host: host, port: port)
     }
 
-    /// Connect via mur-server relay (for use away from home Wi-Fi).
-    func connectRelay(relayWsUrl: String, apiKey: String, pairToken: String) {
+    /// Connect via mur-server relay (for use away from home Wi-Fi). The phone
+    /// signs in with the key it was paired with, so it has to be paired first.
+    func connectRelay(relayWsUrl: String, apiKey: String) {
         print("[MurVoice] connectRelay url=\(relayWsUrl)")
         start()
-        client?.connectRelay(relayWsUrl: relayWsUrl, jwt: apiKey, pairToken: pairToken)
+        client?.resumeRelay(relayWsUrl: relayWsUrl, jwt: apiKey)
     }
 
     func disconnect() {
@@ -276,7 +251,7 @@ final class AppModel {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = false
+        request.requiresOnDeviceRecognition = true
         recognitionRequest = request
 
         let inputNode = audioEngine.inputNode
@@ -289,7 +264,12 @@ final class AppModel {
             return
         }
 
-        recognitionTask = recognizer?.recognitionTask(with: request) { [weak self] result, error in
+        // The live preview is recognised on this phone or not at all; otherwise
+        // the audio would go to Apple. The Mac transcribes it either way, so a
+        // language with no on-device model only loses the preview and, in
+        // hands-free mode, the automatic send.
+        let onDevice = recognizer.flatMap { $0.supportsOnDeviceRecognition ? $0 : nil }
+        recognitionTask = onDevice?.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if let result {
