@@ -63,9 +63,14 @@ it.each([["metaKey", { metaKey: true }], ["ctrlKey", { ctrlKey: true }]])(
     press("k", { isComposing: true, keyCode: 75, ...modifier });
     expect(onReact).toHaveBeenCalledTimes(1);
     expect(onWindow).toHaveBeenCalledTimes(1);
-    // These would send the message, or close a form, with the text half written.
+    // These would send the message, close a form or move a list's selection with
+    // the text half written. AltGr, which types a character, reads as Ctrl+Alt.
     press("Enter", { isComposing: true, keyCode: 13, ...modifier });
     press("Escape", { isComposing: true, keyCode: 27, ...modifier });
+    press("ArrowDown", { isComposing: true, keyCode: 40, ...modifier });
+    press("Tab", { isComposing: true, keyCode: 9, ...modifier });
+    press("f", { isComposing: true, keyCode: 70, altKey: true, ...modifier });
     expect(onReact).toHaveBeenCalledTimes(1);
+    expect(onWindow).toHaveBeenCalledTimes(1);
   },
 );

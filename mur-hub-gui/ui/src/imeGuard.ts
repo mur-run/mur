@@ -2,10 +2,10 @@
 const IME_KEY_CODE = 229;
 
 /** A shortcut such as ⌘K, which an input method leaves alone while text is still
- *  being composed. ⌘Enter sends in the chat too, and Esc closes forms, so those
- *  two stay with the composition. */
-const isShortcut = (e: KeyboardEvent): boolean =>
-  (e.metaKey || e.ctrlKey) && e.key !== "Enter" && e.key !== "Escape";
+ *  being composed. Only with a character: ⌘Enter sends in the chat too, Esc
+ *  closes forms and ⌘↓ moves a list's selection, so those stay with the
+ *  composition. Without Alt: AltGr, which types a character, reads as Ctrl+Alt. */
+const isShortcut = (e: KeyboardEvent): boolean => (e.metaKey || e.ctrlKey) && !e.altKey && e.key.length === 1;
 
 /** Keep the input method's keys from the whole app: Enter picks a candidate, Esc
  *  drops it, and neither may also send a message or close a form. WebKit runs the
