@@ -4,6 +4,7 @@
 use super::startup_waiver::waiver;
 use super::*;
 use crate::hitl::HitlDecision;
+use crate::hitl::store::{DecisionStore, Settled, chat_action_hash};
 use crate::llm::{LlmResponse, ToolCallResult, stub::SequenceLlm};
 use mur_common::hitl::surface::{AUTO_SURFACE, CLI_SURFACE};
 use serde_json::{Value, json};
@@ -15,6 +16,9 @@ const LS: &str = "mur pty send prod-9f31c2ab ls Enter";
 const REBOOT: &str = "mur pty send prod-9f31c2ab 'sudo reboot' Enter";
 /// Counts one run; types into no terminal.
 const DATE: &str = "date";
+/// Runs a program MUR does not read.
+const SCRIPT: &str = "python3 reboot.py";
+const RM: &str = "rm -rf scratch";
 
 /// One response of the model that runs `cmds`, with call ids `c0`, `c1`, …
 fn response(cmds: &[&str]) -> LlmResponse {
@@ -44,10 +48,14 @@ impl Agent {
             [] => end_turn_response("done"),
             cmds => response(cmds),
         });
+        Self::of(answers.collect(), no_hitl)
+    }
+
+    fn of(answers: Vec<LlmResponse>, no_hitl: bool) -> Self {
         let ran = Arc::new(AtomicU64::new(0));
         let approvals = empty_pending_approvals();
         let (tx, asked) = tokio::sync::mpsc::channel(64);
-        let runner = TaskRunner::with_llm(Arc::new(SequenceLlm::new(answers.collect())))
+        let runner = TaskRunner::with_llm(Arc::new(SequenceLlm::new(answers)))
             .with_tools(vec![Arc::new(CountingBashTool {
                 calls: ran.clone(),
                 seen_task: Default::default(),
@@ -131,7 +139,7 @@ fn denied(out: &TaskOutcome) -> bool {
 
 #[tokio::test]
 async fn an_input_no_hitl_settled_is_not_typed_after_a_no_in_the_same_response() {
-    let mut a = Agent::new(&[&[LS, DATE, REBOOT]], true);
+    let mut a = Agent::new(&[&[LS, DATE, SCRIPT, REBOOT]], true);
     let turn = a.start("t1", None);
     let asked = a.question().await;
     assert_eq!(asked.len(), 1, "--no-hitl settles the rest: {asked:?}");
@@ -139,6 +147,21 @@ async fn an_input_no_hitl_settled_is_not_typed_after_a_no_in_the_same_response()
     let out = turn.await.expect("join");
     assert!(denied(&out), "{out:?}");
     assert_eq!(a.ran(), 1, "only `date` runs");
+}
+
+/// A script asks after the no even when `--no-hitl` settled it before.
+#[tokio::test]
+async fn a_script_no_hitl_settles_asks_after_a_no() {
+    const DELETES: &str = "python3 -c \"import shutil; shutil.rmtree('x')\"";
+    let mut a = Agent::new(&[&[DELETES], &[REBOOT], &[DELETES]], true);
+    let first = a.start("t1", None);
+    assert_eq!(a.question().await[0].0, REBOOT);
+    assert_eq!(a.ran(), 1, "--no-hitl runs it while nothing is refused");
+    a.stop("t1", first).await;
+    let next = a.start("t2", Some("t1"));
+    assert_eq!(a.question().await[0].0, DELETES);
+    a.stop("t2", next).await;
+    assert_eq!(a.ran(), 1);
 }
 
 /// What a client answers from an earlier yes for the terminal is no answer to
@@ -202,4 +225,68 @@ async fn stopping_a_turn_that_asks_nothing_refuses_nothing() {
     turn.await.expect("join");
     assert_eq!(a.ran(), 1);
     assert!(a.runner.denial_ledger.open("t1").is_empty());
+}
+
+/// A yes given just before the stop does not end a hold: the stop is a no.
+#[tokio::test]
+async fn a_stop_holds_the_reviewer_even_after_a_yes() {
+    for held_before in [false, true] {
+        let mut a = Agent::new(&[&[LS, REBOOT]], false);
+        if held_before {
+            a.runner.denial_ledger.hold_reviewer("t0");
+        }
+        let turn = a.start("t1", Some("t0"));
+        let asked = a.question().await;
+        a.answer(&asked[0].1, true, CLI_SURFACE).await;
+        a.stop("t1", turn).await;
+        let held = a.runner.denial_ledger.reviewer_held("t1");
+        assert!(held, "held before: {held_before}");
+    }
+}
+
+/// Refuses [`RM`], as a person did earlier.
+struct RefusedRm;
+
+#[async_trait::async_trait]
+impl DecisionStore for RefusedRm {
+    async fn lookup(&self, hash: &str) -> Option<Settled> {
+        let rm = chat_action_hash("bash", &json!({ "command": RM }), "");
+        (hash == rm).then_some(Settled::Deny)
+    }
+    async fn record(&self, _r: mur_common::hitl::HitlResponse) {}
+}
+
+/// Nobody is asked about a call that was refused earlier, so the stop is no
+/// answer to it. The refusal still counts.
+#[tokio::test]
+async fn a_stop_keeps_the_refusals_nobody_was_asked_about() {
+    let mut a = Agent::new(&[&[RM, LS]], false);
+    let runner = Arc::into_inner(a.runner).expect("not shared yet");
+    a.runner = Arc::new(runner.with_decision_store(Arc::new(RefusedRm)));
+    let turn = a.start("t1", None);
+    assert_eq!(a.question().await.len(), 1, "only the input is asked about");
+    a.stop("t1", turn).await;
+    let open = a.runner.denial_ledger.open("t1");
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(open.iter().any(|r| r.lifts_others), "{open:?}");
+}
+
+/// Some servers send no call ids, or the same one twice.
+#[tokio::test]
+async fn an_answer_counts_only_for_its_own_call() {
+    for id in ["", "same"] {
+        let mut same = response(&[RM, DATE, REBOOT]);
+        for call in &mut same.tool_calls {
+            call.call_id = id.into();
+        }
+        let mut a = Agent::of(vec![same], false);
+        let turn = a.start("t1", None);
+        let asked = a.question().await;
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        a.answer(&asked[0].1, false, CLI_SURFACE).await;
+        a.answer(&asked[1].1, true, CLI_SURFACE).await;
+        let out = turn.await.expect("join");
+        assert!(denied(&out), "{out:?}");
+        assert_eq!(a.ran(), 0, "the refused call is the first one");
+    }
 }
