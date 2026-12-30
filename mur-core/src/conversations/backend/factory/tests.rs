@@ -502,3 +502,20 @@ async fn factory_for_stage_records_one_telemetry_line_after_retry_succeeds() {
     assert_eq!(rec.output_tokens, 1);
     envg.unset_var("MUR_TEST_ANTHROPIC_KEY_I4");
 }
+
+/// The error is shown to the user and to agents; a `cmd:` ref can hold a token.
+#[cfg(unix)]
+#[test]
+fn a_key_ref_that_does_not_resolve_is_not_quoted() {
+    for (key_ref, why) in [
+        ("cmd:false --token=hunter2", "cmd failed with status 1"),
+        ("cmd:/nonexistent/vault --token=hunter2", "could not start"),
+        ("--token=hunter2", "invalid SecretRef syntax"),
+    ] {
+        let mut cfg = ollama_cfg("http://127.0.0.1:1", 1);
+        cfg.api_key_ref = Some(key_ref.into());
+        let e = format!("{:#}", resolve_api_key(&cfg).unwrap_err());
+        assert!(e.contains(why), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+    }
+}

@@ -5,7 +5,7 @@
 .modal__overlay {
   position: fixed;
   inset: 0;
-  background: rgba(6, 9, 18, 0.74);
+  background: var(--scrim);
   display: grid;
   place-items: center;
   z-index: 1000;
@@ -22,7 +22,7 @@
   background: var(--surface-card);
   border: 1px solid var(--border-line);
   border-radius: var(--radius-xl);
-  box-shadow: 0 24px 60px rgba(16, 40, 80, 0.22);
+  box-shadow: var(--shadow-pop);
   overflow: hidden;
 }
 
@@ -104,15 +104,8 @@
   background: var(--surface-secondary);
 }
 
-.dropzone {
-  border: 2px dashed var(--border-line);
-  border-radius: var(--radius-lg);
-  background: var(--surface-bg);
-  padding: 26px;
-  text-align: center;
-  color: var(--text-secondary);
-  font-size: var(--text-base);
-}
-.dropzone b {
-  color: var(--color-brand-strong);
-}
+/* Form inside a dialog: label above its control. */
+.form-stack { display: flex; flex-direction: column; gap: 14px; }
+.form-field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.form-field > span:first-child { font-weight: 500; }
+.dialog-text { margin: 0 0 10px; font-size: 13.5px; line-height: 1.55; }

@@ -159,3 +159,26 @@ async fn a_replaced_file_without_a_marker_is_not_called_unchanged() {
     assert!(!said.contains("unchanged"), "{said}");
     assert!(d.uploaded().await.is_empty());
 }
+
+/// Nothing was uploaded, so this is said even when quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_upload_is_named_and_leaves_the_file_alone() {
+    let d = Device::synced().await;
+    d.server.reset().await;
+    for (verb, reply) in [("GET", list(&[])), ("POST", ResponseTemplate::new(409))] {
+        Mock::given(method(verb))
+            .and(path(LIST))
+            .respond_with(reply)
+            .mount(&d.server)
+            .await;
+    }
+    let mine = wf("edited", "mine");
+    std::fs::write(d.file("edited.yaml"), &mine).unwrap();
+    let said = d.sync().await;
+    let line = said.lines().find(|l| l.contains("Did not upload")).unwrap();
+    assert!(line.contains("has not seen: edited."), "{line}");
+    assert_eq!(
+        std::fs::read_to_string(d.file("edited.yaml")).unwrap(),
+        mine
+    );
+}

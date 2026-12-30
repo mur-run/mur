@@ -133,6 +133,7 @@ pub fn cmd_mcp_add(
         description_hash: None,
         publisher,
         installed_at: Some(chrono::Utc::now()),
+        compress_exempt_tools: Vec::new(),
         timeout_secs: None,
         network: None,
         url: None,

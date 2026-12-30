@@ -103,8 +103,9 @@ async fn sent_by(
         raw_yaml: String::new(),
         system_prompt: None,
     };
-    let client =
-        build_bare_client(entry, &profile, std::path::Path::new("/tmp")).expect("the entry builds");
+    let client = build_bare_client(entry, &profile, std::path::Path::new("/tmp"))
+        .await
+        .expect("the entry builds");
     let req = crate::llm::LlmRequest {
         messages: vec![crate::llm::RichMessage::Text {
             role: "user".into(),

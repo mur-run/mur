@@ -89,10 +89,11 @@ fn preseal_cache() -> &'static std::sync::Mutex<Vec<(SecretRef, SecretString)>> 
     PRESEAL_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Resolve `r` now and remember it, so a later `resolve_blocking` succeeds even
-/// once the path is unreachable. Call before sealing. Errors are the caller's
-/// to report — a secret that cannot be resolved pre-seal is not cached, and the
-/// later lookup fails exactly as it would have.
+/// Resolve `r` now and remember it, so a later `resolve_cached` or
+/// `resolve_blocking` succeeds even once the path is unreachable. Call before
+/// sealing. Errors are the caller's to report — a secret that cannot be
+/// resolved pre-seal is not cached, and the later lookup fails exactly as it
+/// would have.
 pub fn cache_before_seal(r: &SecretRef) -> Result<(), SecretError> {
     let v = r.resolve_blocking()?;
     let mut c = preseal_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -190,7 +191,14 @@ impl Serialize for SecretRef {
 impl<'de> Deserialize<'de> for SecretRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        // Not the error itself: it quotes `s`, which may be a key pasted in
+        // place of a ref, and this text reaches logs and conversations.
+        s.parse().map_err(|e: SecretError| {
+            serde::de::Error::custom(format!(
+                "{} (expected `env:`, `keychain:`, `file:` or `cmd:`)",
+                e.log_reason()
+            ))
+        })
     }
 }
 
@@ -270,11 +278,6 @@ impl SecretRef {
             .map(|s| s.expose_secret().to_string())
     }
 
-    /// Synchronous resolve for callers outside an async context (CLI
-    /// factories, config loaders). Inside a multi-thread tokio runtime it
-    /// uses block_in_place; inside a current-thread runtime (where
-    /// block_in_place panics) it hops to a fresh thread; otherwise it spins
-    /// a current-thread runtime.
     /// The pre-seal cached value for this ref, if any — WITHOUT falling back
     /// to the backend.
     ///
@@ -285,11 +288,24 @@ impl SecretRef {
         preseal_lookup(self)
     }
 
+    /// [`Self::resolve`], but a value cached before the sandbox sealed wins.
+    /// Without that, a `file:` ref inside the denied credential store is
+    /// unreadable post-seal and the caller falls through to a per-agent
+    /// Keychain lookup (#866). See `cache_before_seal`.
+    pub async fn resolve_cached(&self) -> Result<SecretString, SecretError> {
+        match preseal_lookup(self) {
+            Some(v) => Ok(v),
+            None => self.resolve().await,
+        }
+    }
+
+    /// Synchronous [`Self::resolve_cached`] for callers outside an async
+    /// context (CLI factories, config loaders). Inside a multi-thread tokio
+    /// runtime it uses block_in_place, which moves the calling task to another
+    /// thread, so async code must await `resolve_cached` instead. Inside a
+    /// current-thread runtime (where block_in_place panics) it hops to a fresh
+    /// thread; otherwise it spins a current-thread runtime.
     pub fn resolve_blocking(&self) -> Result<SecretString, SecretError> {
-        // A value cached before the sandbox sealed wins. Without this, a `file:`
-        // ref inside the denied credential store is unreadable post-seal and the
-        // caller falls through to a per-agent Keychain lookup (#866). See
-        // `cache_before_seal`.
         if let Some(v) = preseal_lookup(self) {
             return Ok(v);
         }

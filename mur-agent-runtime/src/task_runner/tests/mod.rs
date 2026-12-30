@@ -250,6 +250,7 @@ mod limits;
 mod live_reload;
 mod live_task_ids;
 mod originator_demotion;
+mod output_limit;
 mod persisted_masking;
 mod pre_tool_use_gate;
 mod pty_gate;

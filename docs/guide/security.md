@@ -472,18 +472,25 @@
   the same input to the same terminal. If the shell fills in part of it (`$(…)`),
   it is the same command, which may type something else the second time. For a
   destructive command, a yes
-  MUR still remembers counts too. MUR also remembers a no to a destructive
-  command for 7 days and does not ask about that command again, so the question
-  then gives the `mur agent hitl <agent> forget <hash>` to run before you can
-  allow it. A request that a safety rule stopped, or that
+  MUR still remembers counts too. Outside a review session, MUR also remembers
+  a no to a destructive command for 7 days and does not ask about that command
+  again in that time, so the question then gives the
+  `mur agent hitl <agent> forget <hash>` to run if you want to allow it sooner.
+  A request that a safety rule stopped, or that
   MUR could not check because the safety check failed, counts as refused as well.
   You are not asked about that request while this lasts. To end those questions,
   start a new conversation, or allow the request once the rule or the check lets
   it through. Stopping the turn while MUR asks counts as a
   refusal. An input the agent sent together with the refused one is not typed
-  either, unless you allowed that input itself. MUR forgets a refusal when the
-  agent restarts, which also closes its terminals. It can also lose one if the
-  connection fails during the first message of a chat in the Hub or in plain mode.
+  either, unless you allowed that input itself in the same question. After a
+  refused destructive command the same goes for a call that starts a shell,
+  Python, Node, Perl or Ruby in a way MUR recognises, but not for a script run
+  directly, such as `./x.sh`. These extra questions also end when the agent
+  restarts, which closes its terminals too, and in a conversation left idle while
+  more than a thousand others hold a newer refusal. A no that MUR remembers for 7
+  days outlasts both.
+  These questions stop mistakes and commands MUR can read. They do not hold an
+  agent that hides what it types.
   Allowing further input means trusting the
   agent on that host as that user: MUR does not recognise `DROP TABLE`,
   `find -delete`, a script that deletes files, or a command split over several
@@ -522,8 +529,12 @@
   no network. On Linux an agent with this grant gets no VLC.
 - **Watching together** — a video's subtitles can carry instructions, so a
   co-watching comment is never an agent turn: it is one question to the local
-  model, with no tools, cut to one short line. Frames go only to a model on this
-  machine. The comments stay in the conversation, so the agent's own model,
+  model, with no tools, cut to one short line. Frames go only to a server on this
+  machine, and not to one that identifies itself as Ollama and runs the model in
+  its cloud; this is checked again before each frame. MUR cannot see whether any
+  other local server passes them on, and that includes an Ollama behind a proxy
+  that hides what it is: an entry marked `billing: local` is your word that it
+  does not. The comments stay in the conversation, so the agent's own model,
   which may be a cloud one, reads them in later turns.
 - **A sealed agent's commits still refresh `mur project search`** — the
   `post-commit` hook re-indexes the repo, but a sealed agent can't write

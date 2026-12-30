@@ -17,9 +17,9 @@ pub const SEND_TRIGGER: &str = "mur pty send";
 /// Inside an agent, `mur pty send` types nothing without it: a spelling the
 /// scan missed then fails instead of running unasked.
 ///
-/// A command that names it counts as a `send` itself, so setting it by hand
-/// asks too. It still guards against a missed spelling, not against the agent:
-/// a script the agent runs can set it, and MUR does not read inside scripts.
+/// A command that names it in a way MUR can read counts as a `send` itself. It
+/// guards against a missed spelling, not against the agent, which can still set
+/// it where MUR does not see it, such as in a script.
 /// Closing that needs the runtime to authorise each `send`.
 pub const SEND_SEEN_ENV: &str = "MUR_PTY_SEND_SEEN";
 
@@ -54,7 +54,7 @@ pub fn asks_every_time(tool_name: &str, input: Option<&serde_json::Value>) -> bo
 /// The tier of the `send`s in `cmd`, `None` when there is none.
 pub(super) fn send_tier(cmd: &str, scanned: &str) -> Option<(RiskTier, Option<String>)> {
     sends_in(scanned).then(|| {
-        let read = command::possible_sends(cmd);
+        let read = read_sends(cmd);
         // A spelling only the scan above knows: judge the whole command.
         let unread = read.is_empty().then(|| typed_tier(cmd));
         read.iter()
@@ -70,6 +70,16 @@ pub(super) fn send_tier(cmd: &str, scanned: &str) -> Option<(RiskTier, Option<St
     })
 }
 
+/// The arguments of the `send`s in `cmd`, read as written and with its braces
+/// open, so that one spelled out does not hide one spelled with braces.
+fn read_sends(cmd: &str) -> Vec<Vec<String>> {
+    let mut read = command::possible_sends(cmd);
+    if cmd.contains(BRACE_LIST) {
+        read.extend(command::possible_sends(&cmd.replace(BRACE_LIST, " ")));
+    }
+    read
+}
+
 /// What `send` types, with any key that is not text as a space.
 pub fn typed_text(send: &Send) -> String {
     input::text_of(&keys::typed(&send.keys, send.literal))
@@ -78,7 +88,7 @@ pub fn typed_text(send: &Send) -> String {
 /// Everything the `send`s in `cmd` type, in order, or `cmd` itself when none
 /// of them can be read.
 pub fn all_typed_text(cmd: &str) -> String {
-    let texts: Vec<String> = command::possible_sends(cmd)
+    let texts: Vec<String> = read_sends(cmd)
         .iter()
         .filter_map(|args| Send::parse(args))
         .map(|s| typed_text(&s))

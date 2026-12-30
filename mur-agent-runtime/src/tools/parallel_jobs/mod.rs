@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use mur_common::config::ParallelJobsConfig;
 use mur_common::identity::AgentIdentity;
+use mur_track::daemon_heartbeat::DaemonHeartbeat;
 use mur_track::jobs_dispatch_request::{
     JOBS_DISPATCH_REQUEST_DIR, JOBS_RUN_LOG_FILE, JobsDispatch, JobsDispatchRequest, MAX_JOBS,
     RequestedJob,
@@ -185,6 +186,10 @@ approve it yourself)."
                         "type": "integer",
                         "description": "Max jobs in flight at once, 1-32 (default 8)."
                     },
+                    "deadline": {
+                        "type": "string",
+                        "description": "Longest the whole batch may run, e.g. `30m` or `2h`. When it passes, jobs still running are cancelled and the rest never start. The user's `parallel_jobs.deadline` still applies when it is shorter. Omitted: only that one, if set."
+                    },
                     "cwd": {
                         "type": "string",
                         "description": "Absolute path of the project the jobs should work in — the TARGET, not wherever you happen to be sitting. Omitted: your session directory is assumed and the jobs are told it was a guess."
@@ -200,8 +205,13 @@ approve it yourself)."
 
         // Precise errors before anything is written. Not the gate: the daemon
         // and its child re-derive every grant from config.yaml themselves.
+        let mut in_force = parsed.deadline;
         if let Ok(cfg) = mur_common::config::Config::try_load(&self.mur_home.join("config.yaml")) {
             precheck(&cfg.parallel_jobs, &self.agent_name, &parsed.jobs)?;
+            in_force = cfg
+                .parallel_jobs
+                .batch_deadline(parsed.deadline)
+                .map_err(ToolError::Execution)?;
         }
         let Some(identity) = self.signing.as_ref() else {
             return Err(ToolError::Execution(
@@ -226,6 +236,17 @@ approve it yourself)."
                  agent cannot), and {reason}"
             )));
         }
+        // It would refuse the request, and only its own log would say so.
+        let beat =
+            std::fs::read_to_string(mur_common::paths::daemon_heartbeat_path(&self.mur_home)).ok();
+        if parsed.deadline.is_some() && !DaemonHeartbeat::takes_jobs_deadline(beat.as_deref()) {
+            return Err(ToolError::Execution(
+                "parallel_jobs: the running MUR daemon is older than `deadline` and would refuse \
+                 this request. Restart it with `mur daemon restart`, or dispatch without \
+                 `deadline`."
+                    .into(),
+            ));
+        }
 
         let dispatch = JobsDispatch {
             requested_by: self.agent_name.clone(),
@@ -233,6 +254,7 @@ approve it yourself)."
             max_concurrency: parsed.max_concurrency,
             cwd: parsed.cwd.map(|d| d.display().to_string()),
             cwd_inferred: parsed.cwd_inferred,
+            deadline_secs: parsed.deadline.map(|d| d.as_secs()),
             run_id: format!("run-{}", uuid::Uuid::now_v7()),
             channel_id: uuid::Uuid::now_v7().to_string(),
         };
@@ -243,7 +265,7 @@ approve it yourself)."
             JobsDispatchRequest::create(dispatch, identity, self.key_version, chrono::Utc::now());
         write_request(&self.mur_home, &req)
             .map_err(|e| ToolError::Execution(format!("write parallel_jobs request: {e}")))?;
-        Ok(reply(&self.mur_home, &req, parsed.dropped_yes)
+        Ok(reply(&self.mur_home, &req, in_force, parsed.dropped_yes)
             .to_string()
             .into())
     }
@@ -256,6 +278,7 @@ pub(crate) struct Parsed {
     pub max_concurrency: u32,
     pub cwd: Option<PathBuf>,
     pub cwd_inferred: bool,
+    pub deadline: Option<std::time::Duration>,
     /// The model passed `yes: true` — said back so it does not assume it.
     pub dropped_yes: bool,
 }
@@ -312,12 +335,15 @@ pub(crate) fn parse_input(
         }
         None => (session_cwd.map(|c| c.current()), true),
     };
+    let deadline = mur_common::config::batch_deadline_arg(input.get("deadline"))
+        .map_err(|e| ToolError::InvalidInput(format!("`deadline`: {e}")))?;
     let dropped_yes = input.get("yes").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(Parsed {
         jobs,
         max_concurrency,
         cwd,
         cwd_inferred,
+        deadline,
         dropped_yes,
     })
 }
@@ -368,7 +394,12 @@ pub(crate) fn write_request(mur_home: &Path, req: &JobsDispatchRequest) -> anyho
     Ok(())
 }
 
-fn reply(mur_home: &Path, req: &JobsDispatchRequest, dropped_yes: bool) -> serde_json::Value {
+fn reply(
+    mur_home: &Path,
+    req: &JobsDispatchRequest,
+    deadline: Option<std::time::Duration>,
+    dropped_yes: bool,
+) -> serde_json::Value {
     let d = &req.dispatch;
     let log = mur_track::jobs_dispatch_request::jobs_dispatch_run_dir(mur_home, &d.run_id)
         .join(JOBS_RUN_LOG_FILE);
@@ -384,6 +415,10 @@ fn reply(mur_home: &Path, req: &JobsDispatchRequest, dropped_yes: bool) -> serde
             d.run_id, d.channel_id
         ),
     });
+    // The one in force: the user's own may be shorter than the one asked for.
+    if let Some(d) = deadline {
+        out["deadline"] = serde_json::json!(crate::bounds::fmt_dur(d));
+    }
     if dropped_yes {
         out["note"] = serde_json::json!(
             "`yes` was ignored: write-grant approvals go to the user, never to the dispatching agent"

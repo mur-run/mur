@@ -33,8 +33,10 @@ pub(crate) mod deny_hint;
 mod helpers;
 mod live_task_ids;
 pub(crate) use live_task_ids::EndedTurn;
+mod loop_stop;
 mod mcp_reload;
 pub(crate) mod origin_channel;
+mod output_limit;
 mod reviewer_wiring;
 mod run;
 mod step;
@@ -59,6 +61,7 @@ mod unsettled;
 
 use conversation::*;
 pub(crate) use helpers::*;
+use loop_stop::{LoopExit, LoopStop};
 #[cfg(test)]
 use system_prompt::*;
 
@@ -273,7 +276,6 @@ pub struct TaskRunner {
     skills: Option<Arc<RuntimeSkills>>,
     skills_cfg: SkillsConfig,
     memory_cfg: mur_common::config::MemoryConfig,
-    recently_fired: Mutex<VecDeque<(u64, String)>>,
     turn_counter: AtomicU64,
     cumulative_input_tokens: AtomicU64,
     /// Runner-lifetime output twin of the above; `Task.usage` reads per-turn ledgers.
@@ -420,8 +422,8 @@ pub struct TaskRunner {
     /// by the reply footer (so the user sees the command that fixes it).
     /// Cleared when the turn's reply is built; bounded by turn lifetime.
     refused_cwd: Mutex<HashMap<String, RefusedCwd>>,
-    /// Turn → its MCP hot-reload notices, for the reply footer (`mcp_reload`).
-    mcp_notices: Mutex<HashMap<String, mcp_reload::McpNotices>>,
+    /// Turn → its notices for the reply footer (`mcp_reload`).
+    reply_notices: Mutex<HashMap<String, mcp_reload::ReplyNotices>>,
     /// Turn → the ledger of a loop that is about to fail (#2071). The loop
     /// drops its ledger on every `Err` return, which is exactly the turn
     /// whose actions the next turn most needs; the loop parks a copy here
@@ -461,46 +463,6 @@ const MAX_RATE_LIMIT_RETRIES: u8 = 3;
 /// Base delay for the rate-limit backoff: attempt N sleeps
 /// `RATE_LIMIT_BACKOFF_BASE * 2^N` (1-indexed attempts give 2s, 4s, 8s, ...).
 const RATE_LIMIT_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Why the agentic loop stopped short of a natural end-turn. Carried out of the
-/// loop into the task's `usage` JSON so callers can tell a clean completion from
-/// a budget-truncated one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoopStop {
-    /// `ITERATION_CEILING` — a runaway, not a budget.
-    IterationCeiling,
-    LoopDetected,
-    Deadline,
-    Stuck,
-    /// The model kept calling a tool that was withdrawn this turn. Every such
-    /// call is refused without running anything, so further iterations cannot
-    /// make progress — and the doom-loop detector will not catch it quickly,
-    /// because it fingerprints (tool, ARGS, result) and a model that varies
-    /// its arguments produces a fresh fingerprint each time. That is how a
-    /// withdrawn `bash` still burned 54 iterations on 2026-09-13.
-    ToolWithdrawn,
-}
-
-impl LoopStop {
-    fn as_str(self) -> &'static str {
-        match self {
-            LoopStop::IterationCeiling => "iteration_ceiling",
-            LoopStop::LoopDetected => "loop_detected",
-            LoopStop::Deadline => "deadline",
-            LoopStop::Stuck => "stuck",
-            LoopStop::ToolWithdrawn => "tool_withdrawn",
-        }
-    }
-}
-
-/// An early, graceful termination of the agentic loop: which budget tripped and
-/// how many iterations had completed. `None` (no `LoopExit`) means the model
-/// ended the turn naturally.
-#[derive(Debug, Clone, Copy)]
-struct LoopExit {
-    reason: LoopStop,
-    iterations: u32,
-}
 
 pub struct AsyncTaskHandle {
     id: String,

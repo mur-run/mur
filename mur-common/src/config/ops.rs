@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 /// Pre-dispatch triage settings (`triage:` in `~/.mur/config.yaml`).
@@ -169,6 +171,43 @@ pub struct ParallelJobsConfig {
     /// its child; an agent cannot widen it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requesters: Vec<String>,
+    /// Longest a whole batch may run (`30m`, `2h`). An agent may ask for
+    /// less, never for more. Absent = no limit on the batch (#3313).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+}
+
+impl ParallelJobsConfig {
+    /// The batch deadline in force: the shorter of this one and the caller's.
+    /// A configured value that does not parse is an error, never "no limit".
+    pub fn batch_deadline(&self, asked: Option<Duration>) -> Result<Option<Duration>, String> {
+        let configured = self
+            .deadline
+            .as_deref()
+            .map(parse_batch_deadline)
+            .transpose()
+            .map_err(|e| format!("parallel_jobs.deadline in config.yaml: {e}"))?;
+        Ok(configured.into_iter().chain(asked).min())
+    }
+}
+
+/// A `parallel_jobs` deadline: the `mur limits` syntax, and not zero.
+fn parse_batch_deadline(s: &str) -> Result<Duration, String> {
+    crate::limits::parse_duration(s)
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| format!("`{s}` is not a duration (30s, 5m, 2h, 1h30m)"))
+}
+
+/// The `deadline` argument of a `parallel_jobs` call, for both definitions of
+/// the tool. Anything given but unusable is an error: a caller that asked for
+/// a limit must not get a run without one.
+pub fn batch_deadline_arg(arg: Option<&serde_json::Value>) -> Result<Option<Duration>, String> {
+    match arg {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => parse_batch_deadline(s).map(Some),
+        // A bare number is seconds, as everywhere else a duration is read.
+        Some(other) => parse_batch_deadline(&other.to_string()).map(Some),
+    }
 }
 
 // --- memory-federation snapshot (spec 2026-08-04-unified-memory-federation) ---
@@ -703,5 +742,63 @@ mod fleet_dispatch_poll_tests {
         assert_eq!(cfg(5, 1).effective_poll_secs(), 1);
         assert_eq!(cfg(5, 0).effective_poll_secs(), 1);
         assert!(cfg(0, 60).poll_secs_warning().is_none());
+    }
+}
+
+#[cfg(test)]
+mod batch_deadline_tests {
+    use super::*;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    fn cfg(yaml: &str) -> ParallelJobsConfig {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn the_shorter_of_the_configured_and_the_asked_deadline_wins() {
+        let none = cfg("targets: [coder]");
+        assert_eq!(none.batch_deadline(None), Ok(None), "no built-in default");
+        assert_eq!(none.batch_deadline(Some(MIN)), Ok(Some(MIN)));
+
+        let hour = cfg("deadline: 1h");
+        assert_eq!(hour.batch_deadline(None), Ok(Some(60 * MIN)));
+        assert_eq!(hour.batch_deadline(Some(MIN)), Ok(Some(MIN)));
+        assert_eq!(
+            hour.batch_deadline(Some(240 * MIN)),
+            Ok(Some(60 * MIN)),
+            "an agent cannot extend the user's deadline"
+        );
+    }
+
+    #[test]
+    fn a_configured_deadline_that_does_not_parse_is_an_error() {
+        for bad in ["soon", "0", "0s", ""] {
+            let c = ParallelJobsConfig {
+                deadline: Some(bad.into()),
+                ..Default::default()
+            };
+            let err = c.batch_deadline(None).unwrap_err();
+            assert!(err.contains("parallel_jobs.deadline"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_argument_is_refused_not_dropped() {
+        use serde_json::json;
+        assert_eq!(batch_deadline_arg(None), Ok(None));
+        assert_eq!(batch_deadline_arg(Some(&json!(null))), Ok(None));
+        assert_eq!(batch_deadline_arg(Some(&json!("1m"))), Ok(Some(MIN)));
+        assert_eq!(batch_deadline_arg(Some(&json!(60))), Ok(Some(MIN)));
+        for bad in [
+            json!("soon"),
+            json!(0),
+            json!(-5),
+            json!(1.5),
+            json!(["1m"]),
+            json!(true),
+        ] {
+            assert!(batch_deadline_arg(Some(&bad)).is_err(), "{bad}");
+        }
     }
 }

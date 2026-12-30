@@ -15,6 +15,9 @@ use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
 use crate::llm::ToolCallResult;
 
+/// Marks a call nobody had answered when the turn ended.
+const STOPPED: &str = "turn_stopped";
+
 type Tiers = HashMap<String, RiskTier>;
 /// call id → what the person said so far.
 type Asked = Arc<Mutex<HashMap<String, HitlDecision>>>;
@@ -64,6 +67,15 @@ impl Drop for Answers {
     }
 }
 
+/// Note what is settled already when the gate asks about the rest, so a refusal
+/// among it is recorded even if the turn ends during the question.
+pub(super) fn note_settled(settled: &HashMap<String, HitlDecision>) {
+    let _ = ASKED.try_with(|asked| {
+        let settled = settled.iter().map(|(id, d)| (id.clone(), d.clone()));
+        lock(asked).extend(settled);
+    });
+}
+
 impl GuardedToolCall {
     /// Await `gate`. If the turn ends first, record what it was asking.
     pub(super) async fn or_record<T>(
@@ -101,16 +113,18 @@ struct Unfinished<'a> {
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
         let out = std::mem::take(&mut *lock(&self.asked));
-        if !out.is_empty() {
-            self.gate.arm_reviewer_hold(self.task_id, &out);
-            self.gate.arm_denial_escalation(
-                self.task_id,
-                self.calls,
-                self.intent,
-                self.raised,
-                &out,
-            );
+        if out.is_empty() {
+            return;
         }
+        // The stop is a person's no to what was left, so a yes given just
+        // before it does not end the reviewer's hold.
+        if out.values().any(|d| d.refusal_code == Some(STOPPED)) {
+            self.gate.denial_ledger.hold_reviewer(self.task_id);
+        } else {
+            self.gate.arm_reviewer_hold(self.task_id, &out);
+        }
+        self.gate
+            .arm_denial_escalation(self.task_id, self.calls, self.intent, self.raised, &out);
     }
 }
 
@@ -125,6 +139,6 @@ fn stopped() -> HitlDecision {
         reason: Some("the turn was stopped before this was answered".into()),
         surface: None,
         awaiting_human: false,
-        refusal_code: None,
+        refusal_code: Some(STOPPED),
     }
 }

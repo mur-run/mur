@@ -464,3 +464,80 @@ fn an_implicit_ask_on_the_replaced_mcp_tool_still_asks() {
     );
     assert!(!rules.iter().any(|r| r.pattern == PARALLEL_JOBS));
 }
+
+/// The one request in the inbox.
+fn dropped(home: &Path) -> JobsDispatchRequest {
+    let files = pending(home);
+    assert_eq!(files.len(), 1);
+    serde_yaml_ng::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap()
+}
+
+/// #3313: the asked deadline is signed into the request, and the reply names
+/// the one in force, which the user's own may shorten.
+#[tokio::test]
+async fn a_deadline_is_signed_and_the_reply_names_the_one_in_force() {
+    for (config, asked, sent, in_force) in [
+        (CFG.to_string(), Some("2h"), Some(7200), Some("2h")),
+        (
+            format!("{CFG}  deadline: 30m\n"),
+            Some("2h"),
+            Some(7200),
+            Some("30m"),
+        ),
+        (format!("{CFG}  deadline: 30m\n"), None, None, Some("30m")),
+        (CFG.to_string(), None, None, None),
+    ] {
+        let h = home(&config);
+        beat(h.path(), chrono::Utc::now());
+        let mut v = input();
+        if let Some(d) = asked {
+            v["deadline"] = serde_json::json!(d);
+        }
+        let out = tool(h.path(), Some(AgentIdentity::generate()))
+            .execute(v)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(dropped(h.path()).dispatch.deadline_secs, sent, "{config}");
+        assert_eq!(reply["deadline"].as_str(), in_force, "{config}");
+    }
+}
+
+#[tokio::test]
+async fn a_deadline_that_is_no_duration_writes_nothing() {
+    let h = home(CFG);
+    beat(h.path(), chrono::Utc::now());
+    let mut v = input();
+    v["deadline"] = serde_json::json!("soon");
+    let err = tool(h.path(), Some(AgentIdentity::generate()))
+        .execute(v)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::InvalidInput(_)), "{err}");
+    assert!(pending(h.path()).is_empty());
+}
+
+/// #3313: a daemon from before `deadline` would refuse the request where only
+/// its log says so. Say it here instead, and only for a request that needs it.
+#[tokio::test]
+async fn an_older_daemon_is_named_for_a_deadline_and_still_serves_the_rest() {
+    let h = home(CFG);
+    let path = mur_common::paths::daemon_heartbeat_path(h.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = chrono::Utc::now();
+    let beat = serde_json::json!({
+        "pid": 1, "protocol": mur_track::daemon_heartbeat::DAEMON_PROTOCOL,
+        "heartbeat_at": now, "last_sweep_ok_at": now,
+    });
+    std::fs::write(&path, beat.to_string()).unwrap();
+    let t = tool(h.path(), Some(AgentIdentity::generate()));
+
+    let mut v = input();
+    v["deadline"] = serde_json::json!("30m");
+    let err = t.execute(v).await.unwrap_err().to_string();
+    assert!(err.contains("mur daemon restart"), "{err}");
+    assert!(pending(h.path()).is_empty());
+
+    t.execute(input()).await.unwrap();
+    assert_eq!(dropped(h.path()).dispatch.deadline_secs, None);
+}

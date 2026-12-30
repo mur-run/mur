@@ -83,7 +83,7 @@
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #7c6af7 0%, #5b4fcf 100%);
+  background: linear-gradient(135deg, #6656dd 0%, #5b4fcf 100%);
   color: #fff;
   font-size: 8px;
   font-weight: 700;
@@ -199,7 +199,7 @@
 
 .cw-rail__ch-hash {
   font-size: 13px;
-  opacity: 0.5;
+  color: var(--text-tertiary);
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -211,7 +211,6 @@
   font-size: 10px;
   font-family: var(--font-mono, ui-monospace, monospace);
   color: var(--text-tertiary);
-  opacity: 0.7;
   flex-shrink: 0;
 }
 
@@ -246,7 +245,7 @@
 
 .cw-rail__ch-badge {
   font-size: 10px;
-  background: var(--color-brand);
+  background: var(--color-brand-fill);
   color: #fff;
   border-radius: var(--radius-full);
   padding: 1px 5px;
@@ -256,7 +255,7 @@
 .cw-rail__empty {
   padding: 32px 10px 16px;
   font-size: var(--text-xs);
-  color: rgba(255, 255, 255, 0.25);
+  color: rgba(255, 255, 255, 0.55);
   text-align: center;
   line-height: 1.6;
   display: flex;
@@ -311,7 +310,7 @@
 }
 
 .cw-main .chat__empty {
-  color: rgba(255, 255, 255, 0.42);
+  color: rgba(255, 255, 255, 0.55);
   font-size: var(--text-sm);
   text-align: center;
   margin: 0;
@@ -372,7 +371,7 @@
 }
 
 .cw-main .chat__send {
-  background: #7c6af7;
+  background: #6656dd;
   border-radius: 8px;
   font-size: var(--text-sm);
   font-weight: 600;
@@ -382,7 +381,7 @@
 }
 
 .cw-main .chat__send:hover:not(:disabled) {
-  background: #8d7df8;
+  background: #5b4fcf;
 }
 
 .cw-main .chat__send:disabled {
@@ -405,7 +404,7 @@
   animation: cw-pill-in 200ms var(--ease-out);
   max-height: 200px;
   overflow: hidden;
-  transition: max-height var(--dur-slow) var(--ease-out), opacity var(--dur-fast);
+  transition: max-height var(--dur-slow) var(--ease-out), opacity var(--dur-fast), visibility var(--dur-slow);
 }
 .cw-task-pill:hover { background: var(--surface-hover); }
 
@@ -414,7 +413,7 @@
   opacity: 0;
   margin-bottom: 0;
   padding: 0 12px;
-  pointer-events: none;
+  visibility: hidden; /* or its dismiss button still takes the keyboard focus */
 }
 
 .cw-task-pill__icon {

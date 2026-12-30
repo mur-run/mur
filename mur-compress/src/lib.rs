@@ -7,10 +7,12 @@ pub mod ccr;
 pub mod compressors;
 pub mod config;
 pub mod detect;
+mod exempt;
 mod hunk;
 pub mod memory_block;
 pub mod memory_budget;
 pub mod memory_ux;
+pub mod route;
 pub mod skeleton;
 pub mod stats;
 pub mod store_path;
@@ -20,8 +22,7 @@ mod verdict;
 
 pub use auto::{
     AutoCfg, AutoOutcome, auto_compress, auto_compress_value, auto_compress_value_guarded,
-    has_tool_error, retrieval_envelope, retrieval_note, retrieval_note_with_errors,
-    tool_error_count,
+    has_tool_error, retrieval_envelope, tool_error_count,
 };
 pub use bm25::bm25_rank;
 pub use ccr::{CcrStore, CompressedEntry};
@@ -36,6 +37,7 @@ pub use memory_budget::{
     required_count_warning,
 };
 pub use memory_ux::{RequiredUsageSummary, usage_summary};
+pub use route::{RetrievalRoute, retrieval_note, retrieval_note_with_errors};
 pub use stats::{StatsSnapshot, StatsTracker};
 pub use tokenizer::{TokenCounter, default_counter};
 pub use types::{
@@ -52,6 +54,8 @@ use crate::compressors::{diff, fallback, json, log, search};
 
 /// Top-level engine: owns the store, tokenizer, config, and stats.
 pub struct CompressEngine {
+    /// Which routes offload notes name ([`CompressEngine::with_retrieval_route`]).
+    route: RetrievalRoute,
     store: CcrStore,
     tok: Box<dyn TokenCounter>,
     config: CompressConfig,
@@ -59,6 +63,12 @@ pub struct CompressEngine {
 }
 
 impl CompressEngine {
+    /// Name only `route` in the notes of anything this engine offloads.
+    pub fn with_retrieval_route(mut self, route: RetrievalRoute) -> Self {
+        self.route = route;
+        self
+    }
+
     pub fn new(dir: impl Into<PathBuf>, config: CompressConfig) -> std::io::Result<Self> {
         let dir = dir.into();
         let store = CcrStore::new(
@@ -70,6 +80,7 @@ impl CompressEngine {
         )?;
         let stats = StatsTracker::new(dir.join("stats.json"));
         Ok(Self {
+            route: RetrievalRoute::default(),
             store,
             tok: default_counter(),
             config,

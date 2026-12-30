@@ -130,6 +130,12 @@ async fn run_workflow_skill(
     if output.exit_code != 0 {
         std::process::exit(output.exit_code);
     }
+    // Not a success: `mur workflow run x && deploy` must not go on (#3313).
+    anyhow::ensure!(
+        output.status != mur_common::pipeline::PipelineStatus::Stopped,
+        "workflow `{}` was stopped before it finished",
+        skill.manifest.name
+    );
     Ok(())
 }
 

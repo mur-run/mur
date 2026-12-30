@@ -33,41 +33,58 @@ pub fn spawn(
     api_key: String,
     enroll_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) {
-    tokio::spawn(async move {
-        // One channel watcher for the whole relay task (mirrors the LAN server):
-        // filesystem changes under <home>/channels/ fan out via this broadcast so
-        // each connection can push `channel.updated` and a relay-only phone gets
-        // live updates instead of polling. Forgotten because the relay task lives
-        // for the process lifetime — exactly one watcher, no per-reconnect leak.
-        let (chan_tx, _chan_rx) = tokio::sync::broadcast::channel::<String>(256);
-        {
-            let tx = chan_tx.clone();
-            let home = mur_home.clone();
-            std::thread::spawn(move || {
-                match mur_channel::watch::watch_channels(&home, move |channel_id| {
-                    let _ = tx.send(channel_id);
-                }) {
-                    Ok(w) => std::mem::forget(w),
-                    Err(e) => tracing::warn!("mobile relay channel watcher failed: {e:#}"),
-                }
-            });
-        }
-
-        let mut delay = Duration::from_secs(1);
-        loop {
-            match run_once(&mur_home, &relay_url, &api_key, &chan_tx, &enroll_lock).await {
-                Ok(()) => {
-                    tracing::info!("mobile relay: clean disconnect");
-                    delay = Duration::from_secs(1);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, backoff_secs = delay.as_secs(), "mobile relay: disconnected");
-                }
+    // One channel watcher for the whole relay task (mirrors the LAN server):
+    // filesystem changes under <home>/channels/ fan out via this broadcast so
+    // each connection can push `channel.updated` and a relay-only phone gets
+    // live updates instead of polling. Forgotten because the relay task lives
+    // for the process lifetime — exactly one watcher, no leak per reconnect or
+    // per supervised restart.
+    let (chan_tx, _chan_rx) = tokio::sync::broadcast::channel::<String>(256);
+    {
+        let tx = chan_tx.clone();
+        let home = mur_home.clone();
+        std::thread::spawn(move || {
+            match mur_channel::watch::watch_channels(&home, move |channel_id| {
+                let _ = tx.send(channel_id);
+            }) {
+                Ok(w) => std::mem::forget(w),
+                Err(e) => tracing::warn!("mobile relay channel watcher failed: {e:#}"),
             }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(60));
-        }
+        });
+    }
+
+    mur_daemon::supervise::spawn("mobile-relay", move || {
+        run(
+            mur_home.clone(),
+            relay_url.clone(),
+            api_key.clone(),
+            chan_tx.clone(),
+            enroll_lock.clone(),
+        )
     });
+}
+
+async fn run(
+    mur_home: PathBuf,
+    relay_url: String,
+    api_key: String,
+    chan_tx: tokio::sync::broadcast::Sender<String>,
+    enroll_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match run_once(&mur_home, &relay_url, &api_key, &chan_tx, &enroll_lock).await {
+            Ok(()) => {
+                tracing::info!("mobile relay: clean disconnect");
+                delay = Duration::from_secs(1);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, backoff_secs = delay.as_secs(), "mobile relay: disconnected");
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
 }
 
 async fn run_once(
@@ -596,6 +613,8 @@ async fn agent_turn(
     let target = channel_id.clone();
     let dialed = tokio::task::spawn_blocking(move || {
         mur_core::mobile::check_turn_channel(&home_c, target.as_deref())?;
+        let mut params = params;
+        mur_core::mobile::name_conversation(&home_c, &agent_c, target.as_deref(), &mut params);
         dial_method(&home_c, &agent_c, &method, params, DialMode::Auto)
     })
     .await;

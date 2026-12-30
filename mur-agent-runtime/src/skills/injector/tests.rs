@@ -63,7 +63,6 @@ fn required_memory_survives_top_k_regardless_of_alphabetical_order() {
         &SkillsConfig::default(),
         &mem,
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -105,7 +104,6 @@ fn required_set_is_never_capped_by_max_in_prompt() {
         &SkillsConfig::default(),
         &mem,
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -151,7 +149,6 @@ fn required_memory_ignores_the_character_cap_and_best_effort_yields() {
         &SkillsConfig::default(),
         &mem,
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -211,7 +208,6 @@ fn memory_notes_inject_without_a_session_start_trigger() {
         &SkillsConfig::default(),
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -283,7 +279,6 @@ fn project_scoped_skill_injects_only_when_project_matches() {
             &SkillsConfig::default(),
             &MemoryConfig::default(),
             0.0,
-            &HashSet::new(),
             None,
             active,
             None,
@@ -313,7 +308,6 @@ fn on_demand_skill_never_injects_layer2() {
         &SkillsConfig::default(),
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -348,7 +342,6 @@ fn fleet_scoped_skill_injects_only_when_fleet_matches() {
             &SkillsConfig::default(),
             &MemoryConfig::default(),
             0.0,
-            &HashSet::new(),
             active_fleet,
             None,
             None,
@@ -378,7 +371,6 @@ fn no_session_start_not_injected() {
         &SkillsConfig::default(),
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -407,7 +399,6 @@ fn trusted_before_sandboxed() {
         &SkillsConfig::default(),
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -434,7 +425,6 @@ fn required_renders_as_overriding_block_after_best_effort() {
         &SkillsConfig::default(),
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -483,7 +473,6 @@ fn required_memory_survives_adaptive_cutoff() {
         &cfg,
         &MemoryConfig::default(),
         0.85,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -518,7 +507,6 @@ fn adaptive_skips_when_context_too_full() {
         &cfg,
         &MemoryConfig::default(),
         0.85,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -549,7 +537,6 @@ fn max_skills_capped() {
         &cfg,
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -583,7 +570,6 @@ fn team_scoped_skill_injects_when_team_matches() {
             &SkillsConfig::default(),
             &MemoryConfig::default(),
             0.0,
-            &HashSet::new(),
             None,
             None,
             active_team,
@@ -619,7 +605,6 @@ fn team_scoped_skill_excluded_without_active_team() {
         &SkillsConfig::default(),
         &MemoryConfig::default(),
         0.0,
-        &HashSet::new(),
         None,
         None,
         None,
@@ -629,37 +614,6 @@ fn team_scoped_skill_excluded_without_active_team() {
         result.injected_names.is_empty(),
         "team skill must not inject when active_team is None"
     );
-}
-
-#[test]
-fn recently_fired_breaks_tie_within_same_trust() {
-    let a = loaded(
-        "a",
-        "a",
-        TrustLevel::Verified,
-        "triggers:\n  - type: session_start\n",
-    );
-    let b = loaded(
-        "b",
-        "b",
-        TrustLevel::Verified,
-        "triggers:\n  - type: session_start\n",
-    );
-    let mut fired = HashSet::new();
-    fired.insert("b".to_string());
-    let result = inject_layer2(
-        &[a, b],
-        &SkillsConfig::default(),
-        &MemoryConfig::default(),
-        0.0,
-        &fired,
-        None,
-        None,
-        None,
-        None,
-    );
-    assert_eq!(result.injected_names.len(), 2);
-    assert_eq!(result.injected_names[0], "b");
 }
 
 #[test]
@@ -684,7 +638,6 @@ fn workspace_markers_gate_session_start_on_the_session_dir() {
             &SkillsConfig::default(),
             &MemoryConfig::default(),
             0.0,
-            &HashSet::new(),
             None,
             None,
             None,

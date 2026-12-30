@@ -69,7 +69,7 @@
 
 .chat__msg--user {
   align-self: flex-end;
-  background: var(--color-brand);
+  background: var(--color-brand-fill);
   color: #fff;
   border-bottom-right-radius: var(--radius-sm, 6px);
 }
@@ -86,7 +86,6 @@
   margin-top: 4px;
   font-size: var(--text-xs, 11px);
   color: var(--text-tertiary, var(--text-secondary));
-  opacity: 0.85;
   user-select: none;
 }
 
@@ -95,14 +94,14 @@
   align-self: center;
   background: transparent;
   color: var(--text-tertiary, var(--text-secondary));
-  border: 1px dashed var(--border-subtle, var(--surface-hover));
+  border: 1px dashed var(--border-line);
   font-size: var(--text-xs, 12px);
 }
 
 .chat__msg--error {
   align-self: flex-start;
-  background: var(--coral-soft, #fde8e6);
-  color: var(--color-accent-strong, #c0392b);
+  background: var(--tint-danger);
+  color: var(--text-danger);
   font-size: var(--text-xs, 12px);
 }
 
@@ -122,7 +121,7 @@
 .chat__think-label {
   font-size: var(--text-xs, 11px);
   font-weight: 600;
-  color: var(--color-brand);
+  color: var(--color-brand-strong);
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
@@ -150,7 +149,6 @@
 /* Once the answer starts, the reasoning collapses to a small trace above it. */
 .chat__think--collapsed .chat__think-scroll {
   max-height: 34px;
-  opacity: 0.7;
 }
 
 /* Blinking caret trailing the typewriter reveal. */
@@ -213,7 +211,7 @@
   padding: 8px 16px;
   border: none;
   border-radius: var(--radius-md, 10px);
-  background: var(--color-brand);
+  background: var(--color-brand-fill);
   color: #fff;
   font-weight: 600;
   cursor: pointer;
@@ -240,94 +238,53 @@
   100% { opacity: 1; }
 }
 
-/* ── HITL action card ── */
+/* ── HITL action card ──
+   Shared by the chat card and Home's inbox cards. Theme tokens only: the text
+   in here is what the person approves, so it must be readable in both themes. */
 .hitl-card {
-  background: var(--bg-hitl, #1e1b2e);
-  border: 1px solid var(--accent-purple, #7c3aed);
-  border-radius: 8px;
-  padding: 10px 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-line);
+  border-left: 3px solid var(--status-attention);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
   margin: 6px 0;
-  max-width: 320px;
+  max-width: 640px;
+  color: var(--text-primary);
 }
-.hitl-card--resolved {
-  border-color: var(--border, #333);
-  background: var(--bg-secondary, #111);
-  padding: 6px 12px;
-}
-.hitl-card--allowed { border-color: #166534; }
-.hitl-card--denied  { border-color: #7f1d1d; }
-.hitl-card--timeout { border-color: var(--border, #444); }
-.hitl-card__header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-.hitl-card__icon { font-size: 13px; }
-.hitl-card__title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--accent-purple-light, #a78bfa);
-  flex: 1;
-}
-.hitl-card__timer {
-  font-size: 11px;
-  color: var(--text-secondary, #888);
-  font-variant-numeric: tabular-nums;
-}
-.hitl-card__prompt {
-  font-size: 12px;
-  color: var(--text-primary, #e0e0e0);
-  margin-bottom: 4px;
-}
+.hitl-card--resolved { padding: 8px 14px; background: var(--surface-secondary); border-left-color: var(--status-idle); }
+.hitl-card--allowed { border-left-color: var(--status-running); }
+.hitl-card--denied { border-left-color: var(--status-failed); }
+.hitl-card__header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.hitl-card__icon { display: inline-flex; flex: none; color: var(--text-warning); }
+.hitl-card__title { flex: 1; min-width: 0; font-size: 13px; font-weight: var(--fw-semi); overflow-wrap: anywhere; }
+.hitl-card__timer { font-size: var(--text-xs); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.hitl-card__prompt { font-size: 13px; margin-bottom: 8px; overflow-wrap: anywhere; }
 /* Wrapped and never clipped: the person approves all of this text. */
 .hitl-args {
-  margin: 0 0 8px;
-  font-size: 11px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  margin: 0 0 10px; padding: 8px 10px;
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--text-primary); background: var(--surface-secondary); border-radius: var(--radius-sm);
 }
-.hitl-card__input {
-  font-size: 11px;
-  font-family: monospace;
-  color: var(--text-secondary, #9ca3af);
-  background: var(--bg-code, #111);
-  border-radius: 3px;
-  padding: 3px 6px;
-  margin-bottom: 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.hitl-card__actions { display: flex; gap: 6px; }
-.hitl-card__btn {
-  padding: 4px 14px;
-  border: none;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-}
-.hitl-card__btn--allow { background: #166534; color: #86efac; }
-.hitl-card__btn--deny  { background: #7f1d1d; color: #fca5a5; }
-.hitl-card__btn--always { background: #1e3a5f; color: #93c5fd; }
-.hitl-card__grant {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--text-secondary, #888);
-}
-.hitl-card__hint { margin-top: 4px; font-size: 12px; color: var(--text-secondary, #888); }
-.hitl-card__error { margin-top: 4px; font-size: 12px; color: #fca5a5; }
-.hitl-batch { border-left: 2px solid var(--border, #333); padding-left: 8px; margin-bottom: 8px; }
-.hitl-batch__title { font-size: 12px; color: var(--text-secondary, #888); margin-bottom: 4px; }
-.hitl-card__btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.hitl-card__label {
-  font-size: 12px;
-  color: var(--text-secondary, #888);
-}
+/* Up to five answers: they wrap instead of running out of the card. */
+.hitl-card__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.hitl-card__actions .btn { height: auto; min-height: 28px; max-width: 100%; white-space: normal; text-align: left; }
+.hitl-card__reason-form { display: flex; flex-direction: column; gap: 8px; }
+.hitl-card__reason-label { font-size: 12px; color: var(--text-secondary); }
+.hitl-card__grant { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
+.hitl-card__grant .btn { height: auto; min-height: 28px; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.hitl-card__hint { margin-top: 6px; font-size: 12px; color: var(--text-secondary); }
+.hitl-card__error { margin-top: 6px; font-size: 12px; color: var(--text-danger); overflow-wrap: anywhere; }
+.hitl-card__label { font-size: 12px; color: var(--text-secondary); }
+/* Answered while another card waits: the outcome replaces the buttons, and the
+   card keeps its size, so that the next card's buttons do not move up. */
+.hitl-card__foot { position: relative; }
+.hitl-card--held .hitl-card__label { position: absolute; top: 5px; left: 0; }
+.hitl-card--held :is(.hitl-card__timer, .hitl-card__actions, .hitl-card__reason-form, .hitl-card__grant) { visibility: hidden; }
+.hitl-batch { margin-bottom: 8px; }
+/* Scrolled to its top, a call still shows the title of its batch. */
+.hitl-batch > div { scroll-margin-top: 28px; }
+.hitl-batch__title { font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
 
 /* `propose` chip above the composer (#1566). */
 .proposal-chip {
@@ -371,6 +328,6 @@
 }
 .proposal-chip__btn:hover,
 .proposal-chip__dismiss:hover { background: var(--surface-hover); }
-.proposal-chip__btn--primary { border-color: var(--accent, currentColor); }
+.proposal-chip__btn--primary { border-color: var(--color-brand); }
 .proposal-chip__dismiss { border-color: transparent; }
-.proposal-chip__error { color: var(--danger, #d33); }
+.proposal-chip__error { color: var(--text-danger); }

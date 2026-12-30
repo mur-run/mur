@@ -190,17 +190,17 @@ export function McpAddRemoteModal({ agentName, onClose, onSaved }: Props) {
           {probe && (
             <div style={{ marginTop: 12 }}>
               {probe.transport === "legacy_sse" && (
-                <p className="field-muted" style={{ color: "var(--color-warn, #c07a00)" }}>
+                <p className="field-muted" style={{ color: "var(--text-warning)" }}>
                   {t("remote.legacyWarn")}
                 </p>
               )}
               {probe.needs_auth && auth === "none" && (
-                <p className="field-muted" style={{ color: "var(--color-warn, #c07a00)" }}>
+                <p className="field-muted" style={{ color: "var(--text-warning)" }}>
                   {t("remote.needsAuth")}
                 </p>
               )}
               {!probe.needs_auth && (
-                <p className="field-muted" style={{ color: "var(--color-ok, #2a7a2a)" }}>
+                <p className="field-muted" style={{ color: "var(--text-success)" }}>
                   {t("remote.testOk")}
                 </p>
               )}
@@ -234,7 +234,7 @@ export function McpAddRemoteModal({ agentName, onClose, onSaved }: Props) {
           )}
 
           {saved && (
-            <p className="field-muted" style={{ color: "var(--color-ok, #2a7a2a)", marginTop: 8 }}>
+            <p className="field-muted" style={{ color: "var(--text-success)", marginTop: 8 }}>
               {t("remote.restartHint")}
             </p>
           )}

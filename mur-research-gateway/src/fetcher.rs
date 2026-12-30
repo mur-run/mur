@@ -44,7 +44,7 @@ fn search_backoff(attempt: u32, query: &str) -> Duration {
     Duration::from_millis(exp.saturating_add(jitter))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FetchResult {
     pub url: String,
     pub status: u16,
@@ -92,50 +92,6 @@ fn would_exceed(current_len: usize, chunk_len: usize, max: usize) -> bool {
     current_len.saturating_add(chunk_len) > max
 }
 
-fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title>")? + 7;
-    let end = lower[start..].find("</title>")? + start;
-    Some(html[start..end].trim().to_string())
-}
-
-// ponytail: naive tag-strip. Good enough for claim extraction; swap for a real
-// readability crate only if extraction quality measurably suffers.
-fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Cap `text` to at most `max_chars` characters for the tool result the worker
-/// feeds into its LLM context — a full page can otherwise overflow the model
-/// (deep-research turns died with anthropic 400 "prompt is too long"). Counts
-/// CHARACTERS (not bytes) and cuts on a codepoint boundary. `max_chars == 0`
-/// disables the cap (operator opt-out). On truncation, appends a marker naming
-/// how many chars were dropped so the model knows the text was cut.
-pub(crate) fn cap_text(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return text.to_string();
-    }
-    // char_indices()nth gives the byte offset of the (max_chars)-th char, i.e.
-    // a guaranteed codepoint boundary; None means the text is already shorter.
-    match text.char_indices().nth(max_chars) {
-        None => text.to_string(),
-        Some((byte_idx, _)) => {
-            let dropped = text.chars().count() - max_chars;
-            format!("{}\n…[truncated {dropped} chars]", &text[..byte_idx])
-        }
-    }
-}
-
 /// Shared tier-1 reqwest client: env-proxy honoring (so the runtime's
 /// `HTTPS_PROXY` reaches it — the G1 path), per-request timeout, a
 /// browser-like UA (some hosts, incl. DDG's html endpoint, 202/deny without
@@ -156,7 +112,10 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, FetchError> {
 /// out research, so a keyed provider that errors degrades to the next one and
 /// ultimately to DDG.
 mod brave;
+pub(crate) mod cache;
+mod markup;
 mod page;
+pub(crate) mod paging;
 mod providers;
 
 pub use page::fetch_tier1;
@@ -409,7 +368,7 @@ fn inner_text_after_tag(s: &str) -> String {
 }
 
 /// Strip any remaining inline tags (e.g. `<b>` in a title) and collapse
-/// whitespace. Reuses the same tag-stripping idea as `html_to_text`.
+/// whitespace.
 fn strip_tags(s: String) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
@@ -578,28 +537,6 @@ mod tests {
             block("https%3A%2F%2Fc.test%2F")
         );
         assert_eq!(parse_ddg_hits(&html, 2).len(), 2);
-    }
-
-    #[test]
-    fn cap_text_under_limit_is_unchanged() {
-        assert_eq!(cap_text("hello world", 50_000), "hello world");
-    }
-
-    #[test]
-    fn cap_text_zero_means_no_cap() {
-        let big = "x".repeat(10_000);
-        assert_eq!(cap_text(&big, 0), big);
-    }
-
-    #[test]
-    fn cap_text_truncates_with_marker_on_char_boundary() {
-        // 10 multibyte chars (é = 2 bytes each); cap at 4 chars.
-        let s = "é".repeat(10);
-        let out = cap_text(&s, 4);
-        assert!(out.starts_with(&"é".repeat(4)));
-        assert!(out.contains("[truncated 6 chars]"));
-        // Never split a codepoint: the kept prefix is valid UTF-8 of 4 'é's.
-        assert_eq!(out.chars().take_while(|&c| c == 'é').count(), 4);
     }
 
     /// The regression this whole change exists for: telling an operator who

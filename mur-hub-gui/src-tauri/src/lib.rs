@@ -568,6 +568,7 @@ pub fn run() {
             detail_window::open_detail_window,
             work::channel_list,
             hitl::agent_hitl_respond,
+            hitl::agent_hitl_answers,
             hitl::channel_hitl_respond,
             hitl::hitl_pending_list,
             session_allow::hitl_session_allow,

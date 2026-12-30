@@ -6741,6 +6741,7 @@ dependencies = [
  "mur-git-broker",
  "mur-gui-core",
  "mur-mcp-proto",
+ "mur-model-catalog",
  "mur-open-items",
  "mur-pty",
  "mur-ssh-request",
@@ -6980,6 +6981,7 @@ dependencies = [
  "mur-common",
  "mur-compress",
  "mur-git-broker",
+ "mur-model-catalog",
  "mur-monitor",
  "mur-open-items",
  "mur-pty",
@@ -7186,6 +7188,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mur-model-catalog"
+version = "2.116.6"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mur-monitor"
 version = "2.116.6"
 dependencies = [
@@ -7230,6 +7242,7 @@ version = "2.116.6"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
+ "htmlescape",
  "mur-agent-runtime",
  "mur-common",
  "reqwest 0.12.28",

@@ -3,11 +3,13 @@ use tracing_subscriber::EnvFilter;
 
 mod audit;
 mod browser;
+mod charset;
 mod config;
 mod fetcher;
 mod jsonrpc;
 mod net_guard;
 mod server;
+mod tags;
 mod thin;
 mod tools;
 
