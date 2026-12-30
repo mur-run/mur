@@ -12,6 +12,7 @@
 //! that is already pending.
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,10 +33,14 @@ use mur_git_broker::request_file::{
     REQUEST_EXT, RequestFile, pack_path, validate_id, verify_request,
 };
 
+use crate::request_inbox::RemoveOnDrop;
+
 /// The agent is not in `git_push.agents`.
 pub const CODE_NOT_ALLOWLISTED: &str = "agent_not_allowlisted";
 /// Verified and allowlisted, but no remote is enrolled for it yet.
 pub const CODE_NOT_ENROLLED: &str = "not_enrolled";
+/// Deciding a verified request panicked. It is dropped, not retried.
+pub const CODE_INTERNAL_ERROR: &str = "internal_error";
 const STATE_REJECTED: &str = "rejected";
 const STATUS_EXT: &str = "yaml";
 const TMP_EXT: &str = "tmp";
@@ -66,6 +71,23 @@ impl BrokerSlot {
         *g = Some(b.clone());
         Ok(b)
     }
+
+    /// Forget the broker, so the next use opens a new one. Needed after a panic: one that hit
+    /// while the pending store was locked leaves that lock poisoned, and every later request
+    /// would fail on it. Reopening also settles the half-done row, as after a crash.
+    fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// Run `f`, containing a panic to it. `None` means it panicked and `slot` was reset.
+fn contained<T>(slot: &BrokerSlot, f: impl FnOnce() -> T) -> Option<T> {
+    // Unwind safe because the broker is the only state that outlives `f`, and it is dropped here.
+    let r = catch_unwind(AssertUnwindSafe(f)).ok();
+    if r.is_none() {
+        slot.reset();
+    }
+    r
 }
 
 fn storage(e: impl std::fmt::Display) -> BrokerError {
@@ -126,15 +148,28 @@ async fn run(mur_home: std::path::PathBuf) {
     loop {
         let home = mur_home.clone();
         let slot = slot.clone();
-        // Intake first, so a request that just became pending is asked about in the same pass.
         let pass = move || {
-            sweep_with(&home, &slot);
-            super::approvals::approval_pass(&home, &slot);
+            one_pass(
+                &slot,
+                || sweep_with(&home, &slot),
+                || super::approvals::approval_pass(&home, &slot),
+            )
         };
         if let Err(e) = tokio::task::spawn_blocking(pass).await {
             tracing::warn!(error = %e, "git push sweep panicked");
         }
         tokio::time::sleep(period).await;
+    }
+}
+
+/// Intake first, so a request that just became pending is asked about in the same pass. Neither
+/// half can keep the other from running.
+fn one_pass(slot: &BrokerSlot, intake: impl FnOnce(), approvals: impl FnOnce()) {
+    if contained(slot, intake).is_none() {
+        tracing::error!("git push intake panicked");
+    }
+    if contained(slot, approvals).is_none() {
+        tracing::error!("git push approval pass panicked");
     }
 }
 
@@ -157,6 +192,14 @@ pub fn sweep_inboxes(mur_home: &Path) {
 /// file; one bad file never stops the sweep. With `git_push.enabled` off it
 /// touches nothing, re-read each pass so the switch needs no restart.
 pub fn sweep_with(mur_home: &Path, slot: &BrokerSlot) {
+    sweep_deciding(mur_home, slot, decide);
+}
+
+/// [`decide`]'s shape; a parameter so tests can make deciding panic.
+type Decide =
+    fn(&Path, &Config, &BrokerSlot, &str, &RequestFile, Option<&Path>) -> Result<String, String>;
+
+fn sweep_deciding(mur_home: &Path, slot: &BrokerSlot, decide: Decide) {
     let cfg = Config::load_or_default(&mur_home.join("config.yaml"));
     if !cfg.git_push.enabled {
         return;
@@ -175,7 +218,12 @@ pub fn sweep_with(mur_home: &Path, slot: &BrokerSlot) {
             if path.extension().is_none_or(|e| e != REQUEST_EXT) {
                 continue;
             }
-            intake_one(mur_home, &cfg, slot, &agent_home, agent, &path);
+            let served = contained(slot, || {
+                intake_one(mur_home, &cfg, slot, &agent_home, agent, &path, decide)
+            });
+            if served.is_none() {
+                tracing::error!(agent, request = %path.display(), "git push request panicked; dropped");
+            }
         }
     }
 }
@@ -187,10 +235,8 @@ fn intake_one(
     agent_home: &Path,
     agent: &str,
     path: &Path,
+    decide: Decide,
 ) {
-    let verified = AgentIdentity::load_pubkey(agent_home)
-        .map_err(|e| e.to_string())
-        .and_then(|pk| verify_request(path, agent, &pk).map_err(|e| e.to_string()));
     // The pack's name comes from the file name, which the agent chose, so it must be a valid id
     // before it is joined onto a path.
     let pack = match (path.parent(), path.file_stem().and_then(|s| s.to_str())) {
@@ -199,22 +245,31 @@ fn intake_one(
         }
         _ => None,
     };
+    // Single-shot either way: gone once this is decided, also when that panics, or the same
+    // request would panic every pass (#3341). The pack goes with it, refused or not; the broker
+    // has copied what it needs by the time `decide` returns.
+    let consumed = (RemoveOnDrop(path), pack.as_deref().map(RemoveOnDrop));
+    let verified = AgentIdentity::load_pubkey(agent_home)
+        .map_err(|e| e.to_string())
+        .and_then(|pk| verify_request(path, agent, &pk).map_err(|e| e.to_string()));
     let outcome = match verified {
-        Ok(req) => Some((
-            decide(mur_home, cfg, slot, agent, &req, pack.as_deref()),
-            req,
-        )),
+        Ok(req) => {
+            // Contained here as well, so the agent gets an answer: the request is verified.
+            let result = contained(slot, || {
+                decide(mur_home, cfg, slot, agent, &req, pack.as_deref())
+            })
+            .unwrap_or_else(|| {
+                tracing::error!(agent, request_id = %req.request_id, "deciding a git push request panicked");
+                Err(CODE_INTERNAL_ERROR.into())
+            });
+            Some((result, req))
+        }
         Err(e) => {
             tracing::warn!(agent, request = %path.display(), error = %e, "git push request refused");
             None
         }
     };
-    // Single-shot either way, as in `snapshot_requests`: consume, then log. The pack goes with
-    // it, refused or not; the broker has copied what it needs by the time `decide` returns.
-    let _ = std::fs::remove_file(path);
-    if let Some(p) = &pack {
-        let _ = std::fs::remove_file(p);
-    }
+    drop(consumed);
     let Some((result, req)) = outcome else { return };
     let published = match &result {
         Ok(hash) => {
@@ -302,3 +357,7 @@ pub(super) fn publish(
     std::fs::rename(&tmp, dir.join(format!("{request_id}.{STATUS_EXT}")))?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "intake_tests.rs"]
+mod tests;

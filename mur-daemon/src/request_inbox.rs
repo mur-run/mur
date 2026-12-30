@@ -35,7 +35,7 @@ pub fn drain(
 }
 
 /// Removes the file on unwind too, which a plain `remove_file` after the call would not.
-struct RemoveOnDrop<'a>(&'a Path);
+pub(crate) struct RemoveOnDrop<'a>(pub(crate) &'a Path);
 
 impl Drop for RemoveOnDrop<'_> {
     fn drop(&mut self) {

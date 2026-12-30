@@ -734,6 +734,8 @@ whose (agent, repo, remote) is enrolled in `~/.mur/git-push/enrollments.yaml`
 goes to `Broker::submit_request`, stamped with the epoch and repo identity the
 *current* records carry (re-read per request, never cached). Anything else is
 refused with `agent_not_allowlisted | not_enrolled | enrollment_unavailable`.
+A verified request whose handling panics is dropped as `internal_error`, never
+retried, and the broker is reopened.
 The approval pass asks the router-signed `HitlRequest` once per row and folds
 the human's answer with `HumanApprovalVerifier`; the epoch is re-checked at
 execution, so an allow granted before a revoke or re-enroll ends
