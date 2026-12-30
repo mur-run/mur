@@ -7230,6 +7230,7 @@ version = "2.116.6"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
+ "htmlescape",
  "mur-agent-runtime",
  "mur-common",
  "reqwest 0.12.28",
