@@ -1,135 +1,117 @@
-//! Which retrieval routes a compression note may name.
+//! Retrieval notes, and which routes they may name.
 //!
 //! The default note names both the `mur_retrieve` tool and the `mur retrieve`
 //! CLI, because a plain Claude Code session has only the binary. An agent
 //! runtime is the opposite case: its sandbox usually cannot exec `mur`, but it
 //! has a native `mur_retrieve` tool. A note that points it at the CLI sends it
-//! to a door that is locked, so the runtime asks for [`RetrievalRoute::ToolOnly`].
-
-use serde_json::Value;
-
-use crate::CompressEngine;
+//! to a door that is locked, so the runtime sets [`RetrievalRoute::ToolOnly`]
+//! on its engine. The route is applied where the note is built; compressed
+//! output is never rewritten afterwards, so tool content that merely looks
+//! like a note is left alone.
 
 /// Retrieval routes a note is allowed to mention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RetrievalRoute {
     /// `mur_retrieve` tool and the `mur retrieve` CLI (default).
+    #[default]
     ToolAndCli,
     /// `mur_retrieve` tool only.
     ToolOnly,
 }
 
-/// The CLI half of a retrieval note. Single source for both the producer
-/// (`retrieval_note`) and the stripper below, so the two cannot drift.
-pub(crate) fn cli_clause(hash: &str) -> String {
-    format!(", or run `mur retrieve {hash}`")
+/// [`retrieval_note`] naming only the routes in `route`.
+pub(crate) fn note(hash: Option<&str>, query: Option<&str>, route: RetrievalRoute) -> String {
+    let Some(h) = hash else {
+        return "Output densified in place; nothing offloaded.".to_string();
+    };
+    let query = query.map_or(String::new(), |q| format!(" (optionally query=\"{q}\")"));
+    let cli = match route {
+        RetrievalRoute::ToolAndCli => format!(", or run `mur retrieve {h}`"),
+        RetrievalRoute::ToolOnly => String::new(),
+    };
+    format!(
+        "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\"{query}{cli}, for the full result."
+    )
 }
 
-/// [`crate::auto_compress_value_guarded`] whose notes name only the routes in
-/// `route`.
-pub fn auto_compress_value_guarded_routed(
-    engine: &CompressEngine,
-    value: &Value,
+pub(crate) fn note_with_errors(
+    hash: Option<&str>,
     query: Option<&str>,
-    min_tokens: usize,
-    is_error: bool,
+    error_count: usize,
     route: RetrievalRoute,
-) -> Option<Value> {
-    let out = crate::auto_compress_value_guarded(engine, value, query, min_tokens, is_error)?;
-    Some(match route {
-        RetrievalRoute::ToolAndCli => out,
-        RetrievalRoute::ToolOnly => strip_cli(out),
-    })
-}
-
-/// Remove every `cli_clause(<hash>)` from the strings in `v`, using the hash
-/// each string itself carries.
-fn strip_cli(v: Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(strip_cli_str(&s)),
-        Value::Array(a) => Value::Array(a.into_iter().map(strip_cli).collect()),
-        Value::Object(m) => Value::Object(m.into_iter().map(|(k, v)| (k, strip_cli(v))).collect()),
-        other => other,
+) -> String {
+    let base = note(hash, query, route);
+    if error_count > 0 {
+        format!("{} {base}", crate::auto::error_warning(error_count))
+    } else {
+        base
     }
 }
 
-fn strip_cli_str(s: &str) -> String {
-    const MARK: &str = ", or run `mur retrieve ";
-    let mut out = s.to_string();
-    while let Some(start) = out.find(MARK) {
-        let rest = &out[start + MARK.len()..];
-        let Some(end) = rest.find('`') else { break };
-        let clause = cli_clause(&rest[..end]);
-        out.replace_range(start..start + clause.len(), "");
-    }
-    out
+/// Model-readable hint describing how to recover the full content.
+///
+/// Names both routes on purpose. The `mur_retrieve` tool exists only where the
+/// mur MCP server is connected; a plain Claude Code CLI session has to shell
+/// out to the binary, and a note that mentions only the tool sends that reader
+/// looking for something it does not have.
+pub fn retrieval_note(hash: Option<&str>, query: Option<&str>) -> String {
+    note(hash, query, RetrievalRoute::ToolAndCli)
+}
+
+/// [`retrieval_note`], leading with a hard warning when `error_count > 0` so
+/// the offloaded result is never read as success before retrieval.
+pub fn retrieval_note_with_errors(
+    hash: Option<&str>,
+    query: Option<&str>,
+    error_count: usize,
+) -> String {
+    note_with_errors(hash, query, error_count, RetrievalRoute::ToolAndCli)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CompressConfig, retrieval_note};
+    use crate::{CompressConfig, CompressEngine, auto_compress_value_guarded};
     use serde_json::json;
 
-    fn engine() -> (tempfile::TempDir, CompressEngine) {
-        let dir = tempfile::tempdir().unwrap();
-        let eng = CompressEngine::new(dir.path().to_path_buf(), CompressConfig::default()).unwrap();
-        (dir, eng)
-    }
+    const LOOKALIKE: &str = "docs say: , or run `mur retrieve example`";
 
-    fn big() -> Value {
+    fn run(route: RetrievalRoute) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = CompressEngine::new(dir.path().to_path_buf(), CompressConfig::default())
+            .unwrap()
+            .with_retrieval_route(route);
         let body: String = (0..2_000)
             .map(|i| format!("line {i}: the quick brown fox jumps over the lazy dog\n"))
             .collect();
-        json!({ "content": body })
+        let value = json!({ "content": body, "meta": LOOKALIKE });
+        auto_compress_value_guarded(&eng, &value, None, 50, false).expect("should fire")
     }
 
     #[test]
-    fn default_note_names_both_routes() {
-        let n = retrieval_note(Some("abc"), None);
+    fn tool_only_note_lacks_cli_and_leaves_tool_content_alone() {
+        let out = run(RetrievalRoute::ToolOnly);
+        assert_eq!(out["meta"], LOOKALIKE);
+        let note = out["content"].to_string();
+        assert!(note.contains("mur_retrieve"), "{note}");
+        assert!(!note.contains("`mur retrieve"), "{note}");
+    }
+
+    #[test]
+    fn default_route_names_both() {
         assert!(
-            n.contains("mur_retrieve") && n.contains("`mur retrieve abc`"),
-            "{n}"
+            run(RetrievalRoute::ToolAndCli)["content"]
+                .to_string()
+                .contains("`mur retrieve")
         );
     }
 
     #[test]
-    fn tool_only_note_has_tool_and_lacks_cli() {
-        let (_d, eng) = engine();
-        let out = auto_compress_value_guarded_routed(
-            &eng,
-            &big(),
-            None,
-            50,
-            false,
-            RetrievalRoute::ToolOnly,
-        )
-        .expect("should fire");
-        let text = out.to_string();
-        assert!(text.contains("mur_retrieve"), "{text}");
-        assert!(!text.contains("`mur retrieve"), "{text}");
-    }
-
-    #[test]
-    fn tool_and_cli_is_unchanged() {
-        let (_d, eng) = engine();
-        let a = auto_compress_value_guarded_routed(
-            &eng,
-            &big(),
-            None,
-            50,
-            false,
-            RetrievalRoute::ToolAndCli,
-        )
-        .unwrap();
-        assert!(a.to_string().contains("`mur retrieve"));
-    }
-
-    #[test]
-    fn strip_handles_query_form() {
-        let n = retrieval_note(Some("h1"), Some("q"));
-        let s = strip_cli_str(&n);
-        assert!(s.contains("query=\"q\""));
-        assert!(!s.contains("mur retrieve h1"), "{s}");
+    fn query_form_keeps_the_query() {
+        let n = note(Some("h1"), Some("q"), RetrievalRoute::ToolOnly);
+        assert!(
+            n.contains("query=\"q\"") && !n.contains("mur retrieve h1"),
+            "{n}"
+        );
     }
 }

@@ -66,7 +66,9 @@ mcp_servers:
 ```
 
 When fired, the bulky part of the result becomes `{ compressed:true, content, hash, note }`;
-the `note` tells the reader how to `mur_retrieve` the original. The compressor only
+the `note` tells the reader how to `mur_retrieve` the original. An agent runtime
+offloads only when a retrieval route runs without approval: an `ask` rule on every
+route means the output is delivered in full. The compressor only
 collapses a *top-level* array, so for object results MUR compresses the largest
 array-valued field and leaves scalar fields intact. See the `mur-compress` skill
 for the agent-facing guide.

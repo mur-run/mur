@@ -38,23 +38,41 @@ pub struct CacheKey {
 impl CacheKey {
     pub fn new(url: &str, render: RenderMode) -> Self {
         Self {
-            url: normalize_url(url),
+            url: normalize_url(url, render != RenderMode::Plain),
             render,
         }
     }
 }
 
-/// Lowercased scheme and host, default port and fragment dropped, query kept
-/// (it usually selects the content). Unparseable input is used verbatim.
-pub fn normalize_url(raw: &str) -> String {
+/// Lowercased scheme and host, default port dropped, query kept (it usually
+/// selects the content). The fragment is dropped for a plain GET, which never
+/// sends it, and kept for a browser render, where a hash-routed app picks the
+/// document with it. Unparseable input is used verbatim.
+pub fn normalize_url(raw: &str, keep_fragment: bool) -> String {
     match url::Url::parse(raw.trim()) {
         Ok(mut u) => {
-            u.set_fragment(None);
+            if !keep_fragment {
+                u.set_fragment(None);
+            }
             // `Url` already lowercases scheme/host and drops a default port.
             u.to_string()
         }
         Err(_) => raw.trim().to_string(),
     }
+}
+
+/// Every string an entry keeps alive, not only the body: a short page with a
+/// huge title or URL must not slip under the cache's budget.
+fn retained_chars(key: &CacheKey, r: &FetchResult) -> usize {
+    [
+        key.url.as_str(),
+        r.url.as_str(),
+        r.title.as_deref().unwrap_or(""),
+        r.text.as_str(),
+    ]
+    .iter()
+    .map(|s| s.chars().count())
+    .sum()
 }
 
 struct Entry {
@@ -102,7 +120,7 @@ impl FetchCache {
     /// Store a successful fetch. A document larger than the whole char budget
     /// is served by the caller but not stored; `max_entries == 0` stores nothing.
     pub fn insert(&mut self, key: CacheKey, result: &FetchResult, now: Instant) {
-        let chars = result.text.chars().count();
+        let chars = retained_chars(&key, result);
         if self.cfg.max_entries == 0 || chars > self.cfg.max_chars {
             return;
         }
@@ -198,14 +216,14 @@ mod tests {
     #[test]
     fn normalization_merges_equivalent_urls_but_keeps_query() {
         assert_eq!(
-            normalize_url("HTTPS://A.Test:443/p?q=1#frag"),
-            normalize_url("https://a.test/p?q=1")
+            normalize_url("HTTPS://A.Test:443/p?q=1#frag", false),
+            normalize_url("https://a.test/p?q=1", false)
         );
         assert_ne!(
-            normalize_url("https://a.test/p?q=1"),
-            normalize_url("https://a.test/p?q=2")
+            normalize_url("https://a.test/p?q=1", false),
+            normalize_url("https://a.test/p?q=2", false)
         );
-        assert_eq!(normalize_url("not a url"), "not a url");
+        assert_eq!(normalize_url("not a url", false), "not a url");
     }
 
     #[test]
@@ -239,7 +257,7 @@ mod tests {
 
     #[test]
     fn char_cap_evicts_until_it_fits() {
-        let mut c = FetchCache::new(cfg(10, 10));
+        let mut c = FetchCache::new(cfg(10, 100));
         let now = Instant::now();
         c.insert(key("https://a.test/1"), &doc("aaaa"), now);
         c.insert(key("https://a.test/2"), &doc("bbbb"), now);
@@ -266,11 +284,33 @@ mod tests {
 
     #[test]
     fn reinsert_replaces_without_leaking_char_budget() {
-        let mut c = FetchCache::new(cfg(10, 8));
+        let mut c = FetchCache::new(cfg(10, 100));
         let now = Instant::now();
         c.insert(key("https://a.test/"), &doc("aaaa"), now);
         c.insert(key("https://a.test/"), &doc("bbbb"), now);
         c.insert(key("https://a.test/2"), &doc("cccc"), now);
         assert_eq!(c.len(), 2, "replacing an entry must free its chars");
+    }
+
+    #[test]
+    fn rendered_keys_keep_the_fragment_plain_keys_do_not() {
+        let k = |u, m| CacheKey::new(u, m);
+        for mode in [RenderMode::Rendered, RenderMode::Chrome] {
+            assert!(k("https://a.test/#/one", mode) != k("https://a.test/#/two", mode));
+        }
+        assert!(
+            k("https://a.test/#one", RenderMode::Plain)
+                == k("https://a.test/#two", RenderMode::Plain)
+        );
+    }
+
+    #[test]
+    fn oversized_metadata_counts_against_the_budget() {
+        let mut c = FetchCache::new(cfg(10, 100));
+        let mut d = doc("small");
+        d.title = Some("t".repeat(200));
+        let now = Instant::now();
+        c.insert(key("https://a.test/"), &d, now);
+        assert_eq!(c.len(), 0);
     }
 }

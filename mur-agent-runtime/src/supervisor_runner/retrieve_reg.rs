@@ -1,16 +1,16 @@
 //! Registration of the built-in `mur_retrieve`, tied to the compress hook.
 //!
-//! One rule, decided in one place so the hook and the registry cannot
-//! disagree: the tool exists iff the hook is active AND policy does not deny
-//! it. The hook asks [`retrieve_available`] the same question and refuses to
-//! emit a hash when the answer is no — a hash with no way to redeem it is
-//! worse than an uncompressed output.
+//! The tool reads the store the hook writes, and both come from one resolved
+//! value: registration takes it from the built hook chain
+//! ([`crate::hooks::HookChain::retrieve_store`]) rather than reading
+//! `compress.yaml` a second time. The hook separately refuses to emit a hash
+//! unless a route can run without approval (`hooks::builder`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mur_common::agent::{AgentProfile, ToolPolicy, ToolRule, resolve_tool_policy};
+use mur_common::agent::{ToolPolicy, ToolRule, resolve_tool_policy};
 use mur_compress::CompressConfig;
 
 use crate::tools::ToolExecutor;
@@ -35,23 +35,17 @@ pub(crate) fn retrieve_allowed(rules: &[ToolRule]) -> bool {
     resolve_tool_policy(rules, RETRIEVE) != ToolPolicy::Deny
 }
 
-/// What the hook needs to know: will a hash it emits be redeemable?
-pub fn retrieve_available(profile: &AgentProfile) -> bool {
-    retrieve_allowed(&profile.entitlements.tools)
-}
-
-/// Insert `mur_retrieve` into `tool_map` when the hook is active and policy
-/// allows it. Never overrides an existing entry of the same name.
+/// Insert `mur_retrieve` into `tool_map` when the hook is active (`store`) and
+/// policy allows it. Never overrides an existing entry of the same name.
 pub(crate) fn register(
     tool_map: &mut HashMap<String, Arc<dyn ToolExecutor>>,
     rules: &[ToolRule],
-    agent_home: &Path,
-    mur_home: &Path,
+    store: Option<(PathBuf, CompressConfig)>,
 ) {
     if !retrieve_allowed(rules) || tool_map.contains_key(RETRIEVE) {
         return;
     }
-    if let Some((dir, cfg)) = compress_store(agent_home, mur_home) {
+    if let Some((dir, cfg)) = store {
         tool_map.insert(RETRIEVE.to_string(), Arc::new(RetrieveTool { dir, cfg }));
     }
 }
@@ -71,7 +65,7 @@ mod tests {
     fn registered_by_default() {
         let (mur, agent) = homes();
         let mut m = HashMap::new();
-        register(&mut m, &[], &agent, mur.path());
+        register(&mut m, &[], compress_store(&agent, mur.path()));
         assert!(m.contains_key(RETRIEVE));
     }
 
@@ -85,7 +79,7 @@ mod tests {
             bypass_builtin_tier_floor: Default::default(),
         }];
         let mut m = HashMap::new();
-        register(&mut m, &rules, &agent, mur.path());
+        register(&mut m, &rules, compress_store(&agent, mur.path()));
         assert!(!m.contains_key(RETRIEVE));
         assert!(!retrieve_allowed(&rules));
     }
@@ -99,7 +93,7 @@ mod tests {
         )
         .unwrap();
         let mut m = HashMap::new();
-        register(&mut m, &[], &agent, mur.path());
+        register(&mut m, &[], compress_store(&agent, mur.path()));
         assert!(m.is_empty());
     }
 }

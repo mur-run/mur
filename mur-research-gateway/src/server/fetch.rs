@@ -15,6 +15,9 @@ use std::time::Instant;
 pub(crate) const ARG_START_INDEX: &str = "start_index";
 pub(crate) const ARG_EXPECT_DIGEST: &str = "expect_digest";
 
+/// A title is a label, and it is repeated on every page.
+const MAX_TITLE_CHARS: usize = 512;
+
 /// What the worker gets back for one page.
 #[derive(Debug, Serialize)]
 pub(crate) struct FetchPage {
@@ -32,19 +35,26 @@ pub(crate) struct FetchPage {
     pub content_changed: bool,
 }
 
-/// Page-addressing arguments, read leniently: anything missing or malformed
-/// is "first page, no expectation".
-pub(crate) fn page_args(args: &serde_json::Value) -> (usize, Option<String>) {
-    let start = args
-        .get(ARG_START_INDEX)
-        .and_then(|v| v.as_u64())
-        .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
-    let expect = args
-        .get(ARG_EXPECT_DIGEST)
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    (start, expect)
+/// Page-addressing arguments. Omitted (or null) means "first page, no
+/// expectation"; a supplied value of the wrong type is an error, because
+/// reading it as the default would serve page one forever.
+pub(crate) fn page_args(args: &serde_json::Value) -> Result<(usize, Option<String>), String> {
+    let given = |name: &str| args.get(name).filter(|v| !v.is_null());
+    let start = match given(ARG_START_INDEX) {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+            .ok_or_else(|| format!("'{ARG_START_INDEX}' must be a non-negative integer"))?,
+    };
+    let expect = match given(ARG_EXPECT_DIGEST) {
+        None => None,
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_string()).filter(|s| !s.is_empty()))
+            .ok_or_else(|| format!("'{ARG_EXPECT_DIGEST}' must be a string"))?,
+    };
+    Ok((start, expect))
 }
 
 /// The whole document for `key`: from the cache, or from `fetch` (stored only
@@ -52,18 +62,24 @@ pub(crate) fn page_args(args: &serde_json::Value) -> (usize, Option<String>) {
 pub(crate) async fn cached_or_fetch<E, F, Fut>(
     cache: &mut FetchCache,
     key: CacheKey,
-    now: Instant,
+    clock: impl Fn() -> Instant,
     fetch: F,
 ) -> Result<(FetchResult, bool), E>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<FetchResult, E>>,
 {
-    if let Some(hit) = cache.get(&key, now) {
+    if let Some(hit) = cache.get(&key, clock()) {
         return Ok((hit, false));
     }
-    let fresh = fetch().await?;
-    cache.insert(key, &fresh, now);
+    let mut fresh = fetch().await?;
+    if let Some(t) = &mut fresh.title
+        && let Some((cut, _)) = t.char_indices().nth(MAX_TITLE_CHARS)
+    {
+        t.truncate(cut);
+    }
+    // The TTL runs from completion: a slow render must not arrive expired.
+    cache.insert(key, &fresh, clock());
     Ok((fresh, true))
 }
 
@@ -129,11 +145,16 @@ mod tests {
         let mut joined = String::new();
         let mut digest: Option<String> = None;
         loop {
-            let (d, _) = cached_or_fetch::<(), _, _>(&mut cache, key(), now, || {
-                calls.set(calls.get() + 1);
-                let text = format!("version {} of a long dynamic page body", calls.get());
-                async move { Ok(doc(&text)) }
-            })
+            let (d, _) = cached_or_fetch::<(), _, _>(
+                &mut cache,
+                key(),
+                || now,
+                || {
+                    calls.set(calls.get() + 1);
+                    let text = format!("version {} of a long dynamic page body", calls.get());
+                    async move { Ok(doc(&text)) }
+                },
+            )
             .await
             .unwrap();
             let p = to_page(d, start, 7, digest.as_deref());
@@ -153,13 +174,16 @@ mod tests {
     async fn errors_are_not_cached() {
         let mut cache = FetchCache::new(FetchCacheCfg::default());
         let now = Instant::now();
-        let r = cached_or_fetch(&mut cache, key(), now, || async {
-            Err::<FetchResult, _>("boom")
-        })
+        let r = cached_or_fetch(
+            &mut cache,
+            key(),
+            || now,
+            || async { Err::<FetchResult, _>("boom") },
+        )
         .await;
         assert!(r.is_err());
         let (_, fetched) =
-            cached_or_fetch::<(), _, _>(&mut cache, key(), now, || async { Ok(doc("ok")) })
+            cached_or_fetch::<(), _, _>(&mut cache, key(), || now, || async { Ok(doc("ok")) })
                 .await
                 .unwrap();
         assert!(fetched, "the failed attempt must not have left an entry");
@@ -174,7 +198,7 @@ mod tests {
         let mut cache = FetchCache::new(cfg);
         let calls = Cell::new(0);
         for _ in 0..3 {
-            cached_or_fetch::<(), _, _>(&mut cache, key(), Instant::now(), || {
+            cached_or_fetch::<(), _, _>(&mut cache, key(), Instant::now, || {
                 calls.set(calls.get() + 1);
                 async { Ok(doc("x")) }
             })
@@ -206,15 +230,91 @@ mod tests {
     }
 
     #[test]
-    fn page_args_are_lenient() {
-        assert_eq!(page_args(&serde_json::json!({})), (0, None));
+    fn page_args_default_when_omitted_and_reject_bad_values() {
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(page_args(&j("{}")), Ok((0, None)));
         assert_eq!(
-            page_args(&serde_json::json!({"start_index": "x", "expect_digest": ""})),
-            (0, None)
+            page_args(&j(r#"{"start_index":null,"expect_digest":""}"#)),
+            Ok((0, None))
         );
         assert_eq!(
-            page_args(&serde_json::json!({"start_index": 40, "expect_digest": "ab"})),
-            (40, Some("ab".into()))
+            page_args(&j(r#"{"start_index":40,"expect_digest":"ab"}"#)),
+            Ok((40, Some("ab".into())))
         );
+        for bad in [
+            r#"{"start_index":"20000"}"#,
+            r#"{"start_index":-1}"#,
+            r#"{"expect_digest":7}"#,
+        ] {
+            assert!(page_args(&j(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ttl_runs_from_the_end_of_the_fetch() {
+        let cfg = FetchCacheCfg::default();
+        let ttl = cfg.ttl;
+        let mut cache = FetchCache::new(cfg);
+        let t0 = Instant::now();
+        let now = Cell::new(t0);
+        cached_or_fetch::<(), _, _>(
+            &mut cache,
+            key(),
+            || now.get(),
+            || {
+                now.set(t0 + ttl * 2); // the fetch outlasts the TTL
+                async { Ok(doc("slow")) }
+            },
+        )
+        .await
+        .unwrap();
+        let (_, fetched) = cached_or_fetch::<(), _, _>(
+            &mut cache,
+            key(),
+            || now.get(),
+            || async { Ok(doc("again")) },
+        )
+        .await
+        .unwrap();
+        assert!(!fetched);
+    }
+
+    #[tokio::test]
+    async fn an_expired_copy_that_changed_is_flagged_on_the_next_page() {
+        let cfg = FetchCacheCfg::default();
+        let ttl = cfg.ttl;
+        let mut cache = FetchCache::new(cfg);
+        let t0 = Instant::now();
+        let (first, _) = cached_or_fetch::<(), _, _>(
+            &mut cache,
+            key(),
+            || t0,
+            || async { Ok(doc("old content")) },
+        )
+        .await
+        .unwrap();
+        let digest = to_page(first, 0, 3, None).content_digest;
+        let (next, _) = cached_or_fetch::<(), _, _>(
+            &mut cache,
+            key(),
+            || t0 + ttl,
+            || async { Ok(doc("new content")) },
+        )
+        .await
+        .unwrap();
+        assert!(to_page(next, 3, 3, Some(&digest)).content_changed);
+    }
+
+    #[tokio::test]
+    async fn a_long_title_is_capped() {
+        let mut cache = FetchCache::new(FetchCacheCfg::default());
+        let (d, _) = cached_or_fetch::<(), _, _>(&mut cache, key(), Instant::now, || async {
+            let mut d = doc("x");
+            d.title = Some("é".repeat(MAX_TITLE_CHARS + 50));
+            Ok(d)
+        })
+        .await
+        .unwrap();
+        assert_eq!(d.title.unwrap().chars().count(), MAX_TITLE_CHARS);
     }
 }

@@ -13,6 +13,7 @@ use super::{
     telemetry::TelemetryHook, voice_input::VoiceInputHook,
 };
 use crate::companion::voice::{VoiceInput, compose_with_overrides};
+use crate::task_runner::effective_tool_policy;
 use crate::voice::stt::{VadGate, WhisperStt};
 
 /// Tool name `mur-mcp-server` serves the stub's retrieval route under.
@@ -21,7 +22,7 @@ const RETRIEVE_TOOL: &str = "mur_retrieve";
 /// Whether `profile` has any way to read an offloaded output back: the native
 /// `mur_retrieve`, the `bash`
 /// builtin running `mur retrieve <hash>`, or a `mur-mcp-server` entry
-/// serving `mur_retrieve`, neither denied by a tool rule.
+/// serving `mur_retrieve` — each only when policy lets it run unattended.
 ///
 /// The bash route also needs `mur` on bash's PATH and the sandbox to let the
 /// agent exec it ([`MurCliRoute`]): an allowed `bash` whose spawn policy
@@ -37,14 +38,16 @@ fn detect_routes<B>(
     profile: &AgentProfile,
     bash_route: impl FnOnce() -> Option<B>,
 ) -> Option<RetrieveRoutes<B>> {
-    use mur_common::agent::{ToolPolicy, resolve_tool_policy_opt};
+    use mur_common::agent::ToolPolicy;
     let rules = &profile.entitlements.tools;
-    let open = |tool: &str| resolve_tool_policy_opt(rules, tool) != Some(ToolPolicy::Deny);
+    // A route counts only if it runs without approval: an unattended agent
+    // has nobody to answer an `ask`, so the hash would stay closed.
+    let open = |tool: &str| effective_tool_policy(rules, tool) == ToolPolicy::Allow;
     // The wire name each eligible server's `mur_retrieve` reaches the model
     // under — the same encoding the tool registry uses, so a request's tool
     // list can be matched against it exactly (#2951 review).
     // The built-in comes first: it is registered whenever the hook is wired
-    // (`retrieve_reg`), so only a tool rule can take this route away.
+    // (`retrieve_reg`) and needs no approval unless a tool rule says so.
     let mcp_tools: Vec<String> = std::iter::once(RETRIEVE_TOOL.to_string())
         .chain(
             profile
@@ -211,8 +214,10 @@ pub fn build_chain(
     // one CCR store its sandbox grants; every other store is denied to it.
     if let Some((dir, ccfg)) =
         crate::supervisor_runner::retrieve_reg::compress_store(agent_home, mur_home)
-        && let Some(routes) = detect_routes(profile, || MurCliRoute::for_agent(profile, agent_home))
     {
+        // Wired even with no route (it then offloads nothing), because the
+        // registry takes `mur_retrieve`'s store from this hook.
+        let routes = retrieve_routes(profile, agent_home);
         let window = crate::supervisor::resolve_model_entry(profile)
             .ok()
             .and_then(|e| gate_window(&e));
@@ -338,6 +343,14 @@ mod retrieve_tests {
         detect_routes(p, || bash_runs().then_some(())).is_some()
     }
 
+    /// The routes the cases below probe, pre-approved.
+    fn allow_routes() -> Vec<ToolRule> {
+        vec![
+            rule("bash", ToolPolicy::Allow),
+            rule("mcp__*", ToolPolicy::Allow),
+        ]
+    }
+
     fn rule(pattern: &str, policy: ToolPolicy) -> ToolRule {
         serde_yaml_ng::from_str(&format!(
             "pattern: \"{pattern}\"\npolicy: {}\n",
@@ -358,6 +371,7 @@ mod retrieve_tests {
     fn profile_without_builtin() -> AgentProfile {
         let mut p = AgentProfile::default_for_tests();
         p.entitlements.tools = vec![rule("mur_retrieve", ToolPolicy::Deny)];
+        p.entitlements.tools.extend(allow_routes());
         p
     }
 
@@ -377,8 +391,26 @@ mod retrieve_tests {
     fn a_gateway_only_worker_cannot_retrieve() {
         let mut p = profile_without_builtin();
         p.mcp_servers = vec![server("research-gateway", "mur-research-gateway")];
-        p.entitlements.tools.push(rule("bash", ToolPolicy::Deny));
+        p.entitlements
+            .tools
+            .insert(0, rule("bash", ToolPolicy::Deny));
         assert!(!agent_can_retrieve(&p, || true));
+    }
+
+    /// An `ask` route cannot be taken unattended, so it is no route.
+    #[test]
+    fn a_route_that_needs_approval_does_not_count() {
+        for pattern in ["mur_retrieve", "*"] {
+            let mut p = AgentProfile::default_for_tests();
+            p.mcp_servers = vec![server("mur-tools", "mur-mcp-server")];
+            p.entitlements.tools = vec![rule(pattern, ToolPolicy::Ask)];
+            if pattern != "*" {
+                p.entitlements
+                    .tools
+                    .insert(0, rule("bash", ToolPolicy::Deny));
+            }
+            assert!(!agent_can_retrieve(&p, || true), "{pattern}");
+        }
     }
 
     #[test]
@@ -404,14 +436,18 @@ mod retrieve_tests {
     #[test]
     fn a_denied_bash_never_asks_the_sandbox() {
         let mut p = profile_without_builtin();
-        p.entitlements.tools.push(rule("bash", ToolPolicy::Deny));
+        p.entitlements
+            .tools
+            .insert(0, rule("bash", ToolPolicy::Deny));
         assert!(!agent_can_retrieve(&p, || panic!("sandbox consulted")));
     }
 
     #[test]
     fn a_first_party_mcp_server_is_a_retrieval_route() {
         let mut p = profile_without_builtin();
-        p.entitlements.tools.push(rule("bash", ToolPolicy::Deny));
+        p.entitlements
+            .tools
+            .insert(0, rule("bash", ToolPolicy::Deny));
         p.mcp_servers = vec![server(
             "mur-tools",
             &format!(
@@ -422,14 +458,16 @@ mod retrieve_tests {
         assert!(agent_can_retrieve(&p, || true));
         p.entitlements
             .tools
-            .push(rule("mcp__mur-tools__*", ToolPolicy::Deny));
+            .insert(0, rule("mcp__mur-tools__*", ToolPolicy::Deny));
         assert!(!agent_can_retrieve(&p, || true));
     }
 
     #[test]
     fn the_server_matches_with_or_without_an_exe_suffix() {
         let mut p = profile_without_builtin();
-        p.entitlements.tools.push(rule("bash", ToolPolicy::Deny));
+        p.entitlements
+            .tools
+            .insert(0, rule("bash", ToolPolicy::Deny));
         for cmd in [
             "/home/x/.mur/mcp-servers/mur-mcp-server",
             "/home/x/.mur/mcp-servers/mur-mcp-server.exe",
@@ -454,7 +492,9 @@ mod retrieve_tests {
     #[test]
     fn the_route_is_matched_by_the_eligible_servers_wire_name() {
         let mut p = profile_without_builtin();
-        p.entitlements.tools.push(rule("bash", ToolPolicy::Deny));
+        p.entitlements
+            .tools
+            .insert(0, rule("bash", ToolPolicy::Deny));
         p.mcp_servers = vec![
             server("mur/tools", "mur-mcp-server"),
             server("other", "/usr/bin/other-mcp"),
@@ -473,7 +513,9 @@ mod retrieve_tests {
     #[test]
     fn a_third_party_server_is_not() {
         let mut p = profile_without_builtin();
-        p.entitlements.tools.push(rule("bash", ToolPolicy::Deny));
+        p.entitlements
+            .tools
+            .insert(0, rule("bash", ToolPolicy::Deny));
         p.mcp_servers = vec![server("github", "/usr/bin/github-mcp")];
         assert!(!agent_can_retrieve(&p, || true));
     }

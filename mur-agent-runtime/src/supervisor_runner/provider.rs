@@ -237,7 +237,7 @@ pub async fn build_provider_runner(
     .await;
     // bash_wait / bash_kill ride on bash's registration and policy (D6/D11).
     crate::tools::registry::attach_bash_control(&mut tool_map, bash.control_tools());
-    super::retrieve_reg::register(&mut tool_map, &tools_policy, agent_home, &mur_home);
+    super::retrieve_reg::register(&mut tool_map, &tools_policy, hook_chain.retrieve_store());
 
     // Built-in fleet_run: registered ONLY for agents allowlisted in the global
     // config (`fleet_run.agents`, deny-by-default) — unauthorized agents never

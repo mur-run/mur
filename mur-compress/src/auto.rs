@@ -3,6 +3,7 @@
 //! (MCP tool outputs, agent-runtime `post_tool_use`). Config-agnostic: callers
 //! pass `min_tokens` and check the `auto.*` flags themselves.
 
+use crate::route::{RetrievalRoute, note, note_with_errors};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -190,54 +191,20 @@ pub fn error_warning(error_count: usize) -> String {
     )
 }
 
-/// Model-readable hint describing how to recover the full content. When
-/// `error_count > 0` the note leads with a hard warning so the offloaded
-/// result is never read as success before retrieval.
-pub fn retrieval_note_with_errors(
-    hash: Option<&str>,
-    query: Option<&str>,
-    error_count: usize,
-) -> String {
-    let base = retrieval_note(hash, query);
-    if error_count > 0 {
-        format!("{} {base}", error_warning(error_count))
-    } else {
-        base
-    }
-}
-
-/// Model-readable hint describing how to recover the full content.
-///
-/// Names both routes on purpose. The `mur_retrieve` tool exists only where the
-/// mur MCP server is connected; a plain Claude Code CLI session has to shell
-/// out to the binary, and a note that mentions only the tool sends that reader
-/// looking for something it does not have.
-pub fn retrieval_note(hash: Option<&str>, query: Option<&str>) -> String {
-    match hash {
-        Some(h) => match query {
-            Some(q) => format!(
-                "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\" (optionally query=\"{q}\"){}, for the full result.",
-                crate::route::cli_clause(h)
-            ),
-            None => format!(
-                "Large output compressed; original stored. Call mur_retrieve with hash=\"{h}\"{}, for the full result.",
-                crate::route::cli_clause(h)
-            ),
-        },
-        None => "Output densified in place; nothing offloaded.".to_string(),
-    }
-}
-
 /// Standard envelope wrapping an offloaded (hash-bearing) compressed result.
 /// Both surfaces use this so the model always sees one shape.
 pub fn retrieval_envelope(outcome: &AutoOutcome, query: Option<&str>) -> Value {
+    envelope(outcome, query, RetrievalRoute::ToolAndCli)
+}
+
+fn envelope(outcome: &AutoOutcome, query: Option<&str>, route: RetrievalRoute) -> Value {
     json!({
         "compressed": true,
         "content": outcome.text,
         "hash": outcome.hash,
         "original_tokens": outcome.original_tokens,
         "compressed_tokens": outcome.compressed_tokens,
-        "note": retrieval_note(outcome.hash.as_deref(), query),
+        "note": note(outcome.hash.as_deref(), query, route),
     })
 }
 
@@ -294,11 +261,12 @@ pub fn auto_compress_value(
     match value {
         Value::String(s) => {
             let o = auto_compress(engine, s, query, min_tokens);
-            o.fired.then(|| shaped_replacement(value, &o, query))
+            o.fired
+                .then(|| shaped_replacement(value, &o, query, engine.route))
         }
         Value::Array(_) => {
             let o = auto_compress(engine, &value.to_string(), query, min_tokens);
-            o.fired.then(|| value_replacement(&o, query))
+            o.fired.then(|| value_replacement(&o, query, engine.route))
         }
         Value::Object(map) => {
             // Candidate fields are arrays (e.g. MCP list results) or strings
@@ -323,7 +291,7 @@ pub fn auto_compress_value(
                 return None;
             }
             let mut out = map.clone();
-            out.insert(key, shaped_replacement(field, &o, query));
+            out.insert(key, shaped_replacement(field, &o, query, engine.route));
             Some(Value::Object(out))
         }
         _ => None,
@@ -359,13 +327,23 @@ pub fn auto_compress_value_guarded(
     // (2) Belt-and-braces: if the compressed replacement offloaded to a hash and
     // still embeds an error signal (e.g. an error string buried in an otherwise
     // large, non-flagged field), re-annotate its note so it can't read as success.
-    Some(annotate_offload_errors(replacement, value, query))
+    Some(annotate_offload_errors(
+        replacement,
+        value,
+        query,
+        engine.route,
+    ))
 }
 
 /// If `replacement` is an offloaded envelope (`compressed:true` + `hash`) and the
 /// original `value` carried error signals, rewrite the envelope `note` to lead
 /// with the error-count warning. Otherwise return `replacement` unchanged.
-fn annotate_offload_errors(mut replacement: Value, original: &Value, query: Option<&str>) -> Value {
+fn annotate_offload_errors(
+    mut replacement: Value,
+    original: &Value,
+    query: Option<&str>,
+    route: RetrievalRoute,
+) -> Value {
     let n = tool_error_count(original);
     if n == 0 {
         return replacement;
@@ -387,7 +365,7 @@ fn annotate_offload_errors(mut replacement: Value, original: &Value, query: Opti
         {
             obj.insert(
                 "note".into(),
-                Value::String(retrieval_note_with_errors(Some(&h), query, n)),
+                Value::String(note_with_errors(Some(&h), query, n, route)),
             );
             obj.insert("tool_errors".into(), Value::from(n));
             return replacement;
@@ -407,7 +385,7 @@ fn annotate_offload_errors(mut replacement: Value, original: &Value, query: Opti
             {
                 inner.insert(
                     "note".into(),
-                    Value::String(retrieval_note_with_errors(Some(&h), query, n)),
+                    Value::String(note_with_errors(Some(&h), query, n, route)),
                 );
                 inner.insert("tool_errors".into(), Value::from(n));
             }
@@ -418,9 +396,9 @@ fn annotate_offload_errors(mut replacement: Value, original: &Value, query: Opti
 
 /// Replacement value for a fired outcome: the retrieval envelope when offloaded,
 /// else the densified text.
-fn value_replacement(outcome: &AutoOutcome, query: Option<&str>) -> Value {
+fn value_replacement(outcome: &AutoOutcome, query: Option<&str>, route: RetrievalRoute) -> Value {
     match outcome.hash {
-        Some(_) => retrieval_envelope(outcome, query),
+        Some(_) => envelope(outcome, query, route),
         None => Value::String(outcome.text.clone()),
     }
 }
@@ -441,21 +419,27 @@ fn value_replacement(outcome: &AutoOutcome, query: Option<&str>) -> Value {
 ///
 /// Arrays keep the envelope: they reach here from MCP list results, whose
 /// output schemas are unconstrained.
-fn shaped_replacement(original: &Value, outcome: &AutoOutcome, query: Option<&str>) -> Value {
+fn shaped_replacement(
+    original: &Value,
+    outcome: &AutoOutcome,
+    query: Option<&str>,
+    route: RetrievalRoute,
+) -> Value {
     match original {
         Value::String(_) if outcome.hash.is_some() => Value::String(format!(
             "{}\n\n{}",
             outcome.text,
-            retrieval_note(outcome.hash.as_deref(), query)
+            note(outcome.hash.as_deref(), query, route)
         )),
         Value::String(_) => Value::String(outcome.text.clone()),
-        _ => value_replacement(outcome, query),
+        _ => value_replacement(outcome, query, route),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retrieval_note_with_errors;
     use crate::{CompressConfig, CompressEngine};
 
     fn engine() -> (tempfile::TempDir, CompressEngine) {
@@ -762,7 +746,8 @@ mod tests {
         let clean = serde_json::json!({"results": (0..3000).map(|i| serde_json::json!({"id": i})).collect::<Vec<_>>()});
         let replacement = auto_compress_value(&eng, &clean, None, 50).expect("should fire");
         let with_err = serde_json::json!({"is_error": true, "results": clean["results"].clone()});
-        let annotated = annotate_offload_errors(replacement, &with_err, None);
+        let annotated =
+            annotate_offload_errors(replacement, &with_err, None, RetrievalRoute::ToolAndCli);
         let env = &annotated["results"];
         assert_eq!(env["compressed"], serde_json::json!(true));
         assert_eq!(env["tool_errors"], serde_json::json!(1));

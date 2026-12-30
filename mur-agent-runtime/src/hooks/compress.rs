@@ -16,6 +16,7 @@ use mur_compress::{CompressConfig, CompressEngine, RetrievalRoute};
 
 use crate::hooks::builder::RetrieveRoutes;
 use crate::hooks::{Hook, HookCtx, HookError, PostToolUsePatch, ToolCall, ToolResult};
+use mur_common::mcp_naming::is_wire_name_of;
 
 /// Tools whose output must never be offloaded to a hash placeholder — the
 /// runtime-side twin of `AUTO_COMPRESS_SKIP` in `mur-mcp-server/src/tools.rs`.
@@ -103,18 +104,30 @@ impl CompressHook {
     /// Built-in skip list, `compress.yaml` `auto.exempt_tools`, or a
     /// `compress_exempt_tools` entry on the server that owns this wire name.
     fn exempt(&self, tool: &str) -> bool {
-        is_exempt(tool)
-            || self.cfg.auto.is_exempt(tool)
-            || (self.profile)().mcp_servers.iter().any(|e| {
-                e.compress_exempt_tools
-                    .iter()
-                    .any(|t| mur_common::mcp_naming::is_wire_name_of(&e.name, t, tool))
+        if is_exempt(tool) || self.cfg.auto.is_exempt(tool) {
+            return true;
+        }
+        let servers = &(self.profile)().mcp_servers;
+        servers.iter().any(|e| {
+            e.compress_exempt_tools.iter().any(|t| {
+                is_wire_name_of(&e.name, t, tool)
+                    // Names that sanitize alike share the wire name, and which
+                    // server the registry kept is unknown: all must agree.
+                    && servers
+                        .iter()
+                        .filter(|o| is_wire_name_of(&o.name, t, tool))
+                        .all(|o| o.compress_exempt_tools.contains(t))
             })
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl Hook for CompressHook {
+    fn retrieve_store(&self) -> Option<(PathBuf, CompressConfig)> {
+        Some((self.dir.clone(), self.cfg.clone()))
+    }
+
     async fn post_tool_use(
         &self,
         ctx: &HookCtx,
@@ -132,7 +145,7 @@ impl Hook for CompressHook {
         // Per-call engine (cheap; mirrors the CLI/MCP per-call pattern and keeps
         // the hook `Send + Sync` without holding a non-Sync tokenizer).
         let engine = match CompressEngine::new(&self.dir, self.cfg.clone()) {
-            Ok(e) => e,
+            Ok(e) => e.with_retrieval_route(self.note_route()),
             Err(_) => return Ok(PostToolUsePatch::default()),
         };
         // A failed tool result (`ok == false`) must NEVER be offloaded to a
@@ -140,13 +153,12 @@ impl Hook for CompressHook {
         // retrieval hop and lets it be mistaken for success. Pass the error
         // signal to the guarded compressor, which passes such results through
         // unchanged and annotates any residual bulk offload with an error count.
-        match mur_compress::auto_compress_value_guarded_routed(
+        match mur_compress::auto_compress_value_guarded(
             &engine,
             &result.output,
             None,
             self.cfg.auto.min_tokens,
             !result.ok,
-            self.note_route(),
         ) {
             Some(replacement) => Ok(PostToolUsePatch {
                 replace_output: Some(replacement),
@@ -242,6 +254,15 @@ mod tests {
         );
         assert!(fires(&h, "mcp__research__fetch").await.is_none());
         assert!(fires(&h, "mcp__research__search").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn names_that_sanitize_alike_do_not_share_an_exemption() {
+        let both = |b: &[&str]| fixed(profile(vec![server("a/b", &["fetch"]), server("a_b", b)]));
+        let (_d, h) = with(|_| {}, both(&[]));
+        assert!(fires(&h, "mcp__a_b__fetch").await.is_some());
+        let (_d, h) = with(|_| {}, both(&["fetch"]));
+        assert!(fires(&h, "mcp__a_b__fetch").await.is_none());
     }
 
     #[tokio::test]

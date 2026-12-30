@@ -177,17 +177,18 @@ impl McpServer {
             .get("chrome")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (start, expect_digest) = fetch::page_args(&args);
+        let (start, expect_digest) = match fetch::page_args(&args) {
+            Ok(parsed) => parsed,
+            Err(message) => return Response::error(id, -32602, message),
+        };
         let key = CacheKey::new(&url, RenderMode::from_args(render, want_chrome));
         let config = &self.config;
         let label = std::cell::Cell::new(if render { "fetch (rendered)" } else { "fetch" });
-        let fetched = fetch::cached_or_fetch(
-            &mut self.fetch_cache,
-            key,
-            std::time::Instant::now(),
-            || Self::fetch_document(config, &url, render, want_chrome, &label),
-        )
-        .await;
+        let fetched =
+            fetch::cached_or_fetch(&mut self.fetch_cache, key, std::time::Instant::now, || {
+                Self::fetch_document(config, &url, render, want_chrome, &label)
+            })
+            .await;
         match fetched {
             Ok((doc, from_network)) => {
                 if from_network {
