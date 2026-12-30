@@ -487,7 +487,8 @@
 - **Watching together** — a video's subtitles can carry instructions, so a
   co-watching comment is never an agent turn: it is one question to the local
   model, with no tools, cut to one short line. Frames go only to a server on this
-  machine, and never to a model that Ollama runs in its cloud. MUR cannot see
+  machine, and never to a model that Ollama runs in its cloud; this is checked
+  again before each frame. MUR cannot see
   whether another local server passes them on: an entry marked `billing: local`
   is your word that it does not. The comments stay in the conversation, so the agent's own model,
   which may be a cloud one, reads them in later turns.

@@ -207,11 +207,13 @@ impl World for RealModel {
     }
 }
 
-/// Read one HTTP request from `conn`, with its body.
-async fn read_request(conn: &mut tokio::net::TcpStream) {
+/// Read one HTTP request from `conn`, with its body. Returns its first line.
+async fn read_request(conn: &mut tokio::net::TcpStream) -> String {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let mut conn = tokio::io::BufReader::new(conn);
     let mut length = 0;
+    let mut first = String::new();
+    conn.read_line(&mut first).await.unwrap();
     loop {
         let mut line = String::new();
         conn.read_line(&mut line).await.unwrap();
@@ -224,6 +226,120 @@ async fn read_request(conn: &mut tokio::net::TcpStream) {
         }
     }
     conn.read_exact(&mut vec![0; length]).await.unwrap();
+    first
+}
+
+/// The model as [`LiveWorld::check`] leaves it: one that `entry` describes.
+fn live_with(entry: &mur_common::model::ModelEntry) -> LiveWorld {
+    let nowhere = PathBuf::from("/nonexistent");
+    let identity = Arc::new(AgentIdentity::generate());
+    let live = LiveWorld::new(nowhere.clone(), nowhere.clone(), "a".into(), identity, 1);
+    *live.model.lock().unwrap() = Some(LocalMediaModel::from_entry("m", entry, &nowhere).unwrap());
+    live
+}
+
+/// The same name can become a cloud model while a session runs.
+#[tokio::test]
+async fn a_model_that_moved_to_the_cloud_gets_no_more_frames() {
+    use httpmock::prelude::*;
+    use serde_json::json;
+    let server = MockServer::start();
+    let mut local = server.mock(|when, then| {
+        when.method(POST).path("/api/show");
+        then.status(200)
+            .json_body(json!({ "capabilities": ["vision"] }));
+    });
+    let asked = server.mock(|when, then| {
+        when.method(POST).path("/v1/chat/completions");
+        then.status(200)
+            .json_body(json!({ "choices": [{ "message": { "content": "a cat" } }] }));
+    });
+    let live = live_with(&mur_common::model::ModelEntry {
+        provider: "ollama".into(),
+        model: "seer".into(),
+        base_url: Some(server.base_url()),
+        ..Default::default()
+    });
+    live.load().await.unwrap();
+    assert_eq!(live.describe(png(true), "?").await.unwrap(), "a cat");
+    asked.assert_hits(2);
+
+    local.delete();
+    server.mock(|when, then| {
+        when.method(POST).path("/api/show");
+        then.status(200)
+            .json_body(json!({ "remote_host": "https://ollama.com:443", "remote_model": "x" }));
+    });
+    for result in [
+        live.describe(png(true), "?").await.map(drop),
+        live.load().await,
+    ] {
+        assert!(
+            matches!(result, Err(LocalMediaError::Refused { .. })),
+            "{result:?}"
+        );
+    }
+    asked.assert_hits(2);
+}
+
+#[tokio::test]
+async fn a_model_that_is_refused_ends_the_session_at_once() {
+    let (state, world) = (started(), Fake::new(&[true, false, true, false]));
+    let refused = LocalMediaError::Refused {
+        id: "seer".into(),
+        why: "Ollama runs this model on another machine".into(),
+    };
+    *world.failures.lock().unwrap() = vec![Some(refused); 9].into();
+    for _ in 0..4 {
+        let _ = tick(&state, &world).await;
+    }
+    assert!(!state.status().active);
+    assert_eq!(world.prompts.lock().unwrap().len(), 1);
+    let said = world.said.lock().unwrap();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].1.contains("another machine"), "{said:?}");
+}
+
+/// Let the next comment follow without waiting for the interval.
+fn skip_interval(state: &WatchState) {
+    let id = state.listening().unwrap().id;
+    state.update(id, |s| s.last_comment = None);
+}
+
+#[tokio::test]
+async fn comments_that_cannot_be_said_end_the_session() {
+    let frames = [true, false, true, false, true, false, true];
+    // The conversation is gone for good, or only until the session has ended.
+    for (unsaid, heard) in [(usize::MAX, 0), (MAX_UNSAID as usize, 1)] {
+        let (state, world) = (started(), Fake::new(&frames));
+        *world.unsaid.lock().unwrap() = unsaid;
+        for _ in 0..MAX_UNSAID + MAX_END_TRIES + 5 {
+            let _ = tick(&state, &world).await;
+            if state.status().active {
+                skip_interval(&state);
+            }
+        }
+        assert!(!state.status().active);
+        assert_eq!(world.prompts.lock().unwrap().len(), MAX_UNSAID as usize);
+        assert_eq!(world.said(), heard);
+    }
+}
+
+#[tokio::test]
+async fn a_comment_that_is_said_forgets_the_unsaid_ones() {
+    let state = started();
+    let world = Fake::new(&[true, false, true, false, true, false]);
+    // The first frame is only the baseline.
+    tick(&state, &world).await.unwrap();
+    for unsaid in [MAX_UNSAID - 1, 0, MAX_UNSAID - 1] {
+        *world.unsaid.lock().unwrap() = unsaid as usize;
+        for _ in 0..unsaid.max(1) {
+            assert_eq!(tick(&state, &world).await.is_err(), unsaid > 0);
+            skip_interval(&state);
+        }
+    }
+    assert_eq!(state.listening().unwrap().model, Model::Ready);
+    assert_eq!(world.said(), 1);
 }
 
 /// The clock is only moved while the request waits for its answer, so the test
@@ -243,8 +359,10 @@ async fn a_first_answer_that_takes_35_seconds_still_leads_to_a_comment() {
         let mut loaded = false;
         loop {
             let (mut conn, _) = listener.accept().await.unwrap();
-            read_request(&mut conn).await;
-            if !std::mem::replace(&mut loaded, true) {
+            let request = read_request(&mut conn).await;
+            // Only the model is slow, not the check that comes before it.
+            let to_model = request.contains("/chat/completions");
+            if to_model && !std::mem::replace(&mut loaded, true) {
                 server_asked.notify_one();
                 server_release.notified().await;
             }
@@ -266,12 +384,10 @@ async fn a_first_answer_that_takes_35_seconds_still_leads_to_a_comment() {
         billing: Some(mur_common::model::BillingMode::Local),
         ..Default::default()
     };
-    let nowhere = PathBuf::from("/nonexistent");
-    let identity = Arc::new(AgentIdentity::generate());
-    let live = LiveWorld::new(nowhere.clone(), nowhere.clone(), "a".into(), identity, 1);
-    *live.model.lock().unwrap() = Some(LocalMediaModel::from_entry("m", &entry, &nowhere).unwrap());
-    let fake = Fake::new(&[true, false]);
-    let world = RealModel { live, fake };
+    let world = RealModel {
+        live: live_with(&entry),
+        fake: Fake::new(&[true, false]),
+    };
     let state = WatchState::default();
     state.start("chat".into(), DEFAULT_INTERVAL, "en".into());
 

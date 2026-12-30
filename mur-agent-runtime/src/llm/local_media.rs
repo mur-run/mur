@@ -168,7 +168,9 @@ impl LocalMediaModel {
     ///
     /// The server is asked whether it is Ollama, because the entry may not say
     /// so: `provider: openai` names the protocol, and Ollama speaks it too. A
-    /// server that does not give a clear answer is refused.
+    /// server that answers with an error other than "no such page" is refused.
+    /// One that answers 200 without an Ollama version is taken for another
+    /// server, for which the entry is the user's word.
     pub async fn check(&self) -> Result<(), LocalMediaError> {
         let key = tokio::time::timeout(KEY_TIMEOUT, self.key())
             .await
