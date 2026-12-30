@@ -117,16 +117,27 @@ fn ended_line(language: &str, why: &Ended) -> String {
             format!("模型「{model}」在 {secs} 秒內沒有回應。可以改用較小的模型，或稍後再試。")
         }
         LocalMediaError::Unreachable { server, .. } => {
-            format!("連不上模型伺服器 {server}。請確認它正在執行，再請我陪看一次。")
+            format!(
+                "連不上模型伺服器 {server}。請確認它正在執行，再請我陪看一次。\
+                 如果這個模型是在 agent 啟動後才加入的，請重新啟動 agent。"
+            )
         }
         LocalMediaError::Failed { model, why } => {
-            format!("模型「{model}」發生錯誤，可能不支援圖片（{why}）。")
+            format!(
+                "模型「{model}」發生錯誤（{why}）。請稍後再試；如果一直這樣，請確認它支援圖片。"
+            )
         }
         LocalMediaError::Refused { id, why } => format!("模型「{id}」不能用來陪看（{why}）。"),
         LocalMediaError::Unchecked { model, why } => {
-            format!("無法確認模型「{model}」是否在這台電腦上執行（{why}）。")
+            format!(
+                "無法確認模型「{model}」是否在這台電腦上執行（{why}）。\
+                 請檢查它的伺服器，再請我陪看一次。"
+            )
         }
-        LocalMediaError::Key { model, why } => format!("讀不到模型「{model}」的金鑰（{why}）。"),
+        LocalMediaError::Key { model, why } => format!(
+            "讀不到模型「{model}」的金鑰（{why}）。\
+             請檢查 models.yaml 裡這個模型的 `secret`，再請我陪看一次。"
+        ),
         LocalMediaError::Frame { why } => format!("無法處理影片畫面（{why}）。"),
         other => other.to_string(),
     };

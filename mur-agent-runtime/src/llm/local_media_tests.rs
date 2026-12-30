@@ -321,6 +321,30 @@ async fn an_answer_that_takes_too_long_is_a_timeout_not_a_dead_server() {
     );
 }
 
+/// The clock only moves once the check waits for its answer.
+#[tokio::test]
+async fn a_check_that_hangs_while_loading_ends_at_the_load_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let m = model(&entry("openai", &url)).unwrap();
+    let hang = async {
+        let _open = listener.accept().await.unwrap();
+        tokio::time::pause();
+        std::future::pending::<()>().await
+    };
+    let result = tokio::select! {
+        r = tokio::time::timeout(LOAD_TIMEOUT * 2, m.load()) => r,
+        () = hang => unreachable!(),
+    };
+    assert_eq!(
+        result.expect("nothing limits the check"),
+        Err(LocalMediaError::TimedOut {
+            model: "seer".into(),
+            secs: LOAD_TIMEOUT.as_secs()
+        })
+    );
+}
+
 #[tokio::test]
 async fn an_empty_answer_is_an_error() {
     let server = MockServer::start();
