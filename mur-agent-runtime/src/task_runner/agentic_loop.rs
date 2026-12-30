@@ -43,6 +43,7 @@ impl TaskRunner {
              now without asking. If everything is genuinely done, or the next step needs a \
              decision only the user can make, say so plainly and end the turn.";
         let mut withdrawn_calls = 0usize;
+        let mut cut_offs = 0u32;
         // Seed with prior conversation threaded via `context.task_id` so the
         // model has multi-turn memory; this turn's tool scaffolding is appended
         // below and stays ephemeral (never persisted into chat memory).
@@ -311,21 +312,11 @@ impl TaskRunner {
                     .await;
             }
 
-            // Truncation guard: a turn that hit the output-token ceiling AND
-            // carries tool_calls was cut off MID-tool_use — the tool_use
-            // `input` JSON is incomplete, so executing it (or appending it to
-            // history and re-looping) just replays a malformed call and trips
-            // the doom-loop guard. The same ceiling can also be hit while the
-            // model is still inside a thinking block, before any text or
-            // tool_use ever started — text and tool_calls both empty. Either
-            // way there's nothing usable to show or execute, so append a
-            // user-role guidance message and continue so the model can recover
-            // with a shorter, well-formed turn. This counts toward the
-            // iteration budget; the iteration cap + doom-loop guard remain the
-            // backstops against a model that truncates forever.
-            if resp.stop_reason == StopReason::MaxTokens
-                && (!resp.tool_calls.is_empty() || resp.text.is_empty())
-            {
+            // Cut off at the output limit with nothing usable: a tool call whose
+            // `input` is incomplete, or thinking alone. Running or replaying the
+            // call would only trip the doom-loop guard, so tell the model.
+            if let Some(guidance) = output_limit::guidance(&resp, client.output_ceiling()) {
+                self.report_cut_off(task_id, &resp, bounds.attended);
                 if !resp.text.is_empty() {
                     history.push(RichMessage::Text {
                         role: "assistant".into(),
@@ -334,15 +325,23 @@ impl TaskRunner {
                 }
                 history.push(RichMessage::Text {
                     role: "user".into(),
-                    content: "Your previous response reached the output token limit \
-                              and was truncated mid tool-call. Produce a shorter \
-                              response, or write large files in smaller pieces \
-                              (append in multiple steps)."
-                        .into(),
+                    content: guidance,
                 });
                 iteration += 1;
-                continue;
+                cut_offs += 1;
+                if cut_offs < output_limit::CUT_OFF_LIMIT {
+                    continue;
+                }
+                let reason = LoopStop::OutputLimit;
+                let msg = self
+                    .graceful_exit(
+                        task_id, client, &history, reason, &ledger, iteration, &progress,
+                    )
+                    .await;
+                let iterations = iteration;
+                return Ok((msg, Some(LoopExit { reason, iterations })));
             }
+            cut_offs = 0;
 
             // A max_tokens stop that reaches this point carries usable text
             // and no tool calls (both other combinations were handled above):

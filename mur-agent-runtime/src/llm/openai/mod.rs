@@ -684,8 +684,10 @@ impl LlmClient for OpenAiClient {
         }
         // A turn that goes straight to a tool call carries no text at all, and
         // that is a complete, correct response — only a turn with neither text
-        // nor calls is the blank reply this guard exists to catch.
-        if text.is_empty() && tool_calls.is_empty() {
+        // nor calls is the blank reply this guard exists to catch. One that spent
+        // the whole output limit on thinking is not blank either: the caller has
+        // to see `MaxTokens` to handle it.
+        if text.is_empty() && tool_calls.is_empty() && stop_reason != StopReason::MaxTokens {
             return Err(LlmError::InvalidResponse("empty streamed response".into()));
         }
         Ok(LlmResponse {
