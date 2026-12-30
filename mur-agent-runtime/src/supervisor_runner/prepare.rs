@@ -138,6 +138,7 @@ pub(crate) async fn prepare_runtime(
         agent_name: profile.inner.name.clone(),
         agent_uuid: profile.inner.id.clone(),
         run_id: format!("supervisor-{}", uuid::Uuid::now_v7()),
+        task_id: None,
         clock: Arc::new(SystemClock),
         telemetry: telemetry_emitter.clone(),
         agent_home: agent_home.to_path_buf(),

@@ -96,63 +96,8 @@ impl TaskRunner {
                             .await;
                     }
                 }
-                let latency_ms = start.elapsed().as_millis() as u64;
-                super::turn_models::record(&resp);
-                let _prev = self
-                    .cumulative_input_tokens
-                    .fetch_add(resp.input_tokens, Ordering::Relaxed);
-                self.last_input_tokens
-                    .store(resp.input_tokens, Ordering::Relaxed);
-                self.cumulative_output_tokens
-                    .fetch_add(resp.output_tokens, Ordering::Relaxed);
-                if let Some(tx) = &self.telemetry {
-                    // Emit per-skill SkillExecuted events (M5a). Outcome is
-                    // NotEvaluated because the M2 wiring doesn't track
-                    // per-skill success/failure; the aggregator infers from
-                    // LLM-call context.
-                    let skill_events: Vec<Event> = fired
-                        .iter()
-                        .filter_map(|name| {
-                            let loaded = self.skills.as_ref().and_then(|s| {
-                                s.snapshot()
-                                    .loaded
-                                    .iter()
-                                    .find(|l| &l.name == name)
-                                    .cloned()
-                            })?;
-                            Some(Event::SkillExecuted {
-                                trace_id: task_id.to_string(),
-                                task_id: task_id.to_string(),
-                                skill_name: name.clone(),
-                                skill_version: loaded.manifest.version.clone(),
-                                manifest_digest: loaded.content_hash.clone(),
-                                outcome: SkillOutcome::NotEvaluated,
-                                duration_ms: latency_ms,
-                            })
-                        })
-                        .collect();
-                    let _ = tx
-                        .send(Event::LlmCall {
-                            trace_id: task_id.to_string(),
-                            task_id: task_id.to_string(),
-                            model: resp.model.clone(),
-                            input_tokens: resp.input_tokens,
-                            output_tokens: resp.output_tokens,
-                            cache_creation_input_tokens: resp.cache_creation_input_tokens,
-                            cache_read_input_tokens: resp.cache_read_input_tokens,
-                            latency_ms,
-                            cost_usd: None,
-                            provider: self
-                                .telemetry_provider
-                                .clone()
-                                .unwrap_or_else(|| "unknown".into()),
-                            fired_skills: fired,
-                        })
-                        .await;
-                    for ev in skill_events {
-                        let _ = tx.send(ev).await;
-                    }
-                }
+                self.record_llm_call(task_id, &resp, start.elapsed(), fired)
+                    .await;
                 if let crate::llm::StopReason::Refused(reason) = resp.stop_reason {
                     let e = crate::llm::LlmError::SafetyPolicyRejected(reason);
                     let shown = if sink.is_some() {
@@ -230,6 +175,87 @@ impl TaskRunner {
         let mut text = shown.join(SEGMENT_SEP);
         text.push_str(marker);
         Ok((self.settle_turn(task_id, text, ledger).await, None))
+    }
+
+    /// Account one answered model call to turn `task_id`: the turn's per-model
+    /// ledger, the runner's token counters, and one [`Event::LlmCall`] for the
+    /// telemetry file when a sink is wired.
+    ///
+    /// A turn calls the model from three places: the agentic loop, the
+    /// single-call path ([`Self::run_llm`]) and the closing summary of a
+    /// tripped guard ([`Self::graceful_exit`]). Each kept its own copy of
+    /// this bookkeeping, and only the single-call copy sent the event. A
+    /// production runner always runs the agentic loop, so it wrote no usage
+    /// line. All three call this, so a call cannot be counted in one place
+    /// and missed in another.
+    ///
+    /// `elapsed` is how long the call took, measured by the caller around the
+    /// provider request. `fired` names the skills triggered on the turn; only
+    /// the single-call path passes any, as before.
+    pub(super) async fn record_llm_call(
+        &self,
+        task_id: &str,
+        resp: &crate::llm::LlmResponse,
+        elapsed: std::time::Duration,
+        fired: Vec<String>,
+    ) {
+        super::turn_models::record(resp);
+        self.cumulative_input_tokens
+            .fetch_add(resp.input_tokens, Ordering::Relaxed);
+        self.last_input_tokens
+            .store(resp.input_tokens, Ordering::Relaxed);
+        self.cumulative_output_tokens
+            .fetch_add(resp.output_tokens, Ordering::Relaxed);
+        let Some(tx) = &self.telemetry else {
+            return;
+        };
+        let latency_ms = elapsed.as_millis() as u64;
+        // Emit per-skill SkillExecuted events (M5a). Outcome is
+        // NotEvaluated because the M2 wiring doesn't track
+        // per-skill success/failure; the aggregator infers from
+        // LLM-call context.
+        let skill_events: Vec<Event> = fired
+            .iter()
+            .filter_map(|name| {
+                let loaded = self.skills.as_ref().and_then(|s| {
+                    s.snapshot()
+                        .loaded
+                        .iter()
+                        .find(|l| &l.name == name)
+                        .cloned()
+                })?;
+                Some(Event::SkillExecuted {
+                    trace_id: task_id.to_string(),
+                    task_id: task_id.to_string(),
+                    skill_name: name.clone(),
+                    skill_version: loaded.manifest.version.clone(),
+                    manifest_digest: loaded.content_hash.clone(),
+                    outcome: SkillOutcome::NotEvaluated,
+                    duration_ms: latency_ms,
+                })
+            })
+            .collect();
+        let _ = tx
+            .send(Event::LlmCall {
+                trace_id: task_id.to_string(),
+                task_id: task_id.to_string(),
+                model: resp.model.clone(),
+                input_tokens: resp.input_tokens,
+                output_tokens: resp.output_tokens,
+                cache_creation_input_tokens: resp.cache_creation_input_tokens,
+                cache_read_input_tokens: resp.cache_read_input_tokens,
+                latency_ms,
+                cost_usd: None,
+                provider: self
+                    .telemetry_provider
+                    .clone()
+                    .unwrap_or_else(|| "unknown".into()),
+                fired_skills: fired,
+            })
+            .await;
+        for ev in skill_events {
+            let _ = tx.send(ev).await;
+        }
     }
 
     pub(super) fn tools_for_loop(&self) -> Arc<Vec<Arc<dyn crate::tools::ToolExecutor>>> {
@@ -412,6 +438,7 @@ impl TaskRunner {
         };
         let mut turn_ctx = ctx.clone();
         turn_ctx.turn_id = self.turn_counter.load(Ordering::Relaxed);
+        turn_ctx.task_id = Some(task_id.to_string());
         turn_ctx.cwd = self
             .session_cwd
             .as_ref()
@@ -595,15 +622,11 @@ impl TaskRunner {
             retrievable: self.turn_retrievable(task_id, &[]),
             ..Default::default()
         };
+        let asked = std::time::Instant::now();
         let text = match client.generate(req).await {
             Ok(resp) => {
-                super::turn_models::record(&resp);
-                self.cumulative_input_tokens
-                    .fetch_add(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
-                self.last_input_tokens
-                    .store(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
-                self.cumulative_output_tokens
-                    .fetch_add(resp.output_tokens, std::sync::atomic::Ordering::Relaxed);
+                self.record_llm_call(task_id, &resp, asked.elapsed(), Vec::new())
+                    .await;
                 resp.text
             }
             Err(_) => {

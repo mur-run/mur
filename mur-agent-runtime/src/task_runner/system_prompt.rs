@@ -244,6 +244,7 @@ impl TaskRunner {
         };
         let mut turn_ctx = ctx.clone();
         turn_ctx.turn_id = self.turn_counter.load(Ordering::Relaxed);
+        turn_ctx.task_id = Some(turn.to_string());
         let view = PromptView {
             system: Some(system.to_string()),
             messages: vec![serde_json::json!({"role": input.role, "content": text_of(input)})],
