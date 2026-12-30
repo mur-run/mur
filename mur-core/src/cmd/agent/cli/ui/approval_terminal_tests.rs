@@ -217,6 +217,39 @@ fn the_forget_command_survives_folding() {
     }
 }
 
+/// Where either one alone would fit, it is the scope: without it the session
+/// answer is off. A scope that does not fit whole leaves its rows free.
+#[test]
+fn the_scope_goes_before_the_forget_command() {
+    let notes = Notes {
+        opened_with: Some("opened with: ssh deploy@prod".into()),
+        scope: Some("2 = Yes, and ".repeat(8)),
+        forget: Some(FORGET.into()),
+        ..Notes::default()
+    };
+    let body = || {
+        let call = (0..20).map(|i| Line::from(format!("call {i}"))).collect();
+        Body::new(&notes, call, &ANSI, COLS)
+    };
+    let b = body();
+    let (scope, forget) = (b.scope.len(), b.forget.len());
+    assert_eq!((scope, forget), (2, 1), "the rooms below rely on this");
+    let base = b.pinned.len() + b.call_min();
+
+    assert!(body().draw(base - 1, &ANSI).is_none());
+    for (room, want) in [
+        (base, (false, false)),
+        (base + forget, (false, true)),
+        (base + scope, (true, false)),
+        (base + scope + forget, (true, true)),
+    ] {
+        let drawn = body().draw(room, &ANSI).unwrap();
+        let has_forget = drawn.rows.iter().any(|r| r.to_string().contains(FORGET));
+        assert_eq!((drawn.scope, has_forget), want, "room={room}");
+        assert_eq!(drawn.rows.len(), room);
+    }
+}
+
 /// The refused command is the agent's text: it gets no row of its own.
 #[test]
 fn a_forget_command_the_agent_wrote_is_not_pinned() {

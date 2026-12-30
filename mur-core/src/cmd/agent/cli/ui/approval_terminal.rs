@@ -167,9 +167,10 @@ impl Body {
         self.call.len().min(usize::from(BODY_MIN_ROWS))
     }
 
-    /// Fit into `room` rows by folding the call only. With too little room the
-    /// forget command goes first, then the scope; `None` when the other notes
-    /// do not fit either.
+    /// Fit into `room` rows by folding the call only. The scope is placed
+    /// first and the forget command gets what is left, so where only one of
+    /// them fits it is the scope. A scope too long for the room leaves its rows
+    /// to the forget command. `None` when the other notes do not fit either.
     pub(super) fn draw(mut self, room: usize, theme: &'static Theme) -> Option<Drawn> {
         let min = self.pinned.len() + self.call_min();
         if min > room {
