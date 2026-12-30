@@ -130,11 +130,9 @@ pub struct ModelEntry {
     ///
     /// On models with extended thinking this budget covers thinking AND the
     /// visible reply together, so a high `effort` can spend all of it before
-    /// any text is produced. `None` leaves the provider client's own default
-    /// in place (the Anthropic client's built-in constant; nothing at all for
-    /// OpenAI-protocol clients, which then get the server's default). A
-    /// request that names its own `max_tokens` keeps it — this is a default,
-    /// not a clamp.
+    /// any text is produced. `None` lets the runtime choose from what the
+    /// model can do (`llm::max_tokens` in `mur-agent-runtime`). A request that
+    /// names its own `max_tokens` keeps it — this is a default, not a clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// When the rates above were recorded.
