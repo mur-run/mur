@@ -102,6 +102,35 @@ async fn a_media_model_is_saved_only_after_it_saw_the_picture() {
     assert_eq!(saved(&file, MEDIA_ROLE).as_deref(), Some("local"));
 }
 
+/// Add `id`: the entry `local`, but on the server at `uri`.
+fn add_local(file: &Path, id: &str, uri: &str) {
+    ModelRegistry::update(file, |reg| {
+        let mut entry = reg.models["local"].clone();
+        entry.base_url = Some(format!("{uri}/v1"));
+        reg.models.insert(id.into(), entry);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// It is used as soon as the primary leaves the registry, without a new test.
+#[tokio::test]
+async fn a_fallback_that_cannot_see_is_refused_too() {
+    let sees = server(says("Red.")).await;
+    let blind = server(says("I cannot see pictures")).await;
+    let (_tmp, file) = registry(&format!("{}/v1", sees.uri()));
+    add_local(&file, "blind", &blind.uri());
+    let mut entry = role("local");
+    entry.fallback = Some("blind".into());
+    let e = set_role(&file, MEDIA_ROLE, entry.clone(), true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("accepts pictures"), "{e}");
+    assert_eq!(saved(&file, MEDIA_ROLE), None);
+    set_role(&file, MEDIA_ROLE, entry, false).await.unwrap();
+    assert_eq!(saved(&file, MEDIA_ROLE).as_deref(), Some("local"));
+}
+
 #[tokio::test]
 async fn skipping_the_picture_does_not_let_a_cloud_model_in() {
     let (_tmp, file) = registry("http://127.0.0.1:1/v1");
@@ -183,13 +212,7 @@ async fn every_media_model_is_checked_with_its_server_even_without_the_picture()
     let cloud = ollama_with_a_cloud_model().await;
     let sees = server(says("Red.")).await;
     let (_tmp, file) = registry(&format!("{}/v1", sees.uri()));
-    ModelRegistry::update(&file, |reg| {
-        let mut hidden = reg.models["local"].clone();
-        hidden.base_url = Some(format!("{}/v1", cloud.uri()));
-        reg.models.insert("hidden".into(), hidden);
-        Ok(())
-    })
-    .unwrap();
+    add_local(&file, "hidden", &cloud.uri());
     let mut fallback = role("local");
     fallback.fallback = Some("hidden".into());
     for entry in [role("hidden"), fallback] {
@@ -201,6 +224,55 @@ async fn every_media_model_is_checked_with_its_server_even_without_the_picture()
             assert_eq!(saved(&file, MEDIA_ROLE), None);
         }
     }
+}
+
+#[tokio::test]
+async fn a_local_only_triage_role_refuses_a_model_that_runs_elsewhere() {
+    let cloud = ollama_with_a_cloud_model().await;
+    let (_tmp, file) = registry("http://127.0.0.1:1/v1");
+    add_local(&file, "hidden", &cloud.uri());
+    for (primary, fallback, why) in [
+        ("cloud", None, "does not run on this machine"),
+        ("local", Some("cloud"), "does not run on this machine"),
+        ("hidden", None, "another machine"),
+    ] {
+        let mut entry = role(primary);
+        entry.fallback = fallback.map(Into::into);
+        set_role(&file, TRIAGE_ROLE, entry.clone(), true)
+            .await
+            .unwrap();
+        ModelRegistry::update(&file, |reg| {
+            reg.roles.clear();
+            Ok(())
+        })
+        .unwrap();
+        entry.privacy_local_only = true;
+        let e = set_role(&file, TRIAGE_ROLE, entry, true).await.unwrap_err();
+        assert!(e.to_string().contains(why), "{primary}: {e}");
+        assert_eq!(saved(&file, TRIAGE_ROLE), None);
+    }
+    // Its server is down now; it is checked again before it is used.
+    let mut local = role("local");
+    local.privacy_local_only = true;
+    let warnings = set_role(&file, TRIAGE_ROLE, local, true).await.unwrap();
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("not answering"),
+        "{warnings:?}"
+    );
+    let reg = ModelRegistry::load_from(&file).unwrap();
+    assert!(reg.roles[TRIAGE_ROLE].privacy_local_only);
+}
+
+#[tokio::test]
+async fn local_only_says_so_when_the_role_does_not_use_it() {
+    let (_tmp, file) = registry("http://127.0.0.1:1/v1");
+    let mut entry = role("cloud");
+    entry.privacy_local_only = true;
+    let warnings = set_role(&file, "maintenance", entry, true).await.unwrap();
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("no effect"),
+        "{warnings:?}"
+    );
 }
 
 #[tokio::test]

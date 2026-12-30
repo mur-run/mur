@@ -34,19 +34,20 @@ pub enum TriageModel {
         backend: Arc<dyn ChatBackend>,
         model: String,
     },
-    /// The Hub's built-in model, while none is chosen.
-    Bundled(LocalMediaModel),
+    /// A model that must run on this machine: the chosen one when the role has
+    /// `privacy_local_only`, or the Hub's built-in one while none is chosen.
+    Local(LocalMediaModel),
 }
 
 impl TriageModel {
     /// `Err` when no model is set or it cannot be used — the caller degrades,
-    /// it does not block dispatch.
+    /// it does not block dispatch. Blocks while it reads the key.
     pub fn from_home(home: &Path) -> Result<Self, String> {
         let registry = ModelRegistry::load_from(&home.join("models.yaml"))
             .map_err(|e| format!("models.yaml cannot be read: {e}"))?;
         let Some(role) = registry.roles.get(TRIAGE_ROLE) else {
             return LocalMediaModel::bundled(home)
-                .map(Self::Bundled)
+                .map(Self::Local)
                 .map_err(|_| {
                     "no model is set for triage; set one with \
                      `mur model role set triage <model>`"
@@ -59,7 +60,14 @@ impl TriageModel {
                 role.primary
             )
         })?;
-        Self::from_entry(&registry.models[id]).map_err(|e| format!("{e:#}"))
+        let entry = &registry.models[id];
+        if role.privacy_local_only {
+            return LocalMediaModel::from_entry(id, entry, home)
+                .and_then(LocalMediaModel::with_key_read)
+                .map(Self::Local)
+                .map_err(|e| e.to_string());
+        }
+        Self::from_entry(entry).map_err(|e| format!("{e:#}"))
     }
 
     /// Reads the entry's key, so it can block for as long as that takes.
@@ -85,7 +93,9 @@ impl TriageModel {
     /// model that stalls must lose, not hold the dispatcher.
     pub async fn ask(&self, prompt: String, timeout: Duration) -> Result<String, String> {
         let (backend, model) = match self {
-            Self::Bundled(model) => {
+            Self::Local(model) => {
+                // The entry does not show that Ollama runs the model elsewhere.
+                model.check().await.map_err(|e| e.to_string())?;
                 return model
                     .ask(Ask {
                         system: Some(TRIAGE_SYSTEM),
@@ -266,6 +276,58 @@ mod tests {
             "{:?}",
             outcome.basis
         );
+    }
+
+    /// Set `privacy_local_only` on the role in `home`.
+    fn local_only(home: &tempfile::TempDir) {
+        ModelRegistry::update(&home.path().join("models.yaml"), |reg| {
+            reg.roles.get_mut(TRIAGE_ROLE).unwrap().privacy_local_only = true;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The registry may have been edited since the role was set.
+    #[tokio::test]
+    async fn a_local_only_role_sends_no_task_to_a_model_that_runs_elsewhere() {
+        let server = server(200, completion(GOOD_VERDICT)).await;
+        let base = format!("{}/v1", server.uri());
+        let timeout = Duration::from_secs(5);
+
+        let local = home("m", entry(&base));
+        local_only(&local);
+        let model = TriageModel::from_home(local.path()).unwrap();
+        let reply = model.ask("t".into(), timeout).await.unwrap();
+        assert_eq!(reply, GOOD_VERDICT);
+
+        let mut gateway = entry(&base);
+        gateway.billing = Some(BillingMode::Subscription);
+        let gateway = home("m", gateway);
+        assert!(TriageModel::from_home(gateway.path()).is_ok());
+        local_only(&gateway);
+        let e = TriageModel::from_home(gateway.path()).err().unwrap();
+        assert!(e.contains("does not run on this machine"), "{e}");
+
+        // Only its server knows that Ollama runs this one elsewhere.
+        let version = serde_json::json!({ "version": "0.9.0" });
+        let remote = serde_json::json!({ "remote_host": "https://ollama.com:443" });
+        for (verb, page, body) in [
+            ("GET", "/api/version", version),
+            ("POST", "/api/show", remote),
+        ] {
+            Mock::given(method(verb))
+                .and(path(page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let e = model.ask("t".into(), timeout).await.unwrap_err();
+        assert!(e.contains("another machine"), "{e}");
+        let sent = server.received_requests().await.unwrap();
+        let tasks = sent
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions");
+        assert_eq!(tasks.count(), 1);
     }
 
     #[test]

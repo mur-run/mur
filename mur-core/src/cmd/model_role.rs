@@ -25,7 +25,8 @@ pub enum RoleSubCmd {
         /// Daily cost budget in USD.
         #[arg(long)]
         budget: Option<f64>,
-        /// Only use local models for sensitive data.
+        /// `triage` only: refuse a model that does not run on this machine.
+        /// `media` always does.
         #[arg(long)]
         privacy_local_only: bool,
         /// Routing policy: auto, prefer-local, force-local, or
@@ -95,9 +96,9 @@ pub(crate) async fn cmd_role(
 
 /// Save `entry` as `role` in the registry at `path`. A role naming an unknown
 /// model is refused, and so is a `media` or `triage` model that cannot do that
-/// job. For `media` the server is asked too, because the entry does not show
-/// that Ollama runs the model in its cloud.
-/// `ask` = also show the `media` model a picture, which loads it.
+/// job. Where the model must run on this machine, the server is asked too,
+/// because the entry does not show that Ollama runs the model in its cloud.
+/// `ask` = also show the `media` models a picture, which loads them.
 ///
 /// Returns what the user should know although the role was saved.
 pub async fn set_role(
@@ -111,23 +112,9 @@ pub async fn set_role(
     let mut warnings = Vec::new();
     match role {
         MEDIA_ROLE => {
-            let mur_home = path.parent().unwrap_or(Path::new("."));
-            let mut to_test = None;
-            for id in ids(&entry) {
-                let model = LocalMediaModel::from_entry(id, &reg.models[id], mur_home)?;
-                let test = ask && *id == entry.primary;
-                match model.check().await {
-                    // It is checked again before it is sent anything.
-                    Err(e @ LocalMediaError::Unreachable { .. }) if !test => {
-                        warnings.push(format!("`{id}` was not checked: {e}"));
-                    }
-                    checked => checked?,
-                }
-                if test {
-                    to_test = Some((id, model));
-                }
-            }
-            if let Some((id, model)) = to_test {
+            let must_answer = ask.then_some(&entry.primary);
+            let models = check_local(path, &reg, &entry, must_answer, &mut warnings).await?;
+            for (id, model) in models.into_iter().filter(|_| ask) {
                 eprintln!("Asking `{id}` about a test picture. The first time can take a minute.");
                 model.check_vision().await.map_err(|e| match e {
                     // Most servers refuse a picture their model cannot read.
@@ -138,6 +125,9 @@ pub async fn set_role(
                     e => e.into(),
                 })?;
             }
+        }
+        TRIAGE_ROLE if entry.privacy_local_only => {
+            check_local(path, &reg, &entry, None, &mut warnings).await?;
         }
         TRIAGE_ROLE => {
             for id in ids(&entry) {
@@ -153,6 +143,9 @@ pub async fn set_role(
                 warnings.push(format!("this model cannot be used from here: {e:#}"));
             }
         }
+        _ if entry.privacy_local_only => warnings.push(format!(
+            "--privacy-local-only has no effect on `{role}`; only `{TRIAGE_ROLE}` uses it"
+        )),
         _ => {}
     }
     ModelRegistry::update(path, |fresh| {
@@ -169,6 +162,33 @@ pub async fn set_role(
         Ok(())
     })?;
     Ok(warnings)
+}
+
+/// Refuse the role unless its models run on this machine. Returns those whose
+/// server answered. One that is down is only a warning, because it is checked
+/// again before it is sent anything; `must_answer` is not let off.
+async fn check_local<'a>(
+    path: &Path,
+    reg: &ModelRegistry,
+    entry: &'a RoleEntry,
+    must_answer: Option<&String>,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<(&'a String, LocalMediaModel)>> {
+    let mur_home = path.parent().unwrap_or(Path::new("."));
+    let mut answered = Vec::new();
+    for id in ids(entry) {
+        let model = LocalMediaModel::from_entry(id, &reg.models[id], mur_home)?;
+        match model.check().await {
+            Err(e @ LocalMediaError::Unreachable { .. }) if must_answer != Some(id) => {
+                warnings.push(format!("`{id}` was not checked: {e}"));
+            }
+            checked => {
+                checked?;
+                answered.push((id, model));
+            }
+        }
+    }
+    Ok(answered)
 }
 
 fn ids(entry: &RoleEntry) -> impl Iterator<Item = &String> {

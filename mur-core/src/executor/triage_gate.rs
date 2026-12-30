@@ -384,8 +384,8 @@ mod tests {
 
     /// A home whose triage model gets its key from `command`.
     #[cfg(unix)]
-    fn home_with_key_from(command: &str) -> tempfile::TempDir {
-        use mur_common::model::{ModelEntry, ModelRegistry, RoleEntry, TRIAGE_ROLE};
+    fn home_with_key_from(command: &str, privacy_local_only: bool) -> tempfile::TempDir {
+        use mur_common::model::{BillingMode, ModelEntry, ModelRegistry, RoleEntry, TRIAGE_ROLE};
         let tmp = tempfile::tempdir().unwrap();
         let mut reg = ModelRegistry::default();
         reg.models.insert(
@@ -396,6 +396,7 @@ mod tests {
                 // Port 1 is reserved and nothing listens there.
                 base_url: Some("http://127.0.0.1:1/v1".into()),
                 secret: Some(mur_common::secret::SecretRef::Cmd(command.into())),
+                billing: Some(BillingMode::Local),
                 ..Default::default()
             },
         );
@@ -403,6 +404,7 @@ mod tests {
             TRIAGE_ROLE.into(),
             RoleEntry {
                 primary: "m".into(),
+                privacy_local_only,
                 ..Default::default()
             },
         );
@@ -416,7 +418,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_that_does_not_arrive_cannot_hold_up_a_dispatch() {
         const KEY_SECS: u64 = 30;
-        let home = home_with_key_from(&format!("sleep {KEY_SECS}"));
+        let home = home_with_key_from(&format!("sleep {KEY_SECS}"), false);
         let started = std::time::Instant::now();
         let g = gate_within(
             Duration::from_millis(200),
@@ -445,29 +447,30 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_that_does_not_arrive_is_waited_for_only_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let reads = dir.path().join("reads");
-        let home = home_with_key_from(&format!(
-            "sh -c 'echo x >> \"{}\"; sleep 30'",
-            reads.display()
-        ));
-        for _ in 0..3 {
-            let g = gate_within(
-                Duration::from_secs(1),
-                home.path(),
-                "t",
-                "migrate everything",
-                &limits(None),
-                true,
-            )
-            .await;
-            assert!(
-                matches!(g.outcome.basis, Basis::Degraded(_)),
-                "{:?}",
-                g.outcome.basis
-            );
+        for local_only in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let reads = dir.path().join("reads");
+            let command = format!("sh -c 'echo x >> \"{}\"; sleep 30'", reads.display());
+            let home = home_with_key_from(&command, local_only);
+            for _ in 0..3 {
+                let g = gate_within(
+                    Duration::from_secs(1),
+                    home.path(),
+                    "t",
+                    "migrate everything",
+                    &limits(None),
+                    true,
+                )
+                .await;
+                assert!(
+                    matches!(g.outcome.basis, Basis::Degraded(_)),
+                    "{:?}",
+                    g.outcome.basis
+                );
+            }
+            let reads = std::fs::read_to_string(&reads).unwrap();
+            assert_eq!(reads.lines().count(), 1, "local only: {local_only}");
         }
-        assert_eq!(std::fs::read_to_string(&reads).unwrap().lines().count(), 1);
     }
 
     #[cfg(unix)]
@@ -475,7 +478,7 @@ mod tests {
     async fn a_task_no_rule_flags_does_not_read_the_key() {
         let dir = tempfile::tempdir().unwrap();
         let read = dir.path().join("read");
-        let home = home_with_key_from(&format!("touch '{}'", read.display()));
+        let home = home_with_key_from(&format!("touch '{}'", read.display()), false);
         let g = gate(home.path(), "t", "fix a typo", &limits(Some(1.0)), true).await;
         assert!(
             matches!(g.outcome.basis, Basis::NoRuleFired),

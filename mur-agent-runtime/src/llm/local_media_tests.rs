@@ -133,8 +133,8 @@ async fn ollama_is_recognised_whatever_the_entry_calls_it() {
         ("cloud", (200, &version), (200, &remote), true),
         ("local", (200, &version), (200, &local), false),
         ("cannot tell", (200, &version), (500, &unknown), true),
-        // Another server may have a version page too, but not `/api/show`.
-        ("version page", (200, &version), (404, &unknown), false),
+        // Something in front of Ollama may hide the page that tells.
+        ("hidden page", (200, &version), (404, &unknown), true),
         // Some servers answer 200 to every path.
         ("always 200", (200, &unknown), (200, &unknown), false),
         ("any other", (404, &unknown), (404, &unknown), false),

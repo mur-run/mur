@@ -41,7 +41,7 @@ pub enum LocalMediaError {
     NotSet,
     #[error("models.yaml cannot be read: {0}. If it was just changed, restart the agent")]
     Registry(String),
-    #[error("model `{id}` cannot be used for video and screen: {why}")]
+    #[error("model `{id}` cannot be used: {why}")]
     Refused { id: String, why: String },
     #[error(
         "the model server at {server} is not answering ({why}). Start it and try again. If the \
@@ -80,6 +80,8 @@ pub struct LocalMediaModel {
     /// [`Self::check`] found out.
     ollama: OnceLock<String>,
     secret: Option<mur_common::secret::SecretRef>,
+    /// The value of `secret`, if [`Self::with_key_read`] has read it.
+    key: Option<SecretString>,
     http: reqwest::Client,
 }
 
@@ -159,8 +161,19 @@ impl LocalMediaModel {
             model: entry.model.clone(),
             ollama,
             secret: entry.secret.clone(),
+            key: None,
             http,
         })
+    }
+
+    /// Read the key now, so that no request has to. Blocks for as long as that
+    /// takes: a keychain may ask the user first.
+    pub fn with_key_read(mut self) -> Result<Self, LocalMediaError> {
+        if let Some(secret) = &self.secret {
+            let key = secret.resolve_blocking();
+            self.key = Some(key.map_err(|e| self.key_unreadable(e))?);
+        }
+        Ok(self)
     }
 
     /// Whether the server answers, and, for Ollama, whether it runs the model
@@ -170,7 +183,8 @@ impl LocalMediaModel {
     /// so: `provider: openai` names the protocol, and Ollama speaks it too. A
     /// server that answers with an error other than "no such page" is refused.
     /// One that answers 200 without an Ollama version is taken for another
-    /// server, for which the entry is the user's word.
+    /// server, for which the entry is the user's word. One that has an Ollama
+    /// version but does not say where the model runs is refused.
     pub async fn check(&self) -> Result<(), LocalMediaError> {
         let key = tokio::time::timeout(KEY_TIMEOUT, self.key())
             .await
@@ -191,12 +205,14 @@ impl LocalMediaModel {
             .timeout(CHECK_TIMEOUT);
         let resp = self.send(request, key).await?;
         if resp.status() == StatusCode::NOT_FOUND {
-            if !named {
-                // Another server with a version page, or an Ollama without the
-                // model, which then fails by itself.
-                return Ok(());
-            }
-            let why = format!("Ollama does not have it. Run `ollama pull {}`", self.model);
+            // Ollama without the model, or something in front of Ollama that
+            // hides the page. The model may then run in Ollama's cloud.
+            let why = format!(
+                "Ollama does not say where this model runs (`404` for `/api/show`). If Ollama \
+                 does not have it, run `ollama pull {}`. If a proxy in front of Ollama blocks \
+                 that page, allow it",
+                self.model
+            );
             return Err(refused(&self.id, why));
         }
         let shown: Value = self.reply(resp, key).await?;
@@ -258,6 +274,9 @@ impl LocalMediaModel {
     }
 
     async fn key(&self) -> Result<Option<SecretString>, LocalMediaError> {
+        if self.key.is_some() {
+            return Ok(self.key.clone());
+        }
         let Some(secret) = &self.secret else {
             return Ok(None);
         };
@@ -266,8 +285,11 @@ impl LocalMediaModel {
             return Ok(Some(key));
         }
         let key = secret.resolve().await;
-        key.map(Some)
-            .map_err(|e| self.failed(format!("its key cannot be read: {e}")))
+        key.map(Some).map_err(|e| self.key_unreadable(e))
+    }
+
+    fn key_unreadable(&self, e: mur_common::secret::SecretError) -> LocalMediaError {
+        self.failed(format!("its key cannot be read: {e}"))
     }
 
     /// Send a picture and wait for any answer, so that the next one is quick.

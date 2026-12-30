@@ -379,7 +379,8 @@ pub struct RoleEntry {
     /// Optional daily cost cap in USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_budget_per_day_usd: Option<f64>,
-    /// If true, only use local models when handling sensitive data.
+    /// If true, refuse a model that does not run on this machine. Only
+    /// `triage` reads it; `media` is always local.
     #[serde(default)]
     pub privacy_local_only: bool,
     /// Per-role routing policy override.
