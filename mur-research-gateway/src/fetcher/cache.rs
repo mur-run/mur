@@ -99,12 +99,16 @@ impl FetchCache {
         }
     }
 
+    fn is_expired(&self, e: &Entry, now: Instant) -> bool {
+        now.saturating_duration_since(e.inserted) >= self.cfg.ttl
+    }
+
     /// A fresh copy for `key`, if one is held. An expired copy is dropped.
     pub fn get(&mut self, key: &CacheKey, now: Instant) -> Option<FetchResult> {
         let expired = self
             .entries
             .get(key)
-            .is_some_and(|e| now.saturating_duration_since(e.inserted) >= self.cfg.ttl);
+            .is_some_and(|e| self.is_expired(e, now));
         if expired {
             self.remove(key);
             return None;
@@ -125,6 +129,9 @@ impl FetchCache {
             return;
         }
         self.remove(&key);
+        // Expired copies go first: LRU order ignores age, so a dead entry that
+        // was read recently would otherwise push out a live one.
+        self.drop_expired(now);
         while !self.entries.is_empty()
             && (self.entries.len() >= self.cfg.max_entries
                 || self.total_chars + chars > self.cfg.max_chars)
@@ -147,6 +154,18 @@ impl FetchCache {
     fn remove(&mut self, key: &CacheKey) {
         if let Some(e) = self.entries.remove(key) {
             self.total_chars -= e.chars;
+        }
+    }
+
+    fn drop_expired(&mut self, now: Instant) {
+        let dead: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| self.is_expired(e, now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &dead {
+            self.remove(k);
         }
     }
 
@@ -272,6 +291,24 @@ mod tests {
         let now = Instant::now();
         c.insert(key("https://a.test/"), &doc("too long"), now);
         assert_eq!(c.len(), 0);
+    }
+
+    #[test]
+    fn expired_entries_are_dropped_before_live_ones() {
+        let config = cfg(2, 1000);
+        let ttl = config.ttl;
+        let mut c = FetchCache::new(config);
+        let start = Instant::now();
+        let mid = start + ttl / 2;
+        c.insert(key("https://a.test/old"), &doc("old"), start);
+        c.insert(key("https://a.test/live"), &doc("live"), mid);
+        // Read `old` last, so plain LRU would evict `live`.
+        assert!(c.get(&key("https://a.test/old"), mid).is_some());
+        let later = start + ttl;
+        c.insert(key("https://a.test/new"), &doc("new"), later);
+        assert!(c.get(&key("https://a.test/live"), later).is_some());
+        assert!(c.get(&key("https://a.test/new"), later).is_some());
+        assert_eq!(c.len(), 2);
     }
 
     #[test]

@@ -203,6 +203,12 @@ pub fn cmd_setup(mur_home: &Path) -> Result<()> {
     for name in &target_names {
         if existing.contains(name) {
             let done = super::provision::reconcile(mur_home, name, &a.model, None)?;
+            if !done.kept.is_empty() {
+                println!(
+                    "⚠ {name}: kept your stricter settings ({}) — research may not work on this worker",
+                    done.kept.join(", ")
+                );
+            }
             if done.changes.is_empty() {
                 println!("{name}: up to date");
                 continue;

@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use mur_common::agent::{AgentProfile, NetworkOutboundMode, ToolPolicy};
+use mur_common::agent::{AgentProfile, NetworkOutboundMode, ToolPolicy, resolve_tool_policy_opt};
 use mur_common::research_gateway::RESEARCH_GATEWAY_FETCH_TOOL;
 
 use super::{
@@ -40,6 +40,9 @@ pub(crate) struct Reconciled {
     pub changes: Vec<String>,
     /// True when a change only applies after the agent restarts.
     pub needs_restart: bool,
+    /// Operator restrictions stricter than the desired state, left in place.
+    /// Reported even when nothing changed: they can stop the worker working.
+    pub kept: Vec<String>,
 }
 
 /// Bring worker `name` to the desired state and save it if anything changed.
@@ -71,7 +74,7 @@ pub(crate) fn reconcile(
         )?;
     }
     let (path, mut profile) = load_profile_for_edit(name)?;
-    apply_worker_settings(&mut profile, mur_home, model, render_engine);
+    let kept = apply_worker_settings(&mut profile, mur_home, model, render_engine);
     let diff = AgentProfile::reload_diff(&before, &profile);
     if !diff.is_empty() {
         save_profile(&path, &mut profile)?;
@@ -82,36 +85,47 @@ pub(crate) fn reconcile(
     Ok(Reconciled {
         changes,
         needs_restart,
+        kept,
     })
 }
 
 /// Enforce the spec §5 table on `p`. Idempotent; only ever adds to the
-/// operator's allow-list and exemption list.
+/// operator's allow-list and exemption list, and never loosens a stricter
+/// network mode or gateway tool policy. Returns the restrictions it kept.
 fn apply_worker_settings(
     p: &mut AgentProfile,
     mur_home: &Path,
     model: &str,
     render_engine: Option<&str>,
-) {
+) -> Vec<String> {
+    let mut kept = Vec::new();
     p.model_ref = Some(model.to_string());
 
     // ProxyOnly: all general outbound TCP denied, so every fetch goes through
     // the audited proxy. The allow-list keeps the loopback LLM reachable.
+    // `Off` is the one stricter mode, so it is the operator's and stays.
     let outbound = &mut p.entitlements.network.outbound;
-    outbound.mode = NetworkOutboundMode::ProxyOnly;
-    for host in WORKER_LLM_ALLOW_HOSTS {
-        if !outbound.allow_hosts.iter().any(|h| h == host) {
-            outbound.allow_hosts.push(host.to_string());
+    if outbound.mode == NetworkOutboundMode::Off {
+        kept.push("outbound network: off".to_string());
+    } else {
+        outbound.mode = NetworkOutboundMode::ProxyOnly;
+        for host in WORKER_LLM_ALLOW_HOSTS {
+            if !outbound.allow_hosts.iter().any(|h| h == host) {
+                outbound.allow_hosts.push(host.to_string());
+            }
         }
     }
 
     // The gateway's own tools are pre-approved: headless turns cannot answer
-    // a prompt. This grants no egress by itself.
-    upsert_tool_rule(
-        &mut p.entitlements.tools,
-        mur_common::mcp_naming::tool_pattern(GATEWAY_MCP_NAME),
-        ToolPolicy::Allow,
-    );
+    // a prompt. This grants no egress by itself. Resolved rather than matched
+    // by pattern, because our rule would also outrank a broader `mcp__*: deny`.
+    let gateway_tools = mur_common::mcp_naming::tool_pattern(GATEWAY_MCP_NAME);
+    match resolve_tool_policy_opt(&p.entitlements.tools, &gateway_tools) {
+        Some(ToolPolicy::Deny) => kept.push(format!("{gateway_tools}: deny")),
+        Some(ToolPolicy::Ask) => kept.push(format!("{gateway_tools}: ask")),
+        Some(ToolPolicy::Allow) => {}
+        None => upsert_tool_rule(&mut p.entitlements.tools, gateway_tools, ToolPolicy::Allow),
+    }
     for tool in WORKER_DENIED_BUILTIN_TOOLS {
         upsert_tool_rule(
             &mut p.entitlements.tools,
@@ -142,6 +156,7 @@ fn apply_worker_settings(
             }
         }
     }
+    kept
 }
 
 #[cfg(all(test, unix))] // provision() writes a Unix runtime symlink
@@ -215,6 +230,56 @@ mod tests {
         assert_eq!(gateway.compress_exempt_tools, ["search", "fetch"]);
         assert_eq!(gateway.network, gateway_before.network);
         assert_eq!(gateway.command, gateway_before.command);
+    }
+
+    #[test]
+    fn stricter_operator_settings_are_kept_and_reported() {
+        let gateway_tools = mur_common::mcp_naming::tool_pattern(GATEWAY_MCP_NAME);
+        // The exact rule, and a broader one our own rule would outrank.
+        for (pattern, policy) in [
+            (gateway_tools.as_str(), ToolPolicy::Deny),
+            (gateway_tools.as_str(), ToolPolicy::Ask),
+            ("mcp__*", ToolPolicy::Deny),
+        ] {
+            let (tmp, _e, name) = fresh_worker();
+            let (path, mut p) = load_profile_for_edit(&name).unwrap();
+            p.entitlements.network.outbound.mode = NetworkOutboundMode::Off;
+            p.entitlements.network.outbound.allow_hosts.clear();
+            p.entitlements.tools.retain(|r| r.pattern != gateway_tools);
+            upsert_tool_rule(&mut p.entitlements.tools, pattern.to_string(), policy);
+            save_profile(&path, &mut p).unwrap();
+
+            let r = reconcile(tmp.path(), &name, DEFAULT_WORKER_MODEL, None).unwrap();
+            assert!(r.changes.is_empty(), "{pattern}: {:?}", r.changes);
+            assert_eq!(r.kept.len(), 2, "{pattern}: {:?}", r.kept);
+
+            let after = load(tmp.path(), &name).entitlements;
+            assert_eq!(after.network.outbound.mode, NetworkOutboundMode::Off);
+            assert!(after.network.outbound.allow_hosts.is_empty());
+            assert_eq!(
+                resolve_tool_policy_opt(&after.tools, &gateway_tools),
+                Some(policy),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn looser_operator_settings_are_tightened() {
+        let (tmp, _e, name) = fresh_worker();
+        let (path, mut p) = load_profile_for_edit(&name).unwrap();
+        p.entitlements.network.outbound.mode = NetworkOutboundMode::Unrestricted;
+        upsert_tool_rule(&mut p.entitlements.tools, "bash".into(), ToolPolicy::Allow);
+        save_profile(&path, &mut p).unwrap();
+
+        let r = reconcile(tmp.path(), &name, DEFAULT_WORKER_MODEL, None).unwrap();
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        let after = load(tmp.path(), &name).entitlements;
+        assert_eq!(after.network.outbound.mode, NetworkOutboundMode::ProxyOnly);
+        assert_eq!(
+            resolve_tool_policy_opt(&after.tools, "bash"),
+            Some(ToolPolicy::Deny)
+        );
     }
 
     #[test]
