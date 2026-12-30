@@ -379,6 +379,9 @@ pub async fn run(args: ModelArgs) -> anyhow::Result<()> {
             if let Some(c) = e.context_window {
                 println!("  context:     {c}");
             }
+            let home = path.parent().unwrap_or(&path);
+            let limit = mur_agent_runtime::llm::max_tokens::describe(e, home);
+            println!("  output limit: {limit}");
         }
         ModelCmd::Remove { name } => {
             // Save only when something was removed: a no-op remove must not

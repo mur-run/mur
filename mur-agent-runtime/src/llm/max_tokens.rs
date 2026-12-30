@@ -9,9 +9,9 @@
 //! 3. [`GUESSED_CEILING`], raised to [`AUTO_CEILING`] once a reply hits it.
 //!
 //! 2 and 3 apply only where sending a value helps: [`CEILING_REQUIRED`] and
-//! [`LOW_DEFAULT_VENDORS`]. Everyone else defaults to the model's maximum when
-//! the field is absent. A provider that refuses a value is believed over all
-//! three, so a wrong catalog entry costs one free 400, not the agent.
+//! [`LOW_DEFAULT_VENDORS`]. Everyone else is left on the provider's own default.
+//! A provider that refuses a value is believed over all three, so a wrong
+//! catalog entry costs one free 400, not the agent.
 //!
 //! A request that names its own `max_tokens` (a one-line translation, a short
 //! summary) keeps it. This sits in front of the provider client rather than

@@ -35,7 +35,7 @@ fn each_model_gets_its_own_maximum() {
         ..entry("openai", "ds")
     };
     assert_eq!(tokens(&deepseek, none), Some(AUTO_CEILING));
-    // These default to the model's maximum, so nothing is sent.
+    // Left on the provider's own default, so nothing is sent.
     assert_eq!(tokens(&entry("codex", "gpt"), none), None);
     assert_eq!(tokens(&entry("ollama", "local"), none), None);
 }

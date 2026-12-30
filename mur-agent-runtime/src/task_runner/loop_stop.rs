@@ -17,6 +17,8 @@ pub(super) enum LoopStop {
     /// its arguments produces a fresh fingerprint each time. That is how a
     /// withdrawn `bash` still burned 54 iterations on 2026-09-13.
     ToolWithdrawn,
+    /// Response after response was cut off at the output limit.
+    OutputLimit,
 }
 
 impl LoopStop {
@@ -27,6 +29,7 @@ impl LoopStop {
             LoopStop::Deadline => "deadline",
             LoopStop::Stuck => "stuck",
             LoopStop::ToolWithdrawn => "tool_withdrawn",
+            LoopStop::OutputLimit => "output_limit",
         }
     }
 }

@@ -564,7 +564,7 @@ pub fn extract_usage(task: &serde_json::Value) -> TokenUsage {
 ///
 /// The runtime reports a guard stop in `Task.usage.stop_reason`
 /// (`task_runner.rs`, the `Completed` branch): `loop_detected`, `stuck`,
-/// `deadline`, or `iteration_ceiling`. The task itself still says `Completed`
+/// `deadline`, `output_limit`, or `iteration_ceiling`. The task itself still says `Completed`
 /// on purpose — partial work is preserved rather than thrown away — so the
 /// state field cannot be used to tell a finished turn from an aborted one.
 /// This field can.

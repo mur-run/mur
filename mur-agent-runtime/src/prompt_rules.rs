@@ -130,11 +130,23 @@ pub fn per_turn_templates() -> String {
     format!("{TURN_CONTEXT_RULE}{PROJECT_INSTRUCTIONS_RULE}{WORKING_DIR_RULE}")
 }
 
+/// Appended when MUR knows the model's output limit. It is the same on every
+/// turn of a model, so it does not disturb the prompt cache.
+pub fn output_limit_rule(ceiling: Option<u32>) -> String {
+    ceiling.map_or_else(String::new, |n| {
+        format!(
+            "\n\n## Output limit\n\
+             One response can be at most {n} tokens, counting thinking and tool calls. \
+             Write anything larger in several steps."
+        )
+    })
+}
+
 /// One line naming what `static_sections` and `per_turn_templates` cannot
 /// show: the blocks that only exist once a turn is running. `mur agent
 /// prompt show` prints it last so nobody mistakes the above for the whole
 /// injection.
-pub const PER_TURN_NOTE: &str = "Also appended per turn, not shown here: `## Artifact output path` when a caller asks for one, and skills/memories ranked for that turn's context.";
+pub const PER_TURN_NOTE: &str = "Also appended per turn, not shown here: `## Artifact output path` when a caller asks for one, `## Output limit` when MUR knows the model's, and skills/memories ranked for that turn's context.";
 
 #[cfg(test)]
 mod tests {

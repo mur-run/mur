@@ -36,6 +36,7 @@ pub(crate) use live_task_ids::EndedTurn;
 mod loop_stop;
 mod mcp_reload;
 pub(crate) mod origin_channel;
+mod output_limit;
 mod reviewer_wiring;
 mod run;
 mod step;
@@ -60,8 +61,8 @@ mod unsettled;
 
 use conversation::*;
 pub(crate) use helpers::*;
-#[cfg(test)]
 use loop_stop::{LoopExit, LoopStop};
+#[cfg(test)]
 use system_prompt::*;
 
 #[derive(Debug, Clone)]
@@ -422,8 +423,8 @@ pub struct TaskRunner {
     /// by the reply footer (so the user sees the command that fixes it).
     /// Cleared when the turn's reply is built; bounded by turn lifetime.
     refused_cwd: Mutex<HashMap<String, RefusedCwd>>,
-    /// Turn → its MCP hot-reload notices, for the reply footer (`mcp_reload`).
-    mcp_notices: Mutex<HashMap<String, mcp_reload::McpNotices>>,
+    /// Turn → its notices for the reply footer (`mcp_reload`).
+    reply_notices: Mutex<HashMap<String, mcp_reload::ReplyNotices>>,
     /// Turn → the ledger of a loop that is about to fail (#2071). The loop
     /// drops its ledger on every `Err` return, which is exactly the turn
     /// whose actions the next turn most needs; the loop parks a copy here

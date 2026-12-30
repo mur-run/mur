@@ -38,7 +38,13 @@ use super::triage::{Basis, Complexity, Decision, Prefilter, TriageOutcome};
 /// Guard stop reasons the runtime reports in `usage.stop_reason`. Kept in sync
 /// with `dag.rs:381` — each one means a bound cut the run short, which is
 /// precisely the event triage exists to predict.
-pub const GUARD_STOPS: &[&str] = &["loop_detected", "stuck", "deadline", "iteration_ceiling"];
+pub const GUARD_STOPS: &[&str] = &[
+    "loop_detected",
+    "stuck",
+    "deadline",
+    "iteration_ceiling",
+    "output_limit",
+];
 
 /// What triage decided, recorded at dispatch time.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
