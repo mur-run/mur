@@ -383,6 +383,31 @@ async fn a_stop_after_the_last_answer_is_no_deny() {
     assert!(!w.runner.denial_ledger.reviewer_held("t1"));
 }
 
+/// Nobody answered in time, which is neither a no nor a yes from a person. An
+/// unanswered ask parks first, so the parked wait is what has to run out.
+#[tokio::test]
+async fn a_timeout_neither_holds_nor_releases() {
+    for held in [false, true] {
+        let mut w = wire(ToolPolicy::Allow, |r| r.with_hitl_timeout_secs(1));
+        w.runner.parking.set_park_max(Duration::from_millis(300));
+        w.begin("t1", None, true).await;
+        if held {
+            w.runner.denial_ledger.hold_reviewer("t1");
+        }
+        let calls = [bash("c1", INSIDE)];
+        let gate = w.runner.gate_response("t1", &calls);
+        let ended = tokio::time::timeout(Duration::from_secs(10), gate).await;
+        let (out, _) = ended.expect("the wait runs out");
+        assert!(w.rx.try_recv().is_ok(), "the human was asked");
+        assert!(
+            crate::hitl::batch::is_timeout(&out["c1"]),
+            "{:?}",
+            out["c1"]
+        );
+        assert_eq!(w.runner.denial_ledger.reviewer_held("t1"), held);
+    }
+}
+
 /// PR-2 Task 2: an eligible entry carries the canonical root the runtime
 /// checked it against (`TrackRoots`); an ineligible batch mate carries none.
 #[tokio::test]
