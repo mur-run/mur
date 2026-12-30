@@ -36,8 +36,10 @@ pub fn redact_secrets(input: &str) -> std::borrow::Cow<'_, str> {
             (Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(), "gcp_api_key"),
             // JWT (3 base64url segments separated by dots)
             (Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b").unwrap(), "jwt"),
-            // PEM private key
-            (Regex::new(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----").unwrap(), "pem_private_key"),
+            // PEM private key: all of it, not just the first line. Without an
+            // end line, everything after it may be key. A first line that is
+            // followed by neither (`grep '-----BEGIN …-----' f`) goes alone.
+            (Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\s|\\[nr])[\s\S]*)?").unwrap(), "pem_private_key"),
             // Slack webhook
             (Regex::new(r"\bhooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+\b").unwrap(), "slack_webhook"),
             // Generic .env-style assignment with high-entropy value
@@ -186,6 +188,46 @@ pub fn redact_credentials(input: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod private_key_tests {
+    use super::redact_secrets;
+
+    #[test]
+    fn all_of_a_private_key_is_masked() {
+        const M: &str = "[REDACTED:pem_private_key]";
+        for kind in ["", "RSA ", "OPENSSH ", "ENCRYPTED "] {
+            let key = format!(
+                "-----BEGIN {kind}PRIVATE KEY-----\nMIIEbody\nxyz=\n-----END {kind}PRIVATE KEY-----"
+            );
+            assert_eq!(
+                redact_secrets(&format!("a '{key}' b")),
+                format!("a '{M}' b")
+            );
+            let escaped = key.replace('\n', "\\n");
+            assert_eq!(
+                redact_secrets(&format!("a {escaped} b")),
+                format!("a {M} b")
+            );
+        }
+        // Two keys are two matches, and what is between them stays.
+        let one = "-----BEGIN PRIVATE KEY-----\nk\n-----END PRIVATE KEY-----";
+        assert_eq!(
+            redact_secrets(&format!("{one} mid {one}")),
+            format!("{M} mid {M}")
+        );
+        // Cut before its end line.
+        for nl in ["\n", "\r\n", "\\n"] {
+            let cut = format!("x -----BEGIN RSA PRIVATE KEY-----{nl}MIIEbody{nl}more");
+            assert_eq!(redact_secrets(&cut), format!("x {M}"));
+        }
+        // Only the words, no key.
+        assert_eq!(
+            redact_secrets("grep '-----BEGIN PRIVATE KEY-----' f; ls"),
+            format!("grep '{M}' f; ls")
+        );
+    }
 }
 
 #[cfg(test)]

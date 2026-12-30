@@ -492,3 +492,39 @@ async fn the_intent_check_rates_what_a_send_types() {
     let curl = g.call("curl http://x", true).await;
     assert_eq!(curl.as_deref(), Some("network-egress"));
 }
+
+/// A later question names the refused command. A secret of several lines in it
+/// is as hidden as one of a single line, and the whole quote is short.
+#[test]
+fn a_quoted_refusal_hides_multiline_secrets_and_is_short() {
+    const MAX: usize = 120;
+    const VAULT: &str = "vaultline-one\nvaultline-two";
+    const PEM: &str =
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpemBodyLine\n-----END RSA PRIVATE KEY-----";
+    let vault = Arc::new(crate::secrets::SecretVault::new());
+    vault.set("PROBE_KEY", VAULT).unwrap();
+    let guard = TaskRunner::new_stub_echo().with_secrets(vault).guarded();
+    let quoted = |cmd: String| {
+        guard.quoted(&crate::llm::ToolCallResult {
+            call_id: "c".into(),
+            tool_name: "bash".into(),
+            input: serde_json::json!({ "command": cmd }),
+        })
+    };
+    for (secret, part) in [(VAULT, "vaultline-two"), (PEM, "MIIEpemBodyLine")] {
+        for cmd in [
+            send(PROD, &format!("'{secret}' Enter")),
+            format!("rm -rf /x '{secret}'"),
+        ] {
+            let q = quoted(cmd);
+            assert!(!q.contains(part), "{q}");
+        }
+    }
+    let long = "é".repeat(MAX * 2);
+    for cmd in [send(PROD, &format!("{long} Enter")), format!("rm {long}")] {
+        let q = quoted(cmd);
+        assert_eq!(q.chars().count(), MAX, "{q}");
+        assert!(q.contains('…'), "{q}");
+    }
+    assert!(quoted(send(PROD, &long)).ends_with(&format!("… (in {PROD})")));
+}

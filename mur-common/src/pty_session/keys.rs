@@ -50,6 +50,11 @@ pub fn typed(args: &[String], literal: bool) -> Vec<Typed> {
     out
 }
 
+/// Is `arg` typed as a key, not as text?
+pub(super) fn is_key(arg: &str, literal: bool) -> bool {
+    !literal && key(arg, false).is_some()
+}
+
 /// Every unmodified name [`key`] knows.
 #[cfg(test)]
 pub(super) const NAMES: &[&str] = &[

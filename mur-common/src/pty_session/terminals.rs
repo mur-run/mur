@@ -19,7 +19,7 @@ pub struct Terminals(HashMap<String, Seen>);
 struct Seen {
     first_name: String,
     /// The command it was started with, then each input that gave it a new
-    /// name.
+    /// name. Unmasked and as typed: shown only through [`show_typed`].
     history: Vec<String>,
 }
 
@@ -49,7 +49,7 @@ impl Terminals {
             if let Some(new) = new
                 && let Some(mut seen) = self.0.remove(&send.name)
             {
-                seen.history.push(typed_line(&send));
+                seen.history.push(typed_text(&send));
                 self.0.insert(new.to_owned(), seen);
             }
         }
@@ -68,24 +68,59 @@ impl Terminals {
 
     /// The same, followed by each input that gave the terminal a new name.
     pub fn opened_with(&self, name: &str) -> Option<String> {
-        Some(self.0.get(name)?.history.join(", then "))
+        self.opened_with_by(name, &mut show_typed)
+    }
+
+    /// The same, with `show` in place of [`show_typed`] for each part.
+    pub(super) fn opened_with_by(
+        &self,
+        name: &str,
+        show: &mut dyn FnMut(&str) -> String,
+    ) -> Option<String> {
+        let parts: Vec<_> = self.0.get(name)?.history.iter().map(|h| show(h)).collect();
+        Some(parts.join(", then "))
     }
 }
 
 /// What `send` types, as a person should read it: `rm -rf /srv/x ⏎`, with any
 /// other key in brackets.
 pub fn typed_line(send: &Send) -> String {
+    show_typed(&typed_text(send))
+}
+
+/// What `send` types, with its text exactly as written, so that a secret in it
+/// can still be recognised. Keys are named in brackets, but Enter is a newline.
+/// For masking only: [`show_typed`] makes it safe to show.
+pub(super) fn typed_text(send: &Send) -> String {
     let mut out = String::new();
-    for t in keys::typed(&send.keys, send.literal) {
-        match t {
-            Typed::Char('\n') => {
+    for arg in &send.keys {
+        if !keys::is_key(arg, send.literal) {
+            out.push_str(arg);
+            continue;
+        }
+        for t in keys::typed(std::slice::from_ref(arg), send.literal) {
+            match t {
+                Typed::Char(c) => out.push(c),
+                Typed::Key { name, .. } => out.push_str(&format!("[{name}]")),
+            }
+        }
+    }
+    out
+}
+
+/// [`typed_text`] as a person should read it.
+pub(super) fn show_typed(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\r' | '\n' => {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
                 out.push_str("⏎ ");
             }
-            Typed::Char(c) => out.push(c),
-            Typed::Key { name, .. } => out.push_str(&format!("[{name}]")),
+            c if c.is_control() => out.push_str(&format!("[{}]", c.escape_unicode())),
+            c => out.push(c),
         }
     }
     visible(out.trim_end())
