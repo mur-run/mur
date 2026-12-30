@@ -50,6 +50,8 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
         return Ok(());
     }
 
+    let known: Vec<_> = candidates.iter().map(|c| c.to_injected_item()).collect();
+
     // Get current working directory for project-scoped sync
     let cwd = std::env::current_dir()?;
     let targets = default_targets();
@@ -83,8 +85,9 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
         }
 
         let content = generate_sync_content_from_items(&top);
-        // Said even when quiet: it happens once per file.
-        if let Some(saved) = write_sync_file(&target_path, &content, &mur_dir)? {
+        let synced = write_sync_file(&target_path, &content, &known, &mur_dir)?;
+        // Said even when quiet: it is rare, and the only way to learn of the copy.
+        if let Some(saved) = synced.saved {
             eprintln!(
                 "  {}: the file as it was before this sync is saved at {}",
                 target.file,
@@ -92,12 +95,13 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
             );
         }
         if !quiet {
-            println!(
-                "  {} — wrote {} skills to {}",
-                target.name,
-                top.len(),
-                target_path.display()
-            );
+            let (name, count) = (&target.name, top.len());
+            let path = target_path.display();
+            if synced.changed {
+                println!("  {name} — wrote {count} skills to {path}");
+            } else {
+                println!("  {name} — {path} already has these {count} skills");
+            }
         }
     }
 
