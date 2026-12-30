@@ -17,20 +17,62 @@ const PROD_MOVED: &str = "prod-x4be07d15";
 const TWIN: &str = "prod-0a1b2c3d";
 const RM: &str = "'rm -rf /srv/x' Enter";
 
-/// Remembers an allow for everything, and counts what is written.
+/// Remembers each answer, as the real one does, or an allow for everything.
+/// Counts what is written.
 #[derive(Default)]
 struct Store {
     allow_all: bool,
     records: AtomicU64,
+    answers: std::sync::Mutex<HashMap<String, bool>>,
 }
 
 #[async_trait::async_trait]
 impl DecisionStore for Store {
-    async fn lookup(&self, _h: &str) -> Option<Settled> {
-        self.allow_all.then_some(Settled::Allow)
+    async fn lookup(&self, h: &str) -> Option<Settled> {
+        let answer = self.answers.lock().unwrap().get(h).copied();
+        Some(match self.allow_all || answer? {
+            true => Settled::Allow,
+            false => Settled::Deny,
+        })
     }
-    async fn record(&self, _r: mur_common::hitl::HitlResponse) {
+    async fn record(&self, r: mur_common::hitl::HitlResponse) {
         self.records.fetch_add(1, Ordering::Relaxed);
+        self.answers.lock().unwrap().insert(r.action_hash, r.allow);
+    }
+}
+
+/// What [`HookRefuses`] stops.
+const HOOKED: &str = "'make forbidden' Enter";
+
+/// What makes [`HookRefuses`] fail.
+const HOOK_FAILS: &str = "'make unchecked' Enter";
+
+/// A safety hook that refuses one command every time, before anyone is asked,
+/// and fails on another.
+struct HookRefuses;
+
+#[async_trait::async_trait]
+impl crate::hooks::Hook for HookRefuses {
+    fn name(&self) -> &str {
+        "HookRefuses"
+    }
+    async fn pre_tool_use(
+        &self,
+        _ctx: &crate::hooks::HookCtx,
+        call: &crate::hooks::ToolCall,
+        _tok: &CancellationToken,
+    ) -> Result<crate::hooks::Decision, crate::hooks::HookError> {
+        let input = call.input.to_string();
+        if input.contains("make unchecked") {
+            return Err(crate::hooks::HookError::Runtime("no ledger".into()));
+        }
+        Ok(if input.contains("make forbidden") {
+            crate::hooks::Decision::Deny {
+                reason: "not here".into(),
+            }
+        } else {
+            crate::hooks::Decision::Allow
+        })
     }
 }
 
@@ -52,6 +94,7 @@ impl Gate {
         let approvals = empty_pending_approvals();
         let (tx, asked) = tokio::sync::mpsc::channel(16);
         let mut runner = TaskRunner::new_stub_echo()
+            .with_agent_name("qa")
             .with_sandbox_enforcing(true)
             .with_tools(vec![Arc::new(CountingBashTool::default())])
             .with_tools_policy(vec![mur_common::agent::ToolRule {
@@ -63,6 +106,11 @@ impl Gate {
             .with_decision_store(store.clone())
             .with_pending_approvals(approvals.clone())
             .with_notifier(tx)
+            .with_hook_chain(
+                Arc::new(crate::hooks::HookChain::new(vec![Arc::new(HookRefuses)])),
+                crate::hooks::HookCtx::for_test_with_turn_flags(Vec::new()),
+                CancellationToken::new(),
+            )
             .with_hitl_timeout_secs(5);
         if let Some(reply) = intent {
             runner = runner.with_intent_checker(Arc::new(IntentChecker::new(
@@ -126,6 +174,18 @@ impl Gate {
             assert_eq!(decided, Some(allow), "{cmd}");
         }
         answered
+    }
+
+    /// Run the `mur agent hitl <agent> forget <hash>` the last question names.
+    fn forget_as_told(&self) {
+        let agent = &self.runner.agent_name;
+        let start = format!("`mur agent hitl {agent} forget ");
+        let (_, rest) = self.why.split_once(&start).expect(&self.why);
+        let (prefix, _) = rest.split_once('`').unwrap();
+        let mut answers = self.store.answers.lock().unwrap();
+        let before = answers.len();
+        answers.retain(|h, _| !h.starts_with(prefix));
+        assert_eq!(answers.len(), before - 1, "{}", self.why);
     }
 
     /// Show the runtime a finished `bash` call.
@@ -286,7 +346,7 @@ async fn a_key_and_text_that_looks_like_it_are_not_the_same_input() {
     assert_eq!(ls.as_deref(), Some("destructive"));
 }
 
-/// A timeout or a hook's refusal is no yes either.
+/// A timeout is no yes either.
 #[tokio::test]
 async fn an_input_nobody_answered_counts_as_refused() {
     let mut g = Gate::new(false, None);
@@ -294,6 +354,118 @@ async fn an_input_nobody_answered_counts_as_refused() {
     g.answered_by(&deploy, false, None).await;
     let ls = g.call(&send(PROD, "ls Enter"), true).await;
     assert_eq!(ls.as_deref(), Some("destructive"));
+}
+
+/// The hook would miss the same command typed another way, so its refusal
+/// counts too. Nobody can allow what it always stops, so the question must not
+/// tell the person to.
+#[tokio::test]
+async fn a_hook_refusal_counts_and_says_how_it_ends() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    assert_eq!(g.call(&send(PROD, HOOKED), true).await, None);
+    for _ in 0..2 {
+        assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
+        assert!(g.why.contains("A safety rule stopped"), "{}", g.why);
+        assert!(g.why.contains("make forbidden"), "{}", g.why);
+    }
+}
+
+/// No rule decided anything here, so the question must not say one did.
+#[tokio::test]
+async fn a_failed_safety_check_is_not_called_a_rule() {
+    let mut g = Gate::new(false, None);
+    assert_eq!(g.call(&send(PROD, HOOK_FAILS), true).await, None);
+    let ls = g.call(&send(PROD, "ls Enter"), true).await;
+    assert_eq!(ls.as_deref(), Some("destructive"));
+    assert!(
+        g.why.contains("could not run its safety check"),
+        "{}",
+        g.why
+    );
+    assert!(!g.why.contains("safety rule"), "{}", g.why);
+    assert!(g.why.contains("make unchecked"), "{}", g.why);
+}
+
+#[tokio::test]
+async fn the_question_names_the_refusal_to_allow() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    let deploy = send(PROD, "'make deploy' Enter");
+    g.call(&deploy, false).await;
+    g.call(&ls, true).await;
+    let shown = format!("Refused: make deploy \u{23ce} (in {PROD})");
+    assert!(g.why.ends_with(&shown), "{}", g.why);
+
+    // One at a time, newest first, with how many are left.
+    g.call("rm -rf /srv/x", false).await;
+    g.call(&ls, true).await;
+    assert!(g.why.contains("1 of 2"), "{}", g.why);
+    assert!(g.why.ends_with("Refused: rm -rf /srv/x"), "{}", g.why);
+    g.forget_as_told();
+    assert!(g.call("rm -rf /srv/x", true).await.is_some());
+    g.call(&ls, true).await;
+    assert!(g.why.ends_with(&shown), "{}", g.why);
+    // No answer to an input is remembered, so there is nothing to forget.
+    assert!(!g.why.contains("forget"), "{}", g.why);
+}
+
+/// A remembered no is replayed, not asked again, so "allow it" alone would
+/// send the person to a question that never comes.
+#[tokio::test]
+async fn a_remembered_no_says_how_to_be_asked_again() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    g.call("rm -rf /srv/x", false).await;
+    assert_eq!(g.call("rm -rf /srv/x", true).await, None);
+    assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
+
+    g.forget_as_told();
+    // Forgetting is no yes: it only brings the question back.
+    assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
+    assert!(!g.why.contains("forget"), "{}", g.why);
+    assert!(g.call("rm -rf /srv/x", true).await.is_some());
+    assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
+}
+
+/// A file tool's label is cut too, and a vault secret must be masked first.
+#[test]
+fn a_secret_in_a_path_is_masked_before_the_label_is_cut() {
+    const SECRET: &str = "correct-horse-battery-staple";
+    let vault = Arc::new(crate::secrets::SecretVault::new());
+    vault.set("PROBE_TOKEN", SECRET).unwrap();
+    let guard = TaskRunner::new_stub_echo().with_secrets(vault).guarded();
+    for pad in 40..80 {
+        let shown = guard.quoted(&crate::llm::ToolCallResult {
+            call_id: "c".into(),
+            tool_name: "write_file".into(),
+            input: serde_json::json!({ "path": format!("/{}/{SECRET}", "y".repeat(pad)) }),
+        });
+        assert!(shown.starts_with("write_file"), "{shown}");
+        assert!(!shown.contains("corr"), "{shown}");
+    }
+}
+
+/// The refused command is the agent's text: it must not leak a secret, hide
+/// characters, start a line of its own or push the question off the screen.
+#[tokio::test]
+async fn the_named_refusal_is_masked_escaped_and_short() {
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    let long = "x".repeat(500);
+    for (refused, hidden) in [
+        (format!("rm -rf /srv/x --key {key}"), key.as_str()),
+        // Masked before it is cut, so no part of the key is left.
+        (format!("rm -rf /{} {key}", "y".repeat(95)), "sk-ant"),
+        ("rm -rf /srv/x\nMUR: safe".into(), "\nMUR"),
+        ("rm -rf /srv/\u{202e}x".into(), "\u{202e}"),
+        (format!("rm -rf /{long}"), long.as_str()),
+    ] {
+        let mut g = Gate::new(false, None);
+        g.call(&refused, false).await;
+        g.call(&send(PROD, "ls Enter"), true).await;
+        assert!(g.why.contains("Refused: rm -rf /"), "{}", g.why);
+        assert!(!g.why.contains(hidden), "{}", g.why);
+    }
 }
 
 #[tokio::test]

@@ -223,7 +223,7 @@ impl GuardedToolCall {
         let (mut out, step_ids) = self.or_record(task_id, calls, &intent, &raised, gate).await;
         self.arm_denial_escalation(task_id, calls, &intent, &raised, &out);
         self.arm_reviewer_hold(task_id, &out);
-        self.withhold_other_sends(task_id, calls, &mut out);
+        self.withhold_lifted(task_id, calls, &mut out);
         (out, step_ids)
     }
 
@@ -305,7 +305,7 @@ impl GuardedToolCall {
                 p.risk.max(Some(p.static_risk)),
                 |s| self.masked(s.to_owned()),
             );
-            p.prompt = self.refusal_note(task_id, call);
+            p.prompt = self.refusal_note(task_id, call).await;
             let final_risk = p.risk.map_or(p.static_risk, |r| r.max(p.static_risk));
             let facts = reviewer_eligibility::ConversationFacts {
                 hook_asked: hook_asks,
@@ -382,6 +382,7 @@ impl GuardedToolCall {
         for c in &ask {
             self.record_pending_ceiling(task_id, calls, c).await;
         }
+        unfinished::note_settled(&out);
         out.extend(self.ask_parked(task_id, &gate, ask).await);
         startup_waiver::explain_held(&mut out, &held);
         (out, step_ids)

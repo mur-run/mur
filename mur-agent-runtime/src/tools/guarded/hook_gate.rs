@@ -20,10 +20,20 @@ use tokio_util::sync::CancellationToken;
 use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
 use crate::hooks::{Decision, HookChain, HookCtx, ToolCall};
+use crate::task_runner::denial_ledger::RefusedBy;
 
 pub(crate) const HOOK_DENY: &str = "hook_deny";
 pub(crate) const HOOK_REWRITE_UNSUPPORTED: &str = "hook_rewrite_unsupported";
 pub(crate) const HOOK_ERROR: &str = "hook_error";
+
+/// What refused the call that `d` refuses.
+pub(super) fn refused_by(d: &HitlDecision) -> RefusedBy {
+    match d.refusal_code {
+        Some(HOOK_DENY | HOOK_REWRITE_UNSUPPORTED) => RefusedBy::Rule,
+        Some(HOOK_ERROR) => RefusedBy::FailedCheck,
+        _ => RefusedBy::Approval,
+    }
+}
 
 /// The chain plus the context of the turn it gates. `ctx.turn_id` is the
 /// runner's current turn, stamped when the `GuardedToolCall` is built.

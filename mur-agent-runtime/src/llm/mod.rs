@@ -339,6 +339,19 @@ impl LlmResponse {
     pub fn truncated_by_max_tokens(&self) -> bool {
         self.stop_reason == StopReason::MaxTokens
     }
+
+    /// Give a call its own id where an earlier one has the same. Some servers
+    /// send no ids, or one twice, and the gate keeps its answers by id: a yes
+    /// to one call would also run another that was refused.
+    pub fn with_distinct_call_ids(mut self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        for call in &mut self.tool_calls {
+            if !seen.insert(call.call_id.clone()) {
+                call.call_id = format!("call_{}", uuid::Uuid::now_v7().simple());
+            }
+        }
+        self
+    }
 }
 
 /// Ceiling on a server-supplied `retry-after`. A fleet step's own deadline is

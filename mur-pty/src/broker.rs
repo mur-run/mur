@@ -22,6 +22,12 @@ use crate::socket::{is_message_socket, peer_gone};
 use crate::wire::{ErrorCode, Reply, Request};
 use crate::{DEFAULT_MAX_OPEN, MAX_MESSAGE_BYTES};
 
+/// How often an idle broker checks that a client is left. macOS does not wake
+/// a blocked receive when the last peer closes; only the next one fails. Linux
+/// does wake it, so there the broker just waits.
+#[cfg(not(target_os = "linux"))]
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Where pairs come from and how the broker tells one is still in use.
 pub trait Allocator {
     /// A returned `pts` that was handed out before means the earlier pair is
@@ -59,10 +65,16 @@ impl<A: Allocator> Broker<A> {
     /// end is gone, or one of them shut it down for writing, which applies to
     /// all of them.
     pub fn run(mut self) -> io::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        crate::socket::set_recv_timeout(self.sock.as_fd(), IDLE_CHECK)?;
         let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
         loop {
             let received = match fdpass::recv(self.sock.as_fd(), &mut buf) {
                 Ok(r) => r,
+                // `IDLE_CHECK` passed. Linux sets no timeout, so there this
+                // stays an error: retrying a non-blocking socket would spin.
+                #[cfg(not(target_os = "linux"))]
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) if is_hangup(&e) => return Ok(()),
                 Err(e) => return Err(e),
             };

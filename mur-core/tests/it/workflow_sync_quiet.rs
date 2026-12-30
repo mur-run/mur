@@ -76,6 +76,9 @@ impl Device {
             .current_dir(home)
             .env("HOME", home)
             .env("MUR_HOME", home.join(".mur"))
+            // A proxy must not come between `mur` and the mock server.
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
             .env_remove("MUR_SERVER_URL")
             .env_remove("MUR_TEAM_ID")
             .output()
@@ -132,6 +135,9 @@ async fn an_unreadable_server_version_holds_back_only_its_own_name() {
     let line = said.lines().find(|l| l.contains("Did not upload")).unwrap();
     assert!(line.ends_with(": edited"), "{line}");
     assert!(!said.contains("workflow delete"), "{said}");
+    for part in ["not written locally", "run `mur update`, then `mur sync`"] {
+        assert!(said.contains(part), "missing {part:?}: {said}");
+    }
     assert_eq!(d.uploaded().await, ["\"other\""]);
 }
 
