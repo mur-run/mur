@@ -157,4 +157,11 @@ mod tests {
         assert!(policy("text/html", &body).contains(&hash));
         assert!(!policy("text/html; charset=utf-8", &body).contains(&hash));
     }
+
+    #[test]
+    fn another_scripts_charset_is_not_the_pages() {
+        let html = "<script src=a.js charset=big5></script><script>x='中文'</script>";
+        let hash = STANDARD.encode(Sha256::digest("x='中文'"));
+        assert!(policy("text/html", html.as_bytes()).contains(&hash));
+    }
 }

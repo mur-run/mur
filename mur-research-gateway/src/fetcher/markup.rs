@@ -3,6 +3,8 @@
 //! A scan, not a parser: it knows only what decides whether something is text.
 //! Where a construct is never closed it runs to the end, as in a browser.
 
+use crate::tags::{RAW_TEXT, comment_len, element_end, starts_markup, tag_end, tag_name};
+
 /// Longest character reference looked for, `&` and `;` included.
 const MAX_REFERENCE_BYTES: usize = 32;
 
@@ -16,6 +18,8 @@ const INLINE_TAGS: [&str; 26] = [
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
     Html,
+    /// HTML in XML syntax, where `<script/>` is a whole element.
+    Xhtml,
     Xml,
 }
 
@@ -49,13 +53,10 @@ pub(super) fn read(source: &str, kind: Kind) -> Readable {
             continue;
         }
         if rest.starts_with("<!--") {
-            // `<!-->` is a whole comment, so the end may overlap the start.
-            at = rest[2..]
-                .find("-->")
-                .map_or(source.len(), |i| at + 2 + i + 3);
+            at = comment_len(rest).map_or(source.len(), |len| at + len);
             continue;
         }
-        if kind == Kind::Xml && rest.starts_with("<![cdata[") {
+        if kind != Kind::Html && rest.starts_with("<![cdata[") {
             let start = at + "<![cdata[".len();
             let end = lower[start..].find("]]>").map(|i| start + i);
             page.add(
@@ -66,8 +67,9 @@ pub(super) fn read(source: &str, kind: Kind) -> Readable {
             at = end.map_or(source.len(), |e| e + 3);
             continue;
         }
-        let start = tag_end(source, at);
+        let start = tag_end(source, at).unwrap_or(source.len());
         let name = tag_name(rest);
+        let whole_element = kind == Kind::Xhtml && source[at..start].ends_with("/>");
         at = start;
         if kind == Kind::Xml {
             text.push(' ');
@@ -76,11 +78,14 @@ pub(super) fn read(source: &str, kind: Kind) -> Readable {
         if !INLINE_TAGS.contains(&name.trim_start_matches('/')) {
             text.push(' ');
         }
+        if whole_element {
+            continue;
+        }
         match name {
             "noscript" => in_noscript = true,
             "/noscript" => in_noscript = false,
-            "script" | "style" | "title" | "textarea" => {
-                let (end, next) = element_end(source, &lower, start, name);
+            _ if RAW_TEXT.contains(&name) => {
+                let (end, next) = element_end(&lower, start, name);
                 page.has_script |= name == "script";
                 match name {
                     "title" => {
@@ -118,58 +123,6 @@ impl Readable {
     }
 }
 
-/// Whether `s` starts a tag, comment or declaration. Any other `<` is text.
-fn starts_markup(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    if bytes.next() != Some(b'<') {
-        return false;
-    }
-    match bytes.next() {
-        Some(b'!' | b'?') => true,
-        Some(b'/') => bytes.next().is_some_and(|b| b.is_ascii_alphabetic()),
-        Some(b) => b.is_ascii_alphabetic(),
-        None => false,
-    }
-}
-
-/// The name in a tag, with the leading `/` of a closing one.
-fn tag_name(tag: &str) -> &str {
-    let name = &tag[1..];
-    let ends = |(i, c): (usize, char)| c.is_whitespace() || c == '>' || (c == '/' && i > 0);
-    let end = name.char_indices().find(|&at| ends(at)).map(|(i, _)| i);
-    &name[..end.unwrap_or(name.len())]
-}
-
-/// Just past the `>` closing the tag at `tag`; one in a quoted value does not
-/// count. A quote opens a value only after `=`: `<p title=it's>` has none.
-fn tag_end(source: &str, tag: usize) -> usize {
-    let (mut quote, mut last) = (None, b' ');
-    for (i, b) in source.bytes().enumerate().skip(tag) {
-        match (quote, b) {
-            (None, b'>') => return i + 1,
-            (None, b'"' | b'\'') if last == b'=' => quote = Some(b),
-            (Some(q), _) if q == b => quote = None,
-            _ => {}
-        }
-        if !b.is_ascii_whitespace() {
-            last = b;
-        }
-    }
-    source.len()
-}
-
-/// Where the contents of the element `name` starting at `from` end, and where
-/// the document goes on after its closing tag.
-fn element_end(source: &str, lower: &str, from: usize, name: &str) -> (usize, usize) {
-    let close = format!("</{name}");
-    let ends = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'/' | b'>');
-    lower[from..]
-        .match_indices(&close)
-        .map(|(i, _)| from + i)
-        .find(|i| lower.as_bytes().get(i + close.len()).is_some_and(ends))
-        .map_or((source.len(), source.len()), |i| (i, tag_end(source, i)))
-}
-
 /// Replace character references (`&lt;`, `&#38;`) once, left to right. An `&`
 /// that starts none is kept.
 fn decode_references(text: &str) -> String {
@@ -183,7 +136,11 @@ fn decode_references(text: &str) -> String {
             .take(MAX_REFERENCE_BYTES)
             .position(|b| b == b';');
         let decoded = end.and_then(|end| {
-            let decoded = htmlescape::decode_html(&rest[..=end]).ok()?;
+            let decoded = match &rest[..=end] {
+                // In HTML since version 5; `htmlescape` knows version 4.
+                "&apos;" => "'".into(),
+                reference => htmlescape::decode_html(reference).ok()?,
+            };
             Some((decoded, end + 1))
         });
         let (piece, used) = decoded.unwrap_or_else(|| ("&".into(), 1));

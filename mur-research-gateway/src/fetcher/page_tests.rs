@@ -244,6 +244,10 @@ async fn a_comment_hides_only_itself() {
         "<!-- old <style> > <!-- -->",
         "<!-->",
         "<!-- it's -->",
+        "<!-- x --!>",
+        "<!----!>",
+        "<!--!> <b>hidden</b> -->",
+        "<!--- x --->",
     ] {
         let html = format!("<p>before</p> {comment} <p>after</p>");
         assert_eq!(html_text(&html).await, "before after", "{comment}");
@@ -261,11 +265,10 @@ async fn quotes_in_tags_follow_the_attribute() {
 
 #[tokio::test]
 async fn character_references_are_decoded_once() {
-    let html =
-        "<title>A &amp; B</title> <p>x &lt; 5 &amp;lt; &#20013;&#x6587; AT&T a&nbsp;b &zzz;</p>";
+    let html = "<title>A &amp; B</title> <p>x &lt; 5 &amp;lt; it&apos;s &#20013;&#x6587; AT&T a&nbsp;b &zzz;</p>";
     let page = page("text/html", html.as_bytes()).await;
     assert_eq!(page.title.as_deref(), Some("A & B"));
-    assert_eq!(page.text, "A & B x < 5 &lt; 中文 AT&T a b &zzz;");
+    assert_eq!(page.text, "A & B x < 5 &lt; it's 中文 AT&T a b &zzz;");
 }
 
 #[tokio::test]
@@ -377,4 +380,27 @@ async fn cells_and_blocks_are_separated_but_words_are_not_split() {
     );
     let xml = page("text/xml", b"<r><a>1</a><b>2</b></r>").await;
     assert_eq!(xml.text, "1 2");
+}
+
+#[tokio::test]
+async fn a_self_closed_element_hides_nothing_in_xhtml() {
+    let xhtml = "<html><head><title/><script src='a.js'/><style /></head>\
+                 <body><noscript/><p>one</p><script>x</script><p>two</p></body></html>";
+    let page = page("application/xhtml+xml", xhtml.as_bytes()).await;
+    assert_eq!(page.text, "one two");
+}
+
+#[tokio::test]
+async fn a_self_closed_script_stays_open_in_html() {
+    // As in a browser, which ignores the `/` there.
+    let html = "<p>one</p><script src='a.js'/>x()</script><p>two</p>";
+    assert_eq!(html_text(html).await, "one two");
+}
+
+#[tokio::test]
+async fn a_script_with_its_own_charset_does_not_garble_the_page() {
+    for charset in ["iso-8859-1", "big5"] {
+        let html = format!("<script src=a.js charset={charset}></script><p>中文內容</p>");
+        assert_eq!(html_text(&html).await, "中文內容", "{charset}");
+    }
 }

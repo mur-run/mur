@@ -201,7 +201,9 @@ fn markup_kind(media: &str, body: &[u8]) -> Option<Kind> {
         let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
         body.trim_ascii_start().starts_with(b"<")
     };
-    if media.contains("html") || (media.is_empty() && looks_like_markup()) {
+    if media == "application/xhtml+xml" {
+        Some(Kind::Xhtml)
+    } else if media.contains("html") || (media.is_empty() && looks_like_markup()) {
         Some(Kind::Html)
     } else if media.ends_with("xml") {
         Some(Kind::Xml)
@@ -233,7 +235,7 @@ fn is_garbled(text: &str) -> bool {
 /// request to turn JavaScript on, is a shell whose script never ran.
 fn no_content(page: &Readable, kind: Option<Kind>) -> Option<String> {
     let empty = "the page has no text without a browser; retry with render: true";
-    if kind != Some(Kind::Html) {
+    if matches!(kind, None | Some(Kind::Xml)) {
         return page.text.is_empty().then(|| empty.into());
     }
     if page.body_chars == 0 {
