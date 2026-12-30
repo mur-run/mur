@@ -241,7 +241,7 @@ fn replacing_what_was_read_saves_nothing_and_leaves_no_temp_file() {
     assert_eq!(replace_demo(&d, None), None);
     assert_eq!(d.local(), wf("v2"));
     let left = fs::read_dir(d.0.path().join("workflows")).unwrap().count();
-    assert_eq!(left, 2, "only demo.yaml and demo.synced");
+    assert_eq!(left, 3, "only demo.yaml and its two markers");
 }
 
 #[test]

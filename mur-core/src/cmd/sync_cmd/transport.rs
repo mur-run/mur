@@ -1,3 +1,4 @@
+use super::workflow_base::{NotPushed, base_sha256, mark_synced};
 use super::*;
 
 /// Detect the default branch name (main or master).
@@ -282,17 +283,18 @@ pub(super) fn md5_simple(s: &str) -> u64 {
 
 /// Push unsynced workflows to the cloud server.
 /// Uses `.synced` marker files in `~/.mur/workflows/` to track which have been pushed.
-/// Returns the names due for upload that `held_back` kept back.
+/// Each upload names the version it is based on, so the server can refuse one
+/// that would replace a newer version. Returns what was due but not uploaded.
 pub(super) async fn push_unsynced_workflows(
     server_url: &str,
     token: &str,
     quiet: bool,
     held_back: &super::workflow_pull::HeldBack,
-) -> Result<Vec<String>> {
+) -> Result<NotPushed> {
     let mur_dir = mur_common::home::mur_home_or_err()?;
     let workflows_dir = mur_dir.join("workflows");
     if !workflows_dir.exists() {
-        return Ok(Vec::new());
+        return Ok(NotPushed::default());
     }
 
     let device_id = crate::auth::get_device_id();
@@ -301,7 +303,7 @@ pub(super) async fn push_unsynced_workflows(
     let url = format!("{}/api/v1/workflows", server_url);
 
     let mut pushed = 0usize;
-    let mut held = Vec::new();
+    let mut not_pushed = NotPushed::default();
     for entry in std::fs::read_dir(&workflows_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -333,7 +335,7 @@ pub(super) async fn push_unsynced_workflows(
             continue;
         }
 
-        if held_back.hold(&name, &mut held) {
+        if held_back.hold(&name, &mut not_pushed.held) {
             continue;
         }
 
@@ -341,6 +343,7 @@ pub(super) async fn push_unsynced_workflows(
         let payload = serde_json::json!({
             "name": name,
             "yaml_content": content,
+            "base_sha256": base_sha256(&workflows_dir, &name),
         });
         let body = serde_json::to_string(&payload)?;
 
@@ -359,11 +362,14 @@ pub(super) async fn push_unsynced_workflows(
 
         match resp {
             Ok(r) if r.status().is_success() => {
-                // Write content hash as synced marker
-                if let Err(e) = std::fs::write(&synced_path, &content_hash) {
-                    tracing::warn!("Failed to write synced marker: {e}");
+                if let Err(e) = mark_synced(&workflows_dir, &name, &content) {
+                    tracing::warn!("Failed to write synced marker: {e:#}");
                 }
                 pushed += 1;
+            }
+            // The markers stay as they are, so the next pull sees both edits.
+            Ok(r) if r.status() == reqwest::StatusCode::CONFLICT => {
+                not_pushed.refused.push(name);
             }
             Ok(r) => {
                 if !quiet {
@@ -382,6 +388,7 @@ pub(super) async fn push_unsynced_workflows(
         eprintln!("  ☁ Pushed {} workflow(s) to cloud.", pushed);
     }
 
-    held.sort();
-    Ok(held)
+    not_pushed.held.sort();
+    not_pushed.refused.sort();
+    Ok(not_pushed)
 }

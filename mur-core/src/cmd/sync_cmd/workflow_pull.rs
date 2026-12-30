@@ -5,6 +5,7 @@
 //! one made elsewhere, so a pull never discards an edit that was not uploaded.
 
 use super::transport::md5_simple;
+use super::workflow_base::{ensure_base, mark_synced};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -212,6 +213,7 @@ pub(super) fn apply_pulled(
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
             // Last synced from here and edited since, so the edit is the fix.
             if edited_since_synced(&workflows_dir, &name, content) {
+                ensure_base(&workflows_dir, &name, content);
                 report.kept.push(name);
                 continue;
             }
@@ -266,6 +268,7 @@ fn apply_one(
         if let Some(local) = &local {
             let local_hash = content_hash(local);
             if server_hash == synced {
+                ensure_base(workflows_dir, name, content);
                 report.kept.push(name.to_string());
                 return Ok(());
             }
@@ -290,8 +293,9 @@ fn apply_one(
     // Identical content is not rewritten: a new mtime makes the index look
     // stale and every sync would reindex (#2326).
     if synced != server_hash || touched {
-        std::fs::write(&marker, &server_hash)
-            .with_context(|| format!("write {}", marker.display()))?;
+        mark_synced(workflows_dir, name, content)?;
+    } else {
+        ensure_base(workflows_dir, name, content);
     }
     Ok(())
 }

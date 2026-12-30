@@ -111,9 +111,10 @@ async fn a_failed_pull_reports_only_the_workflows_with_changes() {
     std::fs::write(workflows.join("same.yaml"), "b").unwrap();
     std::fs::write(workflows.join("same.synced"), content_hash("b")).unwrap();
     let server = MockServer::start().await;
-    let held = push_unsynced_workflows(&server.uri(), "t", true, &HeldBack::All)
+    let not_pushed = push_unsynced_workflows(&server.uri(), "t", true, &HeldBack::All)
         .await
         .unwrap();
-    assert_eq!(held, ["edited"]);
+    assert_eq!(not_pushed.held, ["edited"]);
+    assert!(not_pushed.refused.is_empty());
     assert!(server.received_requests().await.unwrap().is_empty());
 }
