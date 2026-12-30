@@ -31,9 +31,9 @@ use mur_common::hitl::pty_grant::{only_send, sends_only};
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{escalates_after_denial, pty};
 use mur_common::hitl::{APPROVAL_TTL_SECS, HASH_SHOWN, RiskTier};
+use mur_common::pty_session::card::{masked_command, masked_line};
 use mur_common::pty_session::keys::encode;
-use mur_common::pty_session::terminals::{typed_line, visible};
-use mur_common::redact::{redact_credentials, redact_secrets};
+use mur_common::pty_session::terminals::visible;
 
 use super::GuardedToolCall;
 use crate::hitl::HitlDecision;
@@ -54,6 +54,9 @@ const SEND_KEY: &str = "bash:pty-send";
 
 /// Longest refused command a question quotes, in `char`s.
 const QUOTE_MAX_CHARS: usize = 120;
+/// Ends a quote whose masked part may be code: the person must not read it as
+/// the whole command.
+const PART_HIDDEN: &str = " (part of it is hidden and may run something)";
 
 const SECS_PER_DAY: i64 = 24 * 60 * 60;
 
@@ -283,18 +286,20 @@ impl GuardedToolCall {
             }
             return visible(&decision_label(&c.tool_name, &input));
         };
-        let clean = |s: String| {
-            let named = self.masked(s);
-            let s = visible(&redact_credentials(&redact_secrets(&named)));
-            match s.char_indices().nth(QUOTE_MAX_CHARS) {
-                Some((i, _)) => format!("{}…", &s[..i]),
-                None => s,
+        let mask = |s: &str| self.masked(s.to_owned());
+        let (shown, mut end) = match only_send(cmd) {
+            Some(send) => {
+                // The name is the agent's too: it may not push out the command.
+                let name = cut(masked_command(&send.name, mask).text, QUOTE_MAX_CHARS / 2);
+                (masked_line(&send, mask), format!(" (in {name})"))
             }
+            None => (masked_command(cmd, mask), String::new()),
         };
-        match only_send(cmd) {
-            Some(send) => format!("{} (in {})", clean(typed_line(&send)), clean(send.name)),
-            None => clean(cmd.to_owned()),
+        if shown.hides_code {
+            end.push_str(PART_HIDDEN);
         }
+        let room = QUOTE_MAX_CHARS.saturating_sub(end.chars().count());
+        format!("{}{end}", cut(shown.text, room))
     }
 
     /// The tier the gate asked about for `c` — the same `approval_risk ∨
@@ -307,6 +312,15 @@ impl GuardedToolCall {
         approval_risk(&self.tools_policy, &c.tool_name, Some(&c.input))
             .max(raised.get(&c.call_id).copied())
     }
+}
+
+/// `s` in at most `max` `char`s, the `…` that marks a cut included.
+fn cut(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s;
+    }
+    let kept: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
 }
 
 fn by_person(d: &HitlDecision) -> bool {

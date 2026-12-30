@@ -50,6 +50,27 @@ pub fn typed(args: &[String], literal: bool) -> Vec<Typed> {
     out
 }
 
+/// Is `arg` typed as a key, not as text?
+pub(super) fn is_key(arg: &str, literal: bool) -> bool {
+    !literal && key(arg, false).is_some()
+}
+
+/// How many keys `text` seems to name, as an argument (`C-c`) or as shown
+/// (`[C-c]`), and how many raw control characters other than white space it
+/// has. Text that only looks like a key counts too.
+pub(super) fn mentioned(text: &str) -> usize {
+    let raw = text
+        .chars()
+        .filter(|c| c.is_control() && !c.is_whitespace())
+        .count();
+    let named = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '[' | ']'))
+        // `C-[` and `C-]` lose their last character to the split.
+        .filter(|w| is_key(w, false) || matches!(*w, "C-" | "M-"))
+        .count();
+    raw + named
+}
+
 /// Every unmodified name [`key`] knows.
 #[cfg(test)]
 pub(super) const NAMES: &[&str] = &[
@@ -170,5 +191,18 @@ mod tests {
     fn arrows_follow_application_cursor_mode() {
         assert_eq!(enc(&["Up"], false, false), b"\x1b[A");
         assert_eq!(enc(&["Up"], false, true), b"\x1bOA");
+    }
+
+    #[test]
+    fn keys_in_a_text_are_counted() {
+        for (text, n) in [
+            ("ls -la\t/x\n", 0),
+            ("a[C-c]rm", 1),
+            ("'x' C-c Up Enter", 3),
+            ("a[C-[]b", 1),
+            ("a\u{3}b", 1),
+        ] {
+            assert_eq!(mentioned(text), n, "{text:?}");
+        }
     }
 }
