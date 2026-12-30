@@ -44,7 +44,17 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 /// A full page can otherwise overflow the model's context (deep-research turns
 /// died with anthropic 400 "prompt is too long"). ~12–15k tokens/fetch; ~10
 /// fetches fit a 200k window with reasoning room. `0` disables the cap.
-pub const DEFAULT_MAX_FETCH_CHARS: usize = 50_000;
+/// Longer documents are paged with `fetch`'s `start_index`, so this is the
+/// size of one page, not a hard cut.
+pub const DEFAULT_MAX_FETCH_CHARS: usize = 20_000;
+
+/// How long one fetched document stays in the in-memory page cache, so every
+/// page of one read is cut from the same copy (see `fetcher::cache`).
+pub const DEFAULT_FETCH_CACHE_TTL_SECS: u64 = 600;
+/// Max documents held in the page cache; `0` disables caching.
+pub const DEFAULT_FETCH_CACHE_MAX_ENTRIES: usize = 32;
+/// Max total characters held in the page cache across all documents.
+pub const DEFAULT_FETCH_CACHE_MAX_CHARS: usize = 4_000_000;
 
 /// Hard floor/ceiling `search`'s effective `limit` (caller-supplied or
 /// default) is clamped to.
@@ -111,6 +121,9 @@ const ENV_FETCH_TIMEOUT_SECS: &str = "MUR_RESEARCH_TIMEOUT_SECS";
 const ENV_BROWSER_TIMEOUT_SECS: &str = "MUR_RESEARCH_BROWSER_TIMEOUT_SECS";
 const ENV_SEARCH_LIMIT: &str = "MUR_RESEARCH_SEARCH_LIMIT";
 const ENV_MAX_FETCH_CHARS: &str = "MUR_RESEARCH_MAX_FETCH_CHARS";
+const ENV_FETCH_CACHE_TTL_SECS: &str = "MUR_RESEARCH_FETCH_CACHE_TTL_SECS";
+const ENV_FETCH_CACHE_MAX_ENTRIES: &str = "MUR_RESEARCH_FETCH_CACHE_MAX_ENTRIES";
+const ENV_FETCH_CACHE_MAX_CHARS: &str = "MUR_RESEARCH_FETCH_CACHE_MAX_CHARS";
 const ENV_AGENT_BROWSER_BIN: &str = "MUR_RESEARCH_AGENT_BROWSER_BIN";
 const ENV_LIGHTPANDA_PATH: &str = "MUR_RESEARCH_LIGHTPANDA_PATH";
 const ENV_CHROME_STEALTH_ARGS: &str = "MUR_RESEARCH_CHROME_STEALTH_ARGS";
@@ -131,12 +144,33 @@ pub struct GatewayConfig {
     pub search_limit: usize,
     /// Max characters of `fetch` page text returned to the worker; `0` = no cap.
     pub max_fetch_chars: usize,
+    /// Bounds of the in-memory fetch page cache.
+    pub fetch_cache: FetchCacheCfg,
     /// Configured search-provider keys, in [`PROVIDER_PREFERENCE`] order.
     /// Empty → `search` uses the keyless DuckDuckGo tier.
     pub search_keys: Vec<(SearchProvider, String)>,
     /// Tier-1 search endpoint (DuckDuckGo-shaped HTML). See
     /// [`DEFAULT_SEARCH_ENDPOINT`].
     pub search_endpoint: String,
+}
+
+/// Resolved bounds of the in-memory fetch page cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchCacheCfg {
+    pub ttl: Duration,
+    /// `0` disables the cache: every page refetches (the digest check still applies).
+    pub max_entries: usize,
+    pub max_chars: usize,
+}
+
+impl Default for FetchCacheCfg {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(DEFAULT_FETCH_CACHE_TTL_SECS),
+            max_entries: DEFAULT_FETCH_CACHE_MAX_ENTRIES,
+            max_chars: DEFAULT_FETCH_CACHE_MAX_CHARS,
+        }
+    }
 }
 
 impl GatewayConfig {
@@ -167,6 +201,9 @@ struct GatewayConfigYaml {
     browser_timeout_secs: Option<u64>,
     search_limit: Option<usize>,
     max_fetch_chars: Option<usize>,
+    fetch_cache_ttl_secs: Option<u64>,
+    fetch_cache_max_entries: Option<usize>,
+    fetch_cache_max_chars: Option<usize>,
     agent_browser_bin: Option<String>,
     lightpanda_path: Option<String>,
     chrome_stealth_args: Option<String>,
@@ -325,6 +362,20 @@ pub fn load_from_yaml(yaml: &str, mur_home: &Path) -> GatewayConfig {
         .or(raw.max_fetch_chars)
         .unwrap_or(DEFAULT_MAX_FETCH_CHARS);
 
+    let fetch_cache = FetchCacheCfg {
+        ttl: Duration::from_secs(
+            env_u64(ENV_FETCH_CACHE_TTL_SECS)
+                .or(raw.fetch_cache_ttl_secs)
+                .unwrap_or(DEFAULT_FETCH_CACHE_TTL_SECS),
+        ),
+        max_entries: env_usize(ENV_FETCH_CACHE_MAX_ENTRIES)
+            .or(raw.fetch_cache_max_entries)
+            .unwrap_or(DEFAULT_FETCH_CACHE_MAX_ENTRIES),
+        max_chars: env_usize(ENV_FETCH_CACHE_MAX_CHARS)
+            .or(raw.fetch_cache_max_chars)
+            .unwrap_or(DEFAULT_FETCH_CACHE_MAX_CHARS),
+    };
+
     // Walk providers in preference order so `search` tries Brave first — an
     // existing install with a Brave key must never be silently moved onto a
     // different backend by this change.
@@ -383,6 +434,7 @@ pub fn load_from_yaml(yaml: &str, mur_home: &Path) -> GatewayConfig {
         },
         search_limit,
         max_fetch_chars,
+        fetch_cache,
         search_keys,
         search_endpoint,
     }

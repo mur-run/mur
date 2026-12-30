@@ -6,7 +6,7 @@ use anyhow::Context;
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use mur_common::agent::AgentProfile;
-use mur_common::model::{ModelEntry, ModelRegistry, RoleEntry};
+use mur_common::model::{ModelEntry, ModelRegistry};
 use mur_common::route::{RouteDecision, RoutePolicy, RouteTier, TaskType};
 use mur_common::secret::SecretRef;
 
@@ -68,10 +68,11 @@ pub enum ModelCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Manage model roles (reflector, curator, embedding).
+    /// Choose the model behind a feature: `media` (video and screen) or
+    /// `triage` (fleet pre-dispatch check).
     Role {
         #[command(subcommand)]
-        sub: RoleSubCmd,
+        sub: crate::cmd::model_role::RoleSubCmd,
     },
     /// Test routing decisions (dry-run — no spawn).
     Route {
@@ -151,32 +152,6 @@ pub enum ModelCmd {
         #[arg(long)]
         cheap: Option<String>,
     },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RoleSubCmd {
-    /// Assign a model to a role.
-    Set {
-        /// Role name (e.g. reflector, curator, embedding).
-        role: String,
-        /// Primary model ID from the registry.
-        model: String,
-        /// Fallback model ID.
-        #[arg(long)]
-        fallback: Option<String>,
-        /// Daily cost budget in USD.
-        #[arg(long)]
-        budget: Option<f64>,
-        /// Only use local models for sensitive data.
-        #[arg(long)]
-        privacy_local_only: bool,
-        /// Routing policy: auto, prefer-local, force-local, or
-        /// force-frontier:<model-id>.
-        #[arg(long)]
-        route_policy: Option<String>,
-    },
-    /// List configured roles.
-    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -416,7 +391,7 @@ pub async fn run(args: ModelArgs) -> anyhow::Result<()> {
             }
         }
         ModelCmd::Migrate { dry_run } => cmd_migrate(dry_run)?,
-        ModelCmd::Role { sub } => cmd_role(sub, &mut reg, &path)?,
+        ModelCmd::Role { sub } => crate::cmd::model_role::cmd_role(sub, &reg, &path).await?,
         ModelCmd::Route { sub } => cmd_route(&sub, &reg)?,
         ModelCmd::Connect {
             vendor,
@@ -564,59 +539,6 @@ fn synthesize_model_id(provider: &str, model: &str) -> String {
     format!("{provider}_{sanitized}")
 }
 
-fn cmd_role(
-    sub: RoleSubCmd,
-    reg: &mut ModelRegistry,
-    path: &std::path::Path,
-) -> anyhow::Result<()> {
-    match sub {
-        RoleSubCmd::Set {
-            role,
-            model,
-            fallback,
-            budget,
-            privacy_local_only,
-            route_policy,
-        } => {
-            let policy = route_policy
-                .as_deref()
-                .map(parse_route_policy)
-                .transpose()?;
-            let entry = RoleEntry {
-                primary: model.clone(),
-                fallback,
-                cost_budget_per_day_usd: budget,
-                privacy_local_only,
-                route_policy: policy,
-            };
-            *reg = ModelRegistry::update(path, |fresh| {
-                fresh.roles.insert(role.clone(), entry);
-                Ok(fresh.clone())
-            })?;
-            println!("Role {role} → {model}");
-            if let Some(ref p) = route_policy {
-                println!("  route policy: {p}");
-            }
-        }
-        RoleSubCmd::List => {
-            if reg.roles.is_empty() {
-                println!("(no roles configured)");
-                return Ok(());
-            }
-            println!("{:<15} {:<25} {:<25}", "ROLE", "PRIMARY", "FALLBACK");
-            for (name, entry) in &reg.roles {
-                println!(
-                    "{:<15} {:<25} {:<25}",
-                    name,
-                    entry.primary,
-                    entry.fallback.as_deref().unwrap_or("-"),
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 fn cmd_route(sub: &RouteSubCmd, reg: &ModelRegistry) -> anyhow::Result<()> {
     match sub {
         RouteSubCmd::Estimate {
@@ -728,7 +650,7 @@ fn parse_task_type(s: &str) -> anyhow::Result<TaskType> {
     }
 }
 
-fn parse_route_policy(raw: &str) -> anyhow::Result<RoutePolicy> {
+pub(crate) fn parse_route_policy(raw: &str) -> anyhow::Result<RoutePolicy> {
     match raw {
         "auto" => Ok(RoutePolicy::Auto),
         "prefer-local" | "prefer_local" => Ok(RoutePolicy::PreferLocal),

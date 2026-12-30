@@ -127,7 +127,7 @@ pub(super) async fn serve(boot: boot::Boot) -> anyhow::Result<()> {
             profile.inner.name.clone(),
             identity.clone(),
             profile.inner.identity.key_version,
-        )?),
+        )),
         profile.inner.companion.locale.clone(),
     ));
     let (runner, llm_for_companion, mcp_pool, model_switch) =

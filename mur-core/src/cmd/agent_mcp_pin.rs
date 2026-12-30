@@ -244,6 +244,7 @@ pub fn build_pinned_entry(
         installed_at: Some(chrono::Utc::now()),
         timeout_secs: None,
         network: None,
+        compress_exempt_tools: Vec::new(),
         url: None,
         auth: None,
         requires_programs: Vec::new(),

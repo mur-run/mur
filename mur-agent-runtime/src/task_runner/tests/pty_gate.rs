@@ -4,10 +4,11 @@
 use super::*;
 use crate::hitl::HitlDecision;
 use crate::hitl::intent::{IntentChecker, tests::Fixed};
-use crate::hitl::store::{DecisionStore, Settled};
+use crate::hitl::store::{ChannelDecisionStore, DecisionStore, Settled};
 use mur_common::hitl::RiskTier;
 use mur_common::hitl::pty_grant::scope;
 use mur_common::hitl::surface::CLI_SURFACE;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const PROD: &str = "prod-9f31c2ab";
@@ -17,27 +18,38 @@ const PROD_MOVED: &str = "prod-x4be07d15";
 const TWIN: &str = "prod-0a1b2c3d";
 const RM: &str = "'rm -rf /srv/x' Enter";
 
-/// Remembers each answer, as the real one does, or an allow for everything.
-/// Counts what is written.
-#[derive(Default)]
+/// The real store, or an allow for everything. Counts what is written.
 struct Store {
     allow_all: bool,
     records: AtomicU64,
-    answers: std::sync::Mutex<HashMap<String, bool>>,
+    real: ChannelDecisionStore,
+    _home: tempfile::TempDir,
+}
+
+impl Store {
+    fn new(allow_all: bool) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let identity = Arc::new(mur_common::identity::AgentIdentity::generate());
+        Self {
+            allow_all,
+            records: AtomicU64::new(0),
+            real: ChannelDecisionStore::new(home.path().into(), "qa".into(), identity, 0),
+            _home: home,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl DecisionStore for Store {
     async fn lookup(&self, h: &str) -> Option<Settled> {
-        let answer = self.answers.lock().unwrap().get(h).copied();
-        Some(match self.allow_all || answer? {
-            true => Settled::Allow,
-            false => Settled::Deny,
-        })
+        if self.allow_all {
+            return Some(Settled::Allow);
+        }
+        self.real.lookup(h).await
     }
     async fn record(&self, r: mur_common::hitl::HitlResponse) {
         self.records.fetch_add(1, Ordering::Relaxed);
-        self.answers.lock().unwrap().insert(r.action_hash, r.allow);
+        self.real.record(r).await;
     }
 }
 
@@ -48,8 +60,13 @@ const HOOKED: &str = "'make forbidden' Enter";
 const HOOK_FAILS: &str = "'make unchecked' Enter";
 
 /// A safety hook that refuses one command every time, before anyone is asked,
-/// and fails on another.
-struct HookRefuses;
+/// and fails on another. Once `deletes` is set it refuses `rm -rf` too, and
+/// once `fails_on_deletes` is set it fails on it.
+#[derive(Clone, Default)]
+struct HookRefuses {
+    deletes: Arc<AtomicBool>,
+    fails_on_deletes: Arc<AtomicBool>,
+}
 
 #[async_trait::async_trait]
 impl crate::hooks::Hook for HookRefuses {
@@ -63,10 +80,13 @@ impl crate::hooks::Hook for HookRefuses {
         _tok: &CancellationToken,
     ) -> Result<crate::hooks::Decision, crate::hooks::HookError> {
         let input = call.input.to_string();
-        if input.contains("make unchecked") {
+        let delete = input.contains("rm -rf");
+        let fails = self.fails_on_deletes.load(Ordering::Relaxed) && delete;
+        if fails || input.contains("make unchecked") {
             return Err(crate::hooks::HookError::Runtime("no ledger".into()));
         }
-        Ok(if input.contains("make forbidden") {
+        let deletes = self.deletes.load(Ordering::Relaxed) && delete;
+        Ok(if deletes || input.contains("make forbidden") {
             crate::hooks::Decision::Deny {
                 reason: "not here".into(),
             }
@@ -81,16 +101,19 @@ struct Gate {
     store: Arc<Store>,
     asked: tokio::sync::mpsc::Receiver<serde_json::Value>,
     approvals: crate::hitl::HitlApprovals,
+    /// Whether the last call that asked nobody may run.
+    ran_unasked: bool,
     /// What the last question said about why it asks.
     why: String,
 }
 
 impl Gate {
     fn new(allow_all: bool, intent: Option<&'static str>) -> Self {
-        let store = Arc::new(Store {
-            allow_all,
-            ..Default::default()
-        });
+        Self::with_hook(allow_all, intent, HookRefuses::default())
+    }
+
+    fn with_hook(allow_all: bool, intent: Option<&'static str>, hook: HookRefuses) -> Self {
+        let store = Arc::new(Store::new(allow_all));
         let approvals = empty_pending_approvals();
         let (tx, asked) = tokio::sync::mpsc::channel(16);
         let mut runner = TaskRunner::new_stub_echo()
@@ -107,7 +130,7 @@ impl Gate {
             .with_pending_approvals(approvals.clone())
             .with_notifier(tx)
             .with_hook_chain(
-                Arc::new(crate::hooks::HookChain::new(vec![Arc::new(HookRefuses)])),
+                Arc::new(crate::hooks::HookChain::new(vec![Arc::new(hook)])),
                 crate::hooks::HookCtx::for_test_with_turn_flags(Vec::new()),
                 CancellationToken::new(),
             )
@@ -123,14 +146,22 @@ impl Gate {
             store,
             asked,
             approvals,
+            ran_unasked: false,
             why: String::new(),
         }
     }
 
     /// Put `cmd` to the gate and answer the question, if there is one.
-    /// Returns the tier the person was asked about.
+    /// Returns the tier the person was asked about. `None` only says that
+    /// nobody was asked; [`Self::runs_unasked`] also says what was decided.
     async fn call(&mut self, cmd: &str, allow: bool) -> Option<String> {
         self.answered_by(cmd, allow, Some(CLI_SURFACE)).await
+    }
+
+    /// Put `cmd` to the gate, which must not ask. Returns whether it may run.
+    async fn runs_unasked(&mut self, cmd: &str) -> bool {
+        assert_eq!(self.call(cmd, true).await, None, "{cmd}");
+        self.ran_unasked
     }
 
     async fn answered_by(
@@ -145,10 +176,12 @@ impl Gate {
             input: serde_json::json!({ "command": cmd }),
         };
         let runner = self.runner.clone();
-        let gate = tokio::spawn(async move {
+        let mut gate = tokio::spawn(async move {
             let (out, _) = runner.gate_response("t", std::slice::from_ref(&call)).await;
             out.get("c").map(|d| d.allow)
         });
+        // Wait for the gate itself, not a clock: it cannot finish while a
+        // question is open, and a slow disk must not read as "did not ask".
         let answered = tokio::select! {
             Some(n) = self.asked.recv() => {
                 let why = &n["params"]["calls"][0]["prompt"];
@@ -167,12 +200,13 @@ impl Gate {
                 });
                 Some(n["params"]["risk"].as_str().unwrap_or("none").to_string())
             }
-            () = tokio::time::sleep(Duration::from_millis(300)) => None,
+            done = &mut gate => {
+                // No decision means the policy lets it run.
+                self.ran_unasked = done.unwrap().unwrap_or(true);
+                return None;
+            }
         };
-        let decided = gate.await.unwrap();
-        if answered.is_some() {
-            assert_eq!(decided, Some(allow), "{cmd}");
-        }
+        assert_eq!(gate.await.unwrap(), Some(allow), "{cmd}");
         answered
     }
 
@@ -182,10 +216,8 @@ impl Gate {
         let start = format!("`mur agent hitl {agent} forget ");
         let (_, rest) = self.why.split_once(&start).expect(&self.why);
         let (prefix, _) = rest.split_once('`').unwrap();
-        let mut answers = self.store.answers.lock().unwrap();
-        let before = answers.len();
-        answers.retain(|h, _| !h.starts_with(prefix));
-        assert_eq!(answers.len(), before - 1, "{}", self.why);
+        let gone = self.store.real.forget(Some(prefix)).expect(&self.why);
+        assert_eq!(gone.len(), 1, "{}", self.why);
     }
 
     /// Show the runtime a finished `bash` call.
@@ -212,9 +244,9 @@ async fn terminal_calls_ask_again_and_leave_no_standing_answer() {
     }
     assert_eq!(g.store.records.load(Ordering::Relaxed), 0);
     // The same store does answer an ordinary call.
-    assert_eq!(g.call("curl http://x", true).await, None);
+    assert!(g.runs_unasked("curl http://x").await);
     // A terminal on this machine still opens without a question.
-    assert_eq!(g.call("mur pty start d -- bash", true).await, None);
+    assert!(g.runs_unasked("mur pty start d -- bash").await);
 }
 
 #[tokio::test]
@@ -314,7 +346,7 @@ async fn a_no_holds_until_that_input_is_allowed_in_that_terminal() {
     let ls = send(PROD, "ls Enter");
     g.call(&send(PROD, "'make deploy' Enter"), false).await;
 
-    assert_eq!(g.call("python3 x.py", true).await, None);
+    assert!(g.runs_unasked("python3 x.py").await);
     // A yes to it elsewhere, to half of it at a time or to something else ends
     // nothing.
     let elsewhere = send(TWIN, "'make deploy' Enter");
@@ -331,7 +363,7 @@ async fn a_no_holds_until_that_input_is_allowed_in_that_terminal() {
     g.call(&send(PROD, RM), false).await;
     g.call(&ls, false).await;
     g.call(&send(PROD, RM), true).await;
-    assert_eq!(g.call("python3 x.py", true).await, None);
+    assert!(g.runs_unasked("python3 x.py").await);
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
 }
 
@@ -363,7 +395,7 @@ async fn an_input_nobody_answered_counts_as_refused() {
 async fn a_hook_refusal_counts_and_says_how_it_ends() {
     let mut g = Gate::new(false, None);
     let ls = send(PROD, "ls Enter");
-    assert_eq!(g.call(&send(PROD, HOOKED), true).await, None);
+    assert!(!g.runs_unasked(&send(PROD, HOOKED)).await);
     for _ in 0..2 {
         assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
         assert!(g.why.contains("A safety rule stopped"), "{}", g.why);
@@ -375,7 +407,7 @@ async fn a_hook_refusal_counts_and_says_how_it_ends() {
 #[tokio::test]
 async fn a_failed_safety_check_is_not_called_a_rule() {
     let mut g = Gate::new(false, None);
-    assert_eq!(g.call(&send(PROD, HOOK_FAILS), true).await, None);
+    assert!(!g.runs_unasked(&send(PROD, HOOK_FAILS)).await);
     let ls = g.call(&send(PROD, "ls Enter"), true).await;
     assert_eq!(ls.as_deref(), Some("destructive"));
     assert!(
@@ -417,7 +449,7 @@ async fn a_remembered_no_says_how_to_be_asked_again() {
     let mut g = Gate::new(false, None);
     let ls = send(PROD, "ls Enter");
     g.call("rm -rf /srv/x", false).await;
-    assert_eq!(g.call("rm -rf /srv/x", true).await, None);
+    assert!(!g.runs_unasked("rm -rf /srv/x").await);
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
 
     g.forget_as_told();
@@ -426,6 +458,47 @@ async fn a_remembered_no_says_how_to_be_asked_again() {
     assert!(!g.why.contains("forget"), "{}", g.why);
     assert!(g.call("rm -rf /srv/x", true).await.is_some());
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("network-egress"));
+}
+
+/// What a rule or a failed check says must not hide the no that outlives it.
+#[tokio::test]
+async fn a_hook_refusal_does_not_hide_a_remembered_no() {
+    let hook = HookRefuses::default();
+    for (refuses, says) in [
+        (&hook.deletes, "A safety rule stopped"),
+        (&hook.fails_on_deletes, "could not run its safety check"),
+    ] {
+        let mut g = Gate::with_hook(false, None, hook.clone());
+        let ls = send(PROD, "ls Enter");
+        g.call("rm -rf /srv/x", false).await;
+        refuses.store(true, Ordering::Relaxed);
+        assert!(!g.runs_unasked("rm -rf /srv/x").await);
+        g.call(&ls, true).await;
+        assert!(g.why.contains(says), "{}", g.why);
+        assert!(g.why.contains("for 7 days"), "{}", g.why);
+
+        g.forget_as_told();
+        refuses.store(false, Ordering::Relaxed);
+        assert!(g.call("rm -rf /srv/x", true).await.is_some());
+        let tier = g.call(&ls, true).await;
+        assert_eq!(tier.as_deref(), Some("network-egress"), "{says}");
+    }
+}
+
+/// A one-shot turn asks whatever is remembered, so there is nothing to forget.
+#[tokio::test]
+async fn a_one_shot_turn_does_not_say_to_forget() {
+    let mut g = Gate::new(false, None);
+    let ls = send(PROD, "ls Enter");
+    g.call("rm -rf /srv/x", false).await;
+    g.call(&ls, true).await;
+    assert!(g.why.contains("forget"), "{}", g.why);
+
+    g.runner.mark_one_shot_approvals("t").await;
+    g.call(&ls, true).await;
+    assert!(g.why.contains("was not allowed"), "{}", g.why);
+    assert!(!g.why.contains("forget"), "{}", g.why);
+    assert!(g.call("rm -rf /srv/x", true).await.is_some());
 }
 
 /// A file tool's label is cut too, and a vault secret must be masked first.
@@ -478,7 +551,7 @@ async fn no_hitl_does_not_type_into_a_terminal_after_a_no() {
         .attach_startup_waiver(super::startup_waiver::waiver());
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
     g.call(&deploy, true).await;
-    assert_eq!(g.call(&ls, true).await, None);
+    assert!(g.runs_unasked(&ls).await);
 }
 
 #[tokio::test]

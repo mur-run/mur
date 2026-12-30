@@ -23,6 +23,7 @@ use chrono::Utc;
 use lock::{AcquireError, LockState, acquire_singleton, lock_path, write_lock};
 use mur_core::inject::event::{EventKind, NormalizedEvent};
 use mur_core::inject::index::{format_l0, load as load_capability_index};
+use mur_daemon::supervise;
 use std::time::Instant;
 
 const L0_BUDGET_CHARS: usize = 2400;
@@ -109,6 +110,25 @@ async fn exit_on_signal(stop: tokio::sync::watch::Sender<bool>, task: tokio::tas
     // singleton lock is an flock the OS drops with the process, and the
     // reindex task has already released its index locks above.
     std::process::exit(0);
+}
+
+/// How often the periodic ticks run.
+const TICK_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Call `tick` every [`TICK_PERIOD`], first one period from now, restarting the loop if it dies.
+fn spawn_tick(name: &'static str, mur_home: &std::path::Path, tick: fn(&std::path::Path)) {
+    let mur_home = mur_home.to_path_buf();
+    supervise::spawn(name, move || {
+        let mur_home = mur_home.clone();
+        async move {
+            let mut interval = tokio::time::interval(TICK_PERIOD);
+            interval.tick().await; // skip first immediate fire
+            loop {
+                interval.tick().await;
+                tick(&mur_home);
+            }
+        }
+    });
 }
 
 /// git runs this same binary as `GIT_ASKPASS` for a broker push (https design §5). That
@@ -226,13 +246,16 @@ async fn daemon_main() -> Result<()> {
         // can't be revived by rolling the wall clock back.
         {
             let home = mur_dir.clone();
-            tokio::spawn(async move {
-                let mut iv = tokio::time::interval(std::time::Duration::from_secs(
-                    mur_core::mobile::PAIR_WINDOW_SWEEP_SECS,
-                ));
-                loop {
-                    iv.tick().await;
-                    mur_core::mobile::sweep_expired_pair_window(&home);
+            supervise::spawn("pair-window-sweep", move || {
+                let home = home.clone();
+                async move {
+                    let mut iv = tokio::time::interval(std::time::Duration::from_secs(
+                        mur_core::mobile::PAIR_WINDOW_SWEEP_SECS,
+                    ));
+                    loop {
+                        iv.tick().await;
+                        mur_core::mobile::sweep_expired_pair_window(&home);
+                    }
                 }
             });
         }
@@ -254,35 +277,33 @@ async fn daemon_main() -> Result<()> {
     let lock_file_hb = lock_file.clone();
     let pid = state.pid;
     let started_hb = state.started_at;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            let new_state = LockState {
-                pid,
-                started_at: started_hb,
-                heartbeat_at: Utc::now(),
-            };
-            let _ = write_lock(&lock_file_hb, &new_state);
+    supervise::spawn("lock-heartbeat", move || {
+        let lock_file = lock_file_hb.clone();
+        async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
+            loop {
+                interval.tick().await;
+                let new_state = LockState {
+                    pid,
+                    started_at: started_hb,
+                    heartbeat_at: Utc::now(),
+                };
+                let _ = write_lock(&lock_file, &new_state);
+            }
         }
     });
 
-    // Action pipeline tick: every 30 seconds
-    let mur_home_tick = mur_dir.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(30));
-        tick.tick().await; // skip first immediate fire
-        loop {
-            tick.tick().await;
-            if let Err(e) = action_tick::scan_all_agents(&mur_home_tick) {
-                tracing::error!(error = %e, "action_tick failed");
-            }
-            // Phase 2b: auto-run any fleets whose interval trigger is due.
-            fleet_tick::tick(&mur_home_tick);
-            // Daily auto-upgrade of origin-stamped (registry-installed) skills.
-            skill_upgrade_tick::tick(&mur_home_tick);
+    // One task each, so a panic in one cannot stop the others: a trash warning that could not
+    // be logged used to end fleet autorun with it (#3282).
+    spawn_tick("action-tick", &mur_dir, |home| {
+        if let Err(e) = action_tick::scan_all_agents(home) {
+            tracing::error!(error = %e, "action_tick failed");
         }
     });
+    // Phase 2b: auto-run any fleets whose interval trigger is due.
+    spawn_tick("fleet-tick", &mur_dir, fleet_tick::tick);
+    // Daily auto-upgrade of origin-stamped (registry-installed) skills.
+    spawn_tick("skill-upgrade-tick", &mur_dir, skill_upgrade_tick::tick);
 
     // Event loop: poll queue every second; track idle for sleep cycle.
     let mut poll = tokio::time::interval(tokio::time::Duration::from_secs(1));

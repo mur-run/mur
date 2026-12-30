@@ -30,7 +30,7 @@ use mur_common::hitl::label::decision_label;
 use mur_common::hitl::pty_grant::{only_send, sends_only};
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{escalates_after_denial, pty};
-use mur_common::hitl::{HASH_SHOWN, RiskTier};
+use mur_common::hitl::{APPROVAL_TTL_SECS, HASH_SHOWN, RiskTier};
 use mur_common::pty_session::keys::encode;
 use mur_common::pty_session::terminals::visible;
 use mur_common::redact::{redact_credentials, redact_secrets};
@@ -54,6 +54,8 @@ const SEND_KEY: &str = "bash:pty-send";
 
 /// Longest refused command a question quotes, in `char`s.
 const QUOTE_MAX_CHARS: usize = 120;
+
+const SECS_PER_DAY: i64 = 24 * 60 * 60;
 
 /// Marks a call that nobody refused but that is not run either.
 const WITHHELD: &str = "sent_with_refused_call";
@@ -217,40 +219,45 @@ impl GuardedToolCall {
             RefusedBy::Rule => (
                 "A safety rule stopped an earlier request",
                 "you start a new conversation, or the rule lets that request through and you \
-                 allow it"
-                    .to_owned(),
+                 allow it",
             ),
             RefusedBy::FailedCheck => (
                 "MUR could not run its safety check on an earlier request",
                 "you start a new conversation, or the check works again and you allow that \
-                 request"
-                    .to_owned(),
+                 request",
             ),
             RefusedBy::Approval => (
                 "An earlier request was not allowed",
-                match self.forget_command(shown).await {
-                    Some(forget) => format!(
-                        "you start a new conversation, or run `{forget}` and then allow that \
-                         request. MUR remembers your no and will not ask about it again before that"
-                    ),
-                    None => "you allow that request or start a new conversation".to_owned(),
-                },
+                "you allow that request or start a new conversation",
             ),
+        };
+        // Whoever refused it last, an earlier no may be remembered as well.
+        let remembered = match self.forget_command(task_id, shown).await {
+            Some(forget) => format!(
+                " MUR remembers your no to that request for {} days and does not ask about it \
+                 in that time, unless you run `{forget}`.",
+                APPROVAL_TTL_SECS / SECS_PER_DAY
+            ),
+            None => String::new(),
         };
         let count = match open.len() {
             1 => String::new(),
             n => format!(" This is 1 of {n} such requests; each one counts."),
         };
         Some(format!(
-            "{why}, so MUR asks before typing anything into a terminal until {end}.{count} \
+            "{why}, so MUR asks before typing anything into a terminal until {end}.{remembered}{count} \
              Refused: {}",
             shown.what
         ))
     }
 
     /// What makes MUR ask about `r` again, when the decision store would
-    /// answer it with the person's earlier no.
-    async fn forget_command(&self, r: &Refusal) -> Option<String> {
+    /// answer it with the person's earlier no. A one-shot turn takes no
+    /// answer from the store, so there it asks anyway.
+    async fn forget_command(&self, task_id: &str, r: &Refusal) -> Option<String> {
+        if self.one_shot_approvals.lock().await.contains(task_id) {
+            return None;
+        }
         let store = self.decision_store.as_ref()?;
         if store.lookup(&r.key).await != Some(Settled::Deny) {
             return None;

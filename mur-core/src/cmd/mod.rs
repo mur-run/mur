@@ -69,6 +69,7 @@ pub(crate) mod misc;
 pub mod model;
 pub mod model_connect;
 pub mod model_doctor;
+pub mod model_role;
 pub mod model_smart;
 pub mod monitor;
 pub(crate) mod murmurd;

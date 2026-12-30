@@ -1,4 +1,5 @@
 use super::*;
+use crate::llm::local_media::LocalMediaError;
 use crate::watch::World;
 
 /// Co-watching that is ready, or not for the given reason.
@@ -9,16 +10,19 @@ impl World for Ready {
     async fn check(&self) -> Result<(), String> {
         self.0.clone()
     }
+    async fn load(&self) -> Result<(), LocalMediaError> {
+        Ok(())
+    }
     async fn frame(&self) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
-    async fn describe(&self, _: Vec<u8>, _: &str) -> Result<String, String> {
-        Err("unused".into())
+    async fn describe(&self, _: Vec<u8>, _: &str) -> Result<String, LocalMediaError> {
+        Err(LocalMediaError::NotSet)
     }
     async fn busy(&self, _: &str) -> bool {
         false
     }
-    async fn say(&self, _: &str, _: &str) -> Result<(), String> {
+    async fn say(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
 }

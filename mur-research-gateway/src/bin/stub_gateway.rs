@@ -14,6 +14,9 @@
 //! exposed from a lib target): the whole point of a stub is that it MUST
 //! NOT be able to reach the network even by accident.
 
+use mur_common::research_gateway::{
+    RESEARCH_GATEWAY_FETCH_TOOL as FETCH_TOOL, RESEARCH_GATEWAY_SEARCH_TOOL as SEARCH_TOOL,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
@@ -81,7 +84,7 @@ const STUB_HIT_2_URL: &str = "https://stub.mur.test/deep-research-fixture-2";
 fn tools_list() -> Value {
     serde_json::json!([
         {
-            "name": "search",
+            "name": SEARCH_TOOL,
             "description": "Web search. Returns [{title,url,snippet}]. Read-only.",
             "inputSchema": {
                 "type": "object",
@@ -93,14 +96,16 @@ fn tools_list() -> Value {
             }
         },
         {
-            "name": "fetch",
+            "name": FETCH_TOOL,
             "description": "Fixture: fixed corpus, no network, no guard.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "render": {"type": "boolean"},
-                    "chrome": {"type": "boolean"}
+                    "chrome": {"type": "boolean"},
+                    "start_index": {"type": "integer", "minimum": 0},
+                    "expect_digest": {"type": "string"}
                 },
                 "required": ["url"]
             }
@@ -128,15 +133,26 @@ fn search_hits() -> Value {
 /// always returns the same known fact + citable URL regardless of what was
 /// asked for. Good enough to prove the wiring; NOT a substitute for testing
 /// against real, varied content (that's Task 11's job).
-fn fetch_result(url: &str) -> Value {
+///
+/// Honours `start_index` the way the real gateway pages (by character), so a
+/// worker that pages against the stub sees the same shape. The corpus is one
+/// page, so there is never a `next_start_index`.
+fn fetch_result(url: &str, start_index: usize) -> Value {
+    let text: String = STUB_FACT_TEXT.chars().skip(start_index).collect();
     serde_json::json!({
         "url": url,
         "status": 200,
         "title": "MUR Deep Research Fixture",
-        "text": STUB_FACT_TEXT,
-        "tier": 1
+        "text": text,
+        "tier": 1,
+        "start_index": start_index,
+        "total_chars": STUB_FACT_TEXT.chars().count(),
+        "content_digest": STUB_DIGEST
     })
 }
+
+/// Fixed digest of the fixed corpus: it never changes, so never mismatches.
+const STUB_DIGEST: &str = "5747554253747542";
 
 /// Handle one JSON-RPC request against the fixed corpus. Pure — no I/O — so
 /// it is directly unit-testable without spawning the process.
@@ -184,14 +200,20 @@ fn handle_tool_call(id: Option<Value>, params: Option<Value>) -> Response {
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     match name {
-        "search" => {
+        SEARCH_TOOL => {
             if args.get("query").and_then(|v| v.as_str()).is_none() {
                 return Response::error(id, -32602, "search requires 'query'".to_string());
             }
             Response::success(id, search_hits())
         }
-        "fetch" => match args.get("url").and_then(|v| v.as_str()) {
-            Some(url) => Response::success(id, fetch_result(url)),
+        FETCH_TOOL => match args.get("url").and_then(|v| v.as_str()) {
+            Some(url) => {
+                let start = args
+                    .get("start_index")
+                    .and_then(|v| v.as_u64())
+                    .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+                Response::success(id, fetch_result(url, start))
+            }
             None => Response::error(id, -32602, "fetch requires 'url'".to_string()),
         },
         other => Response::error(id, -32602, format!("Unknown tool: {other}")),
@@ -316,6 +338,20 @@ mod tests {
             text.contains("audited proxy process"),
             "fetch text must contain the known fixture fact, got: {text}"
         );
+    }
+
+    #[test]
+    fn fetch_honours_start_index() {
+        let resp = handle(&req(
+            "tools/call",
+            Some(
+                serde_json::json!({"name": "fetch", "arguments": {"url": STUB_FACT_URL, "start_index": 6}}),
+            ),
+        ));
+        let v = resp.result.unwrap();
+        assert_eq!(v["text"], serde_json::json!(&STUB_FACT_TEXT[6..]));
+        assert_eq!(v["total_chars"], STUB_FACT_TEXT.chars().count());
+        assert!(v.get("next_start_index").is_none());
     }
 
     #[test]

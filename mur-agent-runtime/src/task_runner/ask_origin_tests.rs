@@ -168,3 +168,21 @@ fn runtime_defines_no_ask_origin() {
     );
     assert!(hits.is_empty(), "AskOrigin redefined in: {hits:?}");
 }
+
+/// Native `mur_retrieve` reads back this agent's own offloads: no rule means
+/// allow (both gates agree), an explicit deny still wins.
+#[test]
+fn mur_retrieve_defaults_to_allow_and_deny_wins() {
+    use crate::task_runner::effective_tool_policy;
+    let o = ask_origin(&[], "mur_retrieve", None, None, false);
+    assert!(!o.default && !o.explicit, "{o:?}");
+    assert_eq!(
+        effective_tool_policy(&[], "mur_retrieve"),
+        ToolPolicy::Allow
+    );
+    let deny = vec![rule("mur_retrieve", ToolPolicy::Deny, None)];
+    assert_eq!(
+        effective_tool_policy(&deny, "mur_retrieve"),
+        ToolPolicy::Deny
+    );
+}

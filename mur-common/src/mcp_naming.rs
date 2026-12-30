@@ -37,9 +37,35 @@ pub fn tool_pattern(server: &str) -> String {
     format!("mcp__{}__*", sanitize_server(server))
 }
 
+/// True when `wire` is the wire name of `tool` on the server named
+/// `entry_name` (unsanitised, as it appears in the profile).
+///
+/// Exact match only: a bare `fetch` or another server's `fetch` never matches,
+/// so an exemption declared on one server cannot leak to another.
+pub fn is_wire_name_of(entry_name: &str, tool: &str, wire: &str) -> bool {
+    wire == wire_name(&sanitize_server(entry_name), tool)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_name_of_matches_exactly() {
+        assert!(is_wire_name_of("research", "fetch", "mcp__research__fetch"));
+        assert!(is_wire_name_of(
+            "my/server",
+            "fetch",
+            "mcp__my_server__fetch"
+        ));
+        assert!(!is_wire_name_of("research", "fetch", "mcp__other__fetch"));
+        assert!(!is_wire_name_of("research", "fetch", "fetch"));
+        assert!(!is_wire_name_of(
+            "research",
+            "fetch",
+            "mcp__research__fetch_all"
+        ));
+    }
 
     #[test]
     fn sanitize_normal() {

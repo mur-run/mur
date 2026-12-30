@@ -28,51 +28,53 @@ use mur_track::fleet_dispatch_request::{
 };
 
 pub fn spawn(mur_dir: PathBuf) {
-    tokio::spawn(async move {
-        let dir = mur_dir.join(FLEET_DISPATCH_REQUEST_DIR);
-        // The last pass that could read the config and so swept (#2547).
-        let mut last_sweep_ok_at = None;
-        let mut warned_poll: Option<String> = None;
-        loop {
-            // Re-read every pass: the allowlist is the user's to change at
-            // any time, and a revoked fleet must stop launching immediately.
-            let cfg = Config::try_load(&mur_dir.join("config.yaml"));
-            let dispatch_cfg = cfg
-                .as_ref()
-                .map(|c| c.fleet_dispatch.clone())
-                .unwrap_or_default();
-            let warning = dispatch_cfg.poll_secs_warning();
-            if warning.is_some() && warning != warned_poll {
-                tracing::warn!("fleet-dispatch: {}", warning.as_deref().unwrap_or_default());
-            }
-            warned_poll = warning;
-            let now = chrono::Utc::now();
-            if cfg.is_ok() {
-                last_sweep_ok_at = Some(now);
-            }
-            // Beat BEFORE sweeping, and on EVERY pass: an agent checks this
-            // to know a request will be served, a sweep that errors is still
-            // a live sweeper, and an unreadable config must read as "up, not
-            // serving" rather than "down".
-            if let Err(e) = write_heartbeat(&mur_dir, now, last_sweep_ok_at) {
-                tracing::warn!(error = %e, "fleet-dispatch: heartbeat write failed");
-            }
-            match &cfg {
-                Ok(cfg) => {
-                    if let Err(e) = sweep(&mur_dir, &dir, cfg, &mur_bin()) {
-                        tracing::warn!(error = %e, "fleet-dispatch sweep failed");
-                    }
-                }
-                // Unreadable config = no allowlist = nothing may launch. The
-                // requests stay queued and expire on their freshness window.
-                Err(e) => {
-                    tracing::warn!(error = %e, "fleet-dispatch: config unreadable; not sweeping")
-                }
-            }
-            let period = dispatch_cfg.effective_poll_secs();
-            tokio::time::sleep(std::time::Duration::from_secs(period)).await;
+    crate::supervise::spawn("fleet-dispatch", move || run(mur_dir.clone()));
+}
+
+async fn run(mur_dir: PathBuf) {
+    let dir = mur_dir.join(FLEET_DISPATCH_REQUEST_DIR);
+    // The last pass that could read the config and so swept (#2547).
+    let mut last_sweep_ok_at = None;
+    let mut warned_poll: Option<String> = None;
+    loop {
+        // Re-read every pass: the allowlist is the user's to change at
+        // any time, and a revoked fleet must stop launching immediately.
+        let cfg = Config::try_load(&mur_dir.join("config.yaml"));
+        let dispatch_cfg = cfg
+            .as_ref()
+            .map(|c| c.fleet_dispatch.clone())
+            .unwrap_or_default();
+        let warning = dispatch_cfg.poll_secs_warning();
+        if warning.is_some() && warning != warned_poll {
+            tracing::warn!("fleet-dispatch: {}", warning.as_deref().unwrap_or_default());
         }
-    });
+        warned_poll = warning;
+        let now = chrono::Utc::now();
+        if cfg.is_ok() {
+            last_sweep_ok_at = Some(now);
+        }
+        // Beat BEFORE sweeping, and on EVERY pass: an agent checks this
+        // to know a request will be served, a sweep that errors is still
+        // a live sweeper, and an unreadable config must read as "up, not
+        // serving" rather than "down".
+        if let Err(e) = write_heartbeat(&mur_dir, now, last_sweep_ok_at) {
+            tracing::warn!(error = %e, "fleet-dispatch: heartbeat write failed");
+        }
+        match &cfg {
+            Ok(cfg) => {
+                if let Err(e) = sweep(&mur_dir, &dir, cfg, &mur_bin()) {
+                    tracing::warn!(error = %e, "fleet-dispatch sweep failed");
+                }
+            }
+            // Unreadable config = no allowlist = nothing may launch. The
+            // requests stay queued and expire on their freshness window.
+            Err(e) => {
+                tracing::warn!(error = %e, "fleet-dispatch: config unreadable; not sweeping")
+            }
+        }
+        let period = dispatch_cfg.effective_poll_secs();
+        tokio::time::sleep(std::time::Duration::from_secs(period)).await;
+    }
 }
 
 /// Stamp the agent-readable heartbeat ([`mur_common::paths::daemon_heartbeat_path`]).
@@ -122,28 +124,13 @@ fn valid_agent_name(name: &str) -> bool {
 
 /// One pass over the request inbox. `pub` for the #2139 end-to-end test.
 pub fn sweep(mur_dir: &Path, dir: &Path, cfg: &Config, mur_bin: &Path) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
     // One progress slot per fleet: two requests for the same fleet in one
     // pass would both see it idle, because the first child has not yet
     // written its progress file.
     let mut launched: HashSet<String> = HashSet::new();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
-        .collect();
-    paths.sort();
-    for path in paths {
-        // Single-shot either way: a rejected request must not be retried
-        // forever, and a launched one is done.
-        let verdict = process_one(mur_dir, &path, cfg, mur_bin, &mut launched);
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = verdict {
-            tracing::warn!(request = %path.display(), error = %format!("{e:#}"), "fleet dispatch request rejected");
-        }
-    }
-    Ok(())
+    crate::request_inbox::drain(dir, "fleet dispatch", |path| {
+        process_one(mur_dir, path, cfg, mur_bin, &mut launched)
+    })
 }
 
 fn process_one(
