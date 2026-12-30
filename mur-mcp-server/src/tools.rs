@@ -460,6 +460,9 @@ async fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                     .unwrap_or(false),
             );
 
+            let deadline = mur_common::config::batch_deadline_arg(arguments.get("deadline"))
+                .map_err(|e| format!("'deadline': {e}"))?;
+
             let home = resolve_mur_home().map_err(|e| format!("parallel_jobs failed: {e}"))?;
             let jobs = mur_core::executor::jobs::resolve_jobs(&home, &jobs_in, default_agent)
                 .map_err(|e| format!("parallel_jobs: {e}"))?;
@@ -467,12 +470,16 @@ async fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value, String> {
             // the handle is the reply and mur_job_status is the progress.
             // Dropping the JoinHandle detaches the task; it runs on this
             // server's runtime for as long as the server lives.
-            let d = mur_core::executor::jobs::dispatch_parallel_jobs(
+            let d = mur_core::executor::jobs::dispatch_parallel_jobs_as(
                 &home,
                 &jobs,
                 Some(max_concurrency),
                 yes,
                 &cwd,
+                mur_core::executor::jobs::DispatchAs {
+                    deadline,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| format!("parallel_jobs failed: {e}"))?;
@@ -520,12 +527,13 @@ async fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value, String> {
                 status.run.started_at.to_rfc3339(),
                 status.run.steps.len()
             );
-            // Why a step failed is the point of polling a failed run; a
+            // Why a step failed (or was halted) is the point of polling; a
             // rejected daemon dispatch (#2116) carries its reason here.
             for step in status.run.steps.iter().filter(|s| s.error.is_some()) {
                 output.push_str(&format!(
-                    "\nstep {} failed: {}",
+                    "\nstep {} {}: {}",
                     step.id,
+                    mur_core::cmd::job::state_label(step.state),
                     step.error.as_deref().unwrap_or_default().replace('\n', " ")
                 ));
             }

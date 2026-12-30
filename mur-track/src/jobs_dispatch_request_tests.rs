@@ -11,6 +11,7 @@ fn dispatch() -> JobsDispatch {
         // Absolute on every platform: `/work` is not on Windows.
         cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
         cwd_inferred: false,
+        deadline_secs: None,
         run_id: format!("run-{}", uuid::Uuid::now_v7()),
         channel_id: uuid::Uuid::now_v7().to_string(),
     }
@@ -28,7 +29,7 @@ fn every_field_is_covered_by_the_signature() {
     let id = AgentIdentity::generate();
     let pk = id.verifying_key_bytes();
     let base = JobsDispatchRequest::create(dispatch(), &id, 0, Utc::now());
-    let tamper: [fn(&mut JobsDispatchRequest); 10] = [
+    let tamper: [fn(&mut JobsDispatchRequest); 11] = [
         |r| r.dispatch.requested_by = "mur".into(),
         |r| r.dispatch.jobs[0].agent = "root".into(),
         |r| r.dispatch.jobs[0].description = "rm -rf".into(),
@@ -36,6 +37,7 @@ fn every_field_is_covered_by_the_signature() {
         |r| r.dispatch.max_concurrency = 32,
         |r| r.dispatch.cwd = Some("/elsewhere".into()),
         |r| r.dispatch.cwd_inferred = true,
+        |r| r.dispatch.deadline_secs = Some(60),
         |r| r.dispatch.run_id = "run-other".into(),
         |r| r.dispatch.channel_id = uuid::Uuid::now_v7().to_string(),
         |r| r.key_version = 7,
@@ -87,7 +89,7 @@ fn yaml_roundtrip_preserves_signature() {
 #[test]
 fn shape_rejects_what_would_become_a_bad_path_or_count() {
     assert!(dispatch().check_shape().is_ok());
-    let bad: [fn(&mut JobsDispatch); 9] = [
+    let bad: [fn(&mut JobsDispatch); 10] = [
         |d| d.requested_by = "../mur".into(),
         |d| d.run_id = "run-../x".into(),
         |d| d.run_id = "fleet-x-1".into(),
@@ -96,6 +98,7 @@ fn shape_rejects_what_would_become_a_bad_path_or_count() {
         |d| d.jobs[0].agent = "a/b".into(),
         |d| d.jobs[0].description = "  ".into(),
         |d| d.max_concurrency = 0,
+        |d| d.deadline_secs = Some(0),
         |d| d.cwd = Some("relative/dir".into()),
     ];
     for b in bad {
@@ -106,4 +109,26 @@ fn shape_rejects_what_would_become_a_bad_path_or_count() {
     let mut many = dispatch();
     many.jobs = vec![many.jobs[0].clone(); MAX_JOBS + 1];
     assert!(many.check_shape().is_err());
+}
+
+/// #3313: a daemon older than `deadline_secs` drops the field on read, so the
+/// signature no longer matches and it refuses, rather than running the batch
+/// without its limit. A request without a deadline never mentions the field.
+#[test]
+fn a_daemon_older_than_the_deadline_refuses_it_and_serves_the_rest() {
+    let id = AgentIdentity::generate();
+    let as_read_by_an_older_daemon = |d: JobsDispatch| {
+        let req = JobsDispatchRequest::create(d, &id, 0, Utc::now());
+        let mut seen: serde_yaml_ng::Mapping =
+            serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&req).unwrap()).unwrap();
+        seen.remove("deadline_secs");
+        serde_yaml_ng::from_value::<JobsDispatchRequest>(seen.into()).unwrap()
+    };
+    let pk = id.verifying_key_bytes();
+    let limited = JobsDispatch {
+        deadline_secs: Some(1800),
+        ..dispatch()
+    };
+    assert!(!as_read_by_an_older_daemon(limited).verify(&pk));
+    assert!(as_read_by_an_older_daemon(dispatch()).verify(&pk));
 }
