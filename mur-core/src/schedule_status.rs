@@ -435,11 +435,16 @@ fn collect_fleets(home: &Path, out: &mut Vec<ScheduleItem>, warnings: &mut Vec<S
                 continue;
             }
         };
+        let refusal = crate::cmd::fleet::done_policy::autorun_refusal(&fleet);
         let Some(loop_cfg) = fleet.loop_cfg else {
             continue;
         };
         let stopped = entry.path().join(".stopped").exists();
-        let (next_fires, next_note) = fleet_next(&entry.path(), &loop_cfg.trigger);
+        // A time here would promise a run the daemon is not going to start.
+        let (next_fires, next_note) = match refusal {
+            Some(why) => (Vec::new(), Some(format!("will not auto-run — {why}"))),
+            None => fleet_next(&entry.path(), &loop_cfg.trigger),
+        };
         let description = describe_trigger(&loop_cfg.trigger);
         out.push(ScheduleItem::Fleet {
             owner: fleet.name,

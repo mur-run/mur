@@ -102,6 +102,11 @@ fn validate_loop_fields(
 /// per-field defaults, if the fleet has no `loop_cfg` yet) is preserved. This
 /// merge semantics matters: a partial update (e.g. "just bump the budget")
 /// must never silently reset the trigger/deadline/done_when someone already set.
+///
+/// A `cron:` or `interval:` trigger needs a `done_when` the loop can check
+/// (#3312). That is a rule about two fields, so it is judged on the merged
+/// block, and only when this call sets one of them: an older fleet that
+/// already breaks it still takes an unrelated update.
 #[allow(clippy::too_many_arguments)] // one optional per `set-loop` flag
 pub fn cmd_fleet_set_loop(
     mur_home: &Path,
@@ -130,6 +135,7 @@ pub fn cmd_fleet_set_loop(
         done_when.as_deref(),
     )?;
 
+    let sets_schedule = trigger.is_some() || done_when.is_some();
     store::update_fleet(mur_home, name, |fleet| {
         // Get existing loop config or create a new one with defaults
         let mut lc = fleet
@@ -159,6 +165,15 @@ pub fn cmd_fleet_set_loop(
         }
 
         fleet.loop_cfg = Some(lc);
+        if sets_schedule && let Some(problem) = super::done_policy::unchecked_schedule(fleet) {
+            bail!(
+                "not saved: a fleet with a cron: or interval: trigger needs a done_when the loop \
+                 can check, and {problem}. Set it in the same call: {}<TEXT> if the fleet works \
+                 toward its goal, or {} if it only runs queued jobs",
+                super::done_policy::MARKER_PREFIX,
+                super::done_policy::DONE_WHEN_QUEUE_EMPTY
+            );
+        }
         Ok(())
     })
 }
@@ -182,7 +197,7 @@ mod tests {
         )
         .unwrap();
 
-        // First update: set trigger + budget
+        // First update: set trigger + done_when + budget
         cmd_fleet_set_loop(
             home,
             "dev",
@@ -190,7 +205,7 @@ mod tests {
             None,
             None,
             Some(5.0),
-            None,
+            Some("queue-empty".to_string()),
             None,
         )
         .unwrap();
@@ -216,8 +231,8 @@ mod tests {
             "untouched field uses FleetLoop's own default"
         );
         assert_eq!(
-            l.done_when, "",
-            "untouched field uses FleetLoop's own default"
+            l.done_when, "queue-empty",
+            "untouched field from first call"
         );
     }
 
@@ -354,6 +369,78 @@ mod tests {
         let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
         assert_eq!(l.trigger, "interval:30m", "no leading/trailing whitespace");
         assert_eq!(l.done_when, "marker:DONE", "no leading/trailing whitespace");
+    }
+
+    /// `set-loop` with only a trigger and a `done_when`, as the Hub calls it.
+    fn schedule(home: &Path, trigger: Option<&str>, done_when: Option<&str>) -> Result<()> {
+        cmd_fleet_set_loop(
+            home,
+            "dev",
+            trigger.map(str::to_string),
+            None,
+            None,
+            None,
+            done_when.map(str::to_string),
+            None,
+        )
+    }
+
+    fn dev_fleet(home: &Path) {
+        crate::cmd::fleet::roster::touch_agents_for_test(home, &["pm", "mur"]);
+        super::super::create::cmd_fleet_create(
+            home,
+            "dev",
+            vec!["pm".into()],
+            None,
+            Some("g".into()),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_schedule_without_a_checkable_done_when_is_refused_and_not_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        dev_fleet(home);
+        let loop_cfg = || store::load_fleet(home, "dev").unwrap().loop_cfg;
+
+        for trigger in ["cron:0 9 * * *", "interval:30m"] {
+            let err = schedule(home, Some(trigger), None).unwrap_err().to_string();
+            assert!(err.contains("marker:<TEXT>"), "{err}");
+            assert!(err.contains("queue-empty"), "{err}");
+            assert!(loop_cfg().is_none(), "nothing was written");
+        }
+
+        // Both in one call, or the rule first and the schedule after it.
+        schedule(home, Some("interval:30m"), Some("marker:DONE")).unwrap();
+        schedule(home, Some("cron:0 9 * * *"), None).unwrap();
+
+        // Clearing the rule would leave the schedule without one.
+        assert!(schedule(home, None, Some("")).is_err());
+        assert_eq!(loop_cfg().unwrap().done_when, "marker:DONE");
+        schedule(home, Some("manual"), Some("")).unwrap();
+    }
+
+    #[test]
+    fn a_fleet_that_already_breaks_the_rule_still_takes_other_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        dev_fleet(home);
+        store::update_fleet(home, "dev", |f| {
+            let mut lc = FleetLoop::manual_default();
+            lc.trigger = "interval:30m".into();
+            f.loop_cfg = Some(lc);
+            Ok(())
+        })
+        .unwrap();
+
+        cmd_fleet_set_loop(home, "dev", None, None, None, Some(2.0), None, None).unwrap();
+        let l = store::load_fleet(home, "dev").unwrap().loop_cfg.unwrap();
+        assert_eq!((l.budget_usd, l.trigger.as_str()), (2.0, "interval:30m"));
+
+        // Either half of the fix is enough on its own.
+        schedule(home, None, Some("queue-empty")).unwrap();
     }
 
     #[test]

@@ -26,7 +26,14 @@ channels (blackboard), `channel/delegate` (supervisor edge), the DAG executor, s
   `done_when: marker:<TEXT>` (a member emits the marker as an own-line sentinel),
   `done_when: queue-empty` (stops once an iteration finds nothing queued), or router DONE/CONTINUE.
 - **daemon auto-run** — `fleet_tick` fires any fleet whose `loop.trigger` is due (`interval:<dur>`
-  or `cron:<5-field>`). Gated: `MUR_FLEET_AUTORUN=1` **and** a positive `loop.budget_usd`.
+  or `cron:<5-field>`). Off unless `MUR_FLEET_AUTORUN=1` (or `fleet.autorun: true` in
+  `config.yaml`), and only for a fleet whose `limits:` resolve **and** whose `done_when` is
+  `marker:<TEXT>` or `queue-empty`. An empty or free-text `done_when` leaves a model to decide when
+  an unwatched run is finished, so the daemon does not start that fleet, with or without a
+  `procedure:`. `set-loop` refuses to write such a schedule; for a fleet that already has one,
+  `mur fleet status <name>` gives the reason and the command that fixes it. A `deep-research` fleet
+  with an empty `done_when` runs as `marker:RESEARCH_COMPLETE`, so it still auto-runs. Manual runs
+  are not affected.
   Kill-switch: `mur fleet stop <name>` (`.stopped` sentinel); `mur fleet start <name>` clears it.
 
 ### 3. Isolation — orthogonal flag

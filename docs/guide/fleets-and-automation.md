@@ -80,7 +80,11 @@
   run keeps the last report, names the unresolved citations and ends as
   `unsourced`, not as converged. `mur fleet set-loop` refuses a
   value that would be silently reinterpreted: a calendar date is not a deadline,
-  a cron expression that can never fire is not a schedule. `mur fleet stop`
+  a cron expression that can never fire is not a schedule. A `cron:` or
+  `interval:` trigger also needs a `done_when` the loop can check itself,
+  `marker:<TEXT>` or `queue-empty`: without one `set-loop` refuses the trigger,
+  the daemon does not start the fleet, and `mur fleet status <name>` gives the
+  reason and the command that fixes it. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.

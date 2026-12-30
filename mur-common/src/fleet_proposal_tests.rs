@@ -192,8 +192,14 @@ fn a_schedule_is_a_sensitive_change() {
     let cur = parsed("");
     let new = parsed("loop:\n  trigger: \"0 * * * *\"\n");
     assert_eq!(sensitive_changes(&cur, &new), vec!["loop"]);
-    let tuned = parsed("loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n");
-    assert!(sensitive_changes(&new, &tuned).is_empty());
+    // The daemon starts this fleet only once `done_when` can be checked, so
+    // adding one turns the schedule on (#3312).
+    let armed = parsed("loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n");
+    assert_eq!(sensitive_changes(&new, &armed), vec!["loop"]);
+    let tuned = parsed(
+        "loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n  min_synthesis_chars: 10\n",
+    );
+    assert!(sensitive_changes(&armed, &tuned).is_empty());
 }
 
 /// Review of PR #3025: `parse_fleet` takes the fleet name, so it must refuse a

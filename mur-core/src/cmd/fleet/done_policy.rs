@@ -7,6 +7,8 @@
 //! fleets loading) and the write side (strict: `settings.rs` rejects anything
 //! outside the three forms) share one vocabulary.
 
+use mur_common::fleet::Fleet;
+
 /// The `done_when` sentinel selecting [`DonePolicy::QueueEmpty`].
 pub const DONE_WHEN_QUEUE_EMPTY: &str = "queue-empty";
 
@@ -55,6 +57,39 @@ pub fn done_policy(done_when: &str) -> DonePolicy<'_> {
     DonePolicy::Router
 }
 
+/// What is wrong with the `done_when` of a fleet the daemon would start on a
+/// schedule, or `None` when nothing is, or when it has no schedule. With
+/// nobody watching, the loop must be able to check the rule itself instead of
+/// asking a model whether the work is finished (#3312).
+///
+/// Judged on the rule a run would really use: a deep-research fleet that
+/// leaves it empty runs on the research marker, so it passes.
+pub(crate) fn unchecked_schedule(fleet: &Fleet) -> Option<String> {
+    let mut fleet = fleet.clone();
+    crate::cmd::deep_research::setup::default_run_done_when(&mut fleet);
+    let lc = fleet.loop_cfg?;
+    let scheduled = lc.trigger.starts_with("cron:") || lc.trigger.starts_with("interval:");
+    if !scheduled || done_policy(&lc.done_when) != DonePolicy::Router {
+        return None;
+    }
+    Some(match lc.done_when.trim() {
+        "" => "done_when is empty".to_string(),
+        other => format!("done_when {other:?} is not a rule the loop can check"),
+    })
+}
+
+/// Why the daemon will not start `fleet` on its schedule, with the command
+/// that fixes it. `None` when its `done_when` does not stand in the way.
+pub fn autorun_refusal(fleet: &Fleet) -> Option<String> {
+    let problem = unchecked_schedule(fleet)?;
+    Some(format!(
+        "{problem}, so only a model could decide when it is finished. Fix: `mur fleet set-loop {} \
+         --done-when {MARKER_PREFIX}DONE`, or `--done-when {DONE_WHEN_QUEUE_EMPTY}` if it only runs \
+         queued jobs",
+        fleet.name
+    ))
+}
+
 /// A structured `done_when` marker predicate: `marker:<TEXT>` means "converge
 /// when a member emits `<TEXT>` as a sentinel (its own line) in the channel".
 /// Returns the (trimmed, non-empty) marker text, or None for an empty /
@@ -101,5 +136,51 @@ mod tests {
         // mur-common's serde fixture carries exactly this shape; it must keep
         // meaning "ask the router" rather than erroring or half-matching.
         assert_eq!(done_policy("all_tasks_done"), DonePolicy::Router);
+    }
+
+    fn fleet(name: &str, rest: &str) -> Fleet {
+        serde_yaml_ng::from_str(&format!("name: {name}\nchannel_id: c\n{rest}")).unwrap()
+    }
+
+    #[test]
+    fn a_schedule_needs_a_done_when_the_loop_can_check() {
+        for trigger in ["cron:0 9 * * *", "interval:30m"] {
+            for bad in ["", "  ", "all_tasks_done", "marker:"] {
+                let yaml = format!("loop: {{trigger: '{trigger}', done_when: '{bad}'}}\n");
+                let why = autorun_refusal(&fleet("docs", &yaml))
+                    .unwrap_or_else(|| panic!("{trigger} with {bad:?} must be refused"));
+                assert!(
+                    why.contains("`mur fleet set-loop docs --done-when marker:DONE`"),
+                    "the fix must be a command to copy: {why}"
+                );
+                // Fixed steps do not help: the router is still asked whether
+                // to go round again.
+                let steps = "procedure:\n  - {id: s, member: a, task: one}\n";
+                assert!(autorun_refusal(&fleet("docs", &format!("{yaml}{steps}"))).is_some());
+            }
+            for good in ["marker:DONE", "queue-empty"] {
+                let yaml = format!("loop: {{trigger: '{trigger}', done_when: '{good}'}}\n");
+                assert_eq!(autorun_refusal(&fleet("docs", &yaml)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fleet_nothing_starts_on_its_own_is_not_refused() {
+        assert_eq!(autorun_refusal(&fleet("docs", "")), None);
+        assert_eq!(
+            autorun_refusal(&fleet("docs", "loop: {trigger: manual}\n")),
+            None
+        );
+    }
+
+    /// A run gives this fleet the research marker when it has no rule of its
+    /// own, so refusing it would stop a schedule that ends properly.
+    #[test]
+    fn an_empty_done_when_on_the_research_fleet_is_judged_as_its_run_would_be() {
+        let yaml = "loop: {trigger: 'cron:0 9 * * *'}\n";
+        assert_eq!(autorun_refusal(&fleet("deep-research", yaml)), None);
+        let free_text = "loop: {trigger: 'cron:0 9 * * *', done_when: when it looks finished}\n";
+        assert!(autorun_refusal(&fleet("deep-research", free_text)).is_some());
     }
 }
