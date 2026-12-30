@@ -129,8 +129,10 @@ file in `~/.mur/workflows/` and run `mur sync` again.
 
 If another device uploaded a newer version in the meantime, the server refuses
 your upload instead of replacing that version. MUR names the workflow and leaves
-your file as it is; run `mur sync` to settle it as described above. A device with
-an older MUR can still replace a newer version, so update all of them.
+your file as it is; run `mur sync` to settle it as described above. A sync cannot
+update a workflow whose name contains `..`, `~` or `\`, or starts with `-`; to
+upload yours, rename its file and change `name:` in it to match. A device with an
+older MUR can still replace a newer version, so update all of them.
 
 ## Dev-discipline skills (built-in)
 

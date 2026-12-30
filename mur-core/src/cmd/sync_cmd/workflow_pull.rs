@@ -154,6 +154,19 @@ pub(super) fn synced_path(workflows_dir: &Path, name: &str) -> PathBuf {
     workflows_dir.join(format!("{name}.synced"))
 }
 
+/// The name a pull stores the server's workflow `name` under here, or `None`
+/// if it skips it. Prevents path traversal.
+fn local_name(name: &str) -> Option<String> {
+    let name = name.replace(['/', '\\', '~'], "_");
+    (!name.contains("..") && !name.starts_with('-')).then_some(name)
+}
+
+/// Whether a pull can update the local workflow `name`. If not, `mur sync`
+/// cannot settle a refused upload of it.
+pub(super) fn can_be_pulled(name: &str) -> bool {
+    local_name(name).as_deref() == Some(name)
+}
+
 /// Apply every entry of `GET /api/v1/workflows`.
 ///
 /// The list also holds workflows that teammates shared, so a name can occur
@@ -187,11 +200,9 @@ pub(super) fn apply_pulled(
             continue;
         }
         let ambiguous = user_id.is_none() && owners(name) > 1;
-        // Sanitize name to prevent path traversal
-        let name = name.replace(['/', '\\', '~'], "_");
-        if name.contains("..") || name.starts_with('-') {
+        let Some(name) = local_name(name) else {
             continue;
-        }
+        };
         if !workflows_dir
             .join(format!("{name}.yaml"))
             .starts_with(&workflows_dir)

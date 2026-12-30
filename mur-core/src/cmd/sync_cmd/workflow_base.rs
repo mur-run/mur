@@ -6,7 +6,7 @@
 //! `<name>.synced-base` holds one next to the `.synced` hash it belongs to. It
 //! counts only while the two agree: an older MUR rewrites `.synced` alone.
 
-use super::workflow_pull::{content_hash, synced_path};
+use super::workflow_pull::{can_be_pulled, content_hash, synced_path};
 use anyhow::{Context, Result};
 use mur_common::skill::hash::sha256_hex;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,8 @@ fn write_base(workflows_dir: &Path, name: &str, content: &str) {
 pub(super) struct NotPushed {
     /// Kept back after the pull; see `HeldBack`.
     pub held: Vec<String>,
-    /// Refused, because the server has a version this device has not seen.
+    /// Refused, because the server stores other content than the base sent.
+    /// That is a version this device has not seen, or the base is not known.
     pub refused: Vec<String>,
 }
 
@@ -79,12 +80,29 @@ impl NotPushed {
         if self.refused.is_empty() {
             return None;
         }
-        Some(format!(
-            "  ⚠ Did not upload {} workflow(s), because the server has a version this device \
-             has not seen: {}. Your local version is unchanged. Run `mur sync`.",
+        let mut notice = format!(
+            "  ⚠ Did not upload {} workflow(s), because the server may have a version this \
+             device has not seen: {}. Your local version is unchanged.",
             self.refused.len(),
             self.refused.join(", "),
-        ))
+        );
+        let (settled, stuck): (Vec<&str>, Vec<&str>) = self
+            .refused
+            .iter()
+            .map(String::as_str)
+            .partition(|name| can_be_pulled(name));
+        if !settled.is_empty() {
+            notice.push_str(" Run `mur sync`.");
+        }
+        if !stuck.is_empty() {
+            notice.push_str(&format!(
+                "\n    `mur sync` cannot update a workflow whose name contains `..`, `~` or \
+                 `\\`, or starts with `-`: {}. To upload yours, rename its file and change \
+                 `name:` in it to match.",
+                stuck.join(", "),
+            ));
+        }
+        Some(notice)
     }
 }
 

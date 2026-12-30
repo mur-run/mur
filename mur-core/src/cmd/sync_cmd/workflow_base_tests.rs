@@ -217,6 +217,32 @@ async fn a_version_stored_between_the_pull_and_the_push_survives() {
     assert_eq!(b.saved(), [wf("b")]);
 }
 
+/// Another `mur` process on the same device pulls a newer version while a push
+/// is reading the file. The FIFO holds the push at that point: it hands over
+/// the old content only after the markers of the new version are written.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pull_by_another_process_during_a_push_does_not_lose_its_version() {
+    let server = Server::start().await;
+    let (a, b) = two_devices(&server).await;
+    a.edit(&wf("a"));
+    assert!(a.push().await.is_empty());
+
+    let (dir, file) = (b.dir(), b.dir().join("demo.yaml"));
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.unwrap().success());
+    let puller = std::thread::spawn(move || {
+        // Returns once the push has opened the file.
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        mark_synced(&dir, "demo", &wf("a")).unwrap();
+        std::io::Write::write_all(&mut pipe, wf("b").as_bytes()).unwrap();
+    });
+    assert_eq!(b.push().await, ["demo"]);
+    puller.join().unwrap();
+    assert_eq!(server.demo(), wf("a"));
+}
+
 #[tokio::test]
 async fn consecutive_uploads_are_each_based_on_the_last_one() {
     let server = Server::start().await;
@@ -343,4 +369,43 @@ fn the_notice_names_what_was_refused() {
     for part in ["Did not upload 2 workflow(s)", ": a, b.", "Run `mur sync`"] {
         assert!(notice.contains(part), "missing {part:?}: {notice}");
     }
+    assert!(!notice.contains("rename"), "{notice}");
+}
+
+#[test]
+fn the_notice_does_not_send_a_name_that_no_pull_updates_to_sync() {
+    let notice = |names: &[&str]| {
+        NotPushed {
+            refused: names.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        }
+        .refused_notice()
+        .unwrap()
+    };
+    for name in ["a..b", "a~b", "a\\b", "-a"] {
+        let said = notice(&[name]);
+        assert!(!said.contains("Run `mur sync`"), "{said}");
+        assert!(said.contains(&format!("with `-`: {name}. To")), "{said}");
+    }
+    let both = notice(&["a", "a~b"]);
+    for part in ["Run `mur sync`", ": a, a~b.", "with `-`: a~b. To"] {
+        assert!(both.contains(part), "missing {part:?}: {both}");
+    }
+}
+
+/// The advice has to work: the renamed workflow is uploaded.
+#[tokio::test]
+async fn a_refused_name_that_no_pull_updates_uploads_once_renamed() {
+    let server = Server::start().await;
+    let d = Device::new(&server);
+    server.state().stored.insert("a~b".into(), wf("other"));
+    let old = d.dir().join("a~b.yaml");
+    std::fs::write(&old, wf("mine")).unwrap();
+    d.sync().await;
+    assert_eq!(d.push().await, ["a~b"], "a sync does not settle it");
+    std::fs::rename(old, d.dir().join("a-b.yaml")).unwrap();
+    assert!(d.push().await.is_empty());
+    let state = server.state();
+    assert_eq!(state.stored["a-b"], wf("mine"));
+    assert_eq!(state.stored["a~b"], wf("other"));
 }

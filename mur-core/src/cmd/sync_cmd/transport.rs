@@ -318,6 +318,11 @@ pub(super) async fn push_unsynced_workflows(
 
         // Check .synced marker — skip if content hasn't changed
         let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
+        // Read before the content. A pull by another `mur` process writes the
+        // base last, so this order can pair new content with an old base,
+        // which is at worst refused, but never old content with a new base,
+        // which would replace the version just pulled.
+        let base = base_sha256(&workflows_dir, &name);
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(e) => {
@@ -343,7 +348,7 @@ pub(super) async fn push_unsynced_workflows(
         let payload = serde_json::json!({
             "name": name,
             "yaml_content": content,
-            "base_sha256": base_sha256(&workflows_dir, &name),
+            "base_sha256": base,
         });
         let body = serde_json::to_string(&payload)?;
 
