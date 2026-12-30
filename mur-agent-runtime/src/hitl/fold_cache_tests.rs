@@ -98,8 +98,10 @@ async fn a_rewritten_log_is_folded_from_the_start() {
     }
 }
 
+/// They chain to the same hash there, but their signatures name the channel
+/// they were written in.
 #[tokio::test]
-async fn a_clock_that_went_back_drops_the_fold() {
+async fn the_same_lines_in_another_channel_settle_nothing() {
     let (tmp, id) = (
         tempfile::tempdir().unwrap(),
         Arc::new(AgentIdentity::generate()),
@@ -107,9 +109,30 @@ async fn a_clock_that_went_back_drops_the_fold() {
     let s = store(tmp.path(), &id);
     s.record(allow("h1", Utc::now())).await;
     assert_eq!(s.lookup("h1").await, ALLOW);
-    hollow(&s);
-    s.folded.lock().unwrap().as_mut().unwrap().at += Duration::days(1);
-    assert_eq!(s.lookup("h1").await, ALLOW, "folded from the start");
+    let log = std::fs::read(log_path(tmp.path())).unwrap();
+    s.start_channel(false).unwrap();
+    std::fs::write(log_path(tmp.path()), log).unwrap();
+    integrity::reseal_for_test(tmp.path(), "qa", &channel_id(tmp.path()), &id);
+    assert_eq!(s.lookup("h1").await, None);
+}
+
+/// A row too old to count is dropped, but counts again at an earlier time.
+#[tokio::test]
+async fn a_clock_that_went_back_drops_the_fold() {
+    let (tmp, id) = (
+        tempfile::tempdir().unwrap(),
+        Arc::new(AgentIdentity::generate()),
+    );
+    let s = store(tmp.path(), &id);
+    let start = Utc::now();
+    s.record(allow("h1", start)).await;
+    let live = |days| {
+        let live = s.live_all_at(|| start + Duration::days(days)).unwrap();
+        live.contains_key("h1")
+    };
+    assert!(live(0));
+    assert!(!live(8), "expired");
+    assert!(live(0), "folded from the start");
 }
 
 #[tokio::test]
@@ -133,6 +156,21 @@ async fn an_unterminated_last_line_is_not_kept() {
     assert!(s.folded.lock().unwrap().is_some());
 }
 
+/// Its expiry is past the last time that can be written, so it cannot be
+/// computed. The row never comes into force and must not take the rest down.
+#[tokio::test]
+async fn a_decision_stamped_at_the_end_of_time_is_skipped() {
+    let (tmp, id) = (
+        tempfile::tempdir().unwrap(),
+        Arc::new(AgentIdentity::generate()),
+    );
+    let s = store(tmp.path(), &id);
+    s.record(allow("last", DateTime::<Utc>::MAX_UTC)).await;
+    s.record(allow("h1", Utc::now())).await;
+    assert_eq!(s.lookup("last").await, None);
+    assert_eq!(s.lookup("h1").await, ALLOW);
+}
+
 #[tokio::test]
 async fn kept_rows_follow_the_clock() {
     let (tmp, id) = (
@@ -143,16 +181,11 @@ async fn kept_rows_follow_the_clock() {
     let now = Utc::now();
     s.record(allow("now", now)).await;
     s.record(allow("in-a-day", now + Duration::days(1))).await;
-    let ch = channel_id(tmp.path());
-    let events = ChannelService::open(tmp.path()).unwrap().load_events(&ch);
-    let mut rows = Rows::default();
-    for e in &events.unwrap() {
-        rows.push(&ch, e, &id.verifying_key_bytes(), now);
-    }
-    let mut live = |days| {
-        let mut v: Vec<_> = rows.live(now + Duration::days(days)).into_keys().collect();
-        v.sort();
-        v.join(" ")
+    let live = |days| {
+        let live = s.live_all_at(|| now + Duration::days(days)).unwrap();
+        let mut hashes: Vec<_> = live.into_keys().collect();
+        hashes.sort();
+        hashes.join(" ")
     };
     assert_eq!(live(0), "now");
     assert_eq!(live(1), "in-a-day now");

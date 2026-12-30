@@ -32,6 +32,14 @@ pub(super) struct Folded {
 impl ChannelDecisionStore {
     /// The live decisions — the same fold the gate and `hitl/list` read.
     pub(super) fn live_all(&self) -> Result<HashMap<String, LiveDecision>> {
+        self.live_all_at(Utc::now)
+    }
+
+    /// [`Self::live_all`] at the time `clock` gives.
+    fn live_all_at(
+        &self,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Result<HashMap<String, LiveDecision>> {
         let svc = ChannelService::open(&self.mur_home)?;
         let channel_id = self.channel_id(&svc)?;
         let pubkey = self.identity.verifying_key_bytes();
@@ -43,7 +51,7 @@ impl ChannelDecisionStore {
         // cannot be established yields no decisions at all (#1859) — never the
         // older allow that survived.
         let _guard = integrity::read_lock(&self.mur_home, &channel_id);
-        let now = Utc::now();
+        let now = clock();
         // Taken out, so a failure below keeps nothing. If the clock went back,
         // rows already dropped for their age could count again.
         let prior = kept

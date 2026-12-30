@@ -91,8 +91,13 @@ impl Rows {
         if !counts_as_human(&r.surface) || expired(at, now) || !verified() {
             return;
         }
+        // A time too late to have an expiry never comes into force.
+        let ttl = chrono::Duration::seconds(mur_common::hitl::APPROVAL_TTL_SECS);
+        let Some(expires_at) = at.checked_add_signed(ttl) else {
+            return;
+        };
         self.decisions.push(LiveDecision {
-            expires_at: at + chrono::Duration::seconds(mur_common::hitl::APPROVAL_TTL_SECS),
+            expires_at,
             action_hash: r.action_hash,
             allow: r.allow,
             issued_at: at,
