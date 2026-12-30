@@ -85,6 +85,17 @@ pub(super) fn bash(id: &str, cmd: &str) -> crate::llm::ToolCallResult {
     }
 }
 
+fn by_human(allow: bool) -> crate::hitl::HitlDecision {
+    crate::hitl::HitlDecision {
+        release: None,
+        allow,
+        reason: None,
+        surface: Some(CLI_SURFACE.into()),
+        awaiting_human: false,
+        refusal_code: None,
+    }
+}
+
 impl Wire {
     /// Start turn `id` the way `run_sync` does: inherit the ledger, open the track.
     pub(super) async fn begin(&self, id: &str, parent: Option<&str>, track: bool) {
@@ -116,14 +127,7 @@ impl Wire {
                 };
                 if !senders.is_empty() {
                     for tx in senders {
-                        let _ = tx.send(crate::hitl::HitlDecision {
-                            release: None,
-                            allow,
-                            reason: None,
-                            surface: Some(CLI_SURFACE.into()),
-                            awaiting_human: false,
-                            refusal_code: None,
-                        });
+                        let _ = tx.send(by_human(allow));
                     }
                     return;
                 }
@@ -343,6 +347,7 @@ async fn a_human_deny_holds_until_a_human_approves() {
     w.begin("t2", Some("t1"), true).await;
     let calls = w.ask("t2", &[bash("c2", INSIDE)], true).await;
     assert!(!eligible(&calls[0]), "held after the deny");
+    assert_eq!(ineligible(&calls[0]), Some("denial_held"));
 
     w.begin("x1", None, true).await;
     let calls = w.ask("x1", &[bash("c3", INSIDE)], true).await;
@@ -354,6 +359,28 @@ async fn a_human_deny_holds_until_a_human_approves() {
         eligible(&calls[0]),
         "released by the human's approval in t2"
     );
+}
+
+/// Every question was answered before the turn was stopped, so the stop is no
+/// deny and the approval ends the hold.
+#[tokio::test]
+async fn a_stop_after_the_last_answer_is_no_deny() {
+    let mut w = wire(ToolPolicy::Allow, |r| r);
+    w.begin("t1", None, true).await;
+    w.runner.denial_ledger.hold_reviewer("t1");
+    let calls = [bash("c1", INSIDE)];
+    {
+        let gate = w.runner.gate_response("t1", &calls);
+        tokio::pin!(gate);
+        tokio::select! {
+            _ = &mut gate => panic!("nobody answered yet"),
+            asked = w.rx.recv() => assert!(asked.is_some()),
+        }
+        // Dropped before it reads this answer, as `tasks/cancel` does.
+        let (_, waiting) = w.pa.lock().await.drain().next().expect("one question");
+        waiting.send(by_human(true)).expect("still waiting");
+    }
+    assert!(!w.runner.denial_ledger.reviewer_held("t1"));
 }
 
 /// PR-2 Task 2: an eligible entry carries the canonical root the runtime
