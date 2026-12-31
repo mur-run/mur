@@ -51,6 +51,14 @@ Element.prototype.getBoundingClientRect = function () {
   const top = (tops[this.querySelector(".hitl-args")?.textContent ?? ""] ?? 200) - log().scrollTop;
   return { top, bottom: top + 30 } as DOMRect;
 };
+/** Tells the log that its size changed, as browsers do after they laid it out. */
+let reportSize: () => void = () => {};
+globalThis.ResizeObserver = class {
+  constructor(private report: ResizeObserverCallback) {}
+  observe(el: Element) { if (el === log()) reportSize = () => this.report([], this); }
+  unobserve() {}
+  disconnect() {}
+};
 /** As when everything in it fits. */
 const keepLogFromScrolling = () => Object.defineProperty(log(), "scrollTop", { get: () => 0, set: () => {} });
 
@@ -381,6 +389,85 @@ it("takes a click on a card left over from an earlier turn while the next reply 
   await say("a reply that runs for a long time");
   await allow(0);
   expect(allowed()).toEqual(["h1"]);
+});
+
+/** The log is at its end and gets 20 pixels taller, so the browser scrolls it back by as much. */
+async function growLog(...reports: (() => void)[]) {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 120 });
+  let top = 40;
+  // Its end is as far down as it goes.
+  Object.defineProperty(log(), "scrollTop", { configurable: true, get: () => top, set: (to: number) => (top = Math.min(to, 40)) });
+  for (const report of reports) await act(async () => report());
+}
+const scrolled = () => void log().dispatchEvent(new Event("scroll"));
+
+it.each([
+  ["size, then the scrolling", [() => reportSize(), scrolled]],
+  ["scrolling, then the size", [scrolled, () => reportSize()]],
+])("takes no click on a card right after the log got taller and moved it (reported: %s)", async (_, reports) => {
+  await growLog(...reports);
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await allow(0, 0); // a key is for the button that has the focus
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes a click again once the log has kept its size for a while", async () => {
+  await growLog(() => reportSize(), scrolled);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes a click at once after the reader scrolled, or when a new size moved nothing", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  await settle();
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
+  await act(async () => reportSize());
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes no click on a card right after a new size moved it in a log that cannot scroll", async () => {
+  keepLogFromScrolling();
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await settle();
+  tops = { first: 40 }; // nothing scrolls, so only the size is reported
+  await act(async () => reportSize());
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("keeps the waiting card in place when a new width wraps the text above it", async () => {
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  tops = { first: 60 };
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(50);
+});
+
+it("does not take back what the reader scrolls while the log changes its size", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
+  log().scrollTop = 45;
+  await act(async () => scrolled());
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(45);
 });
 
 /** Answers the first of two cards with "don't ask again this session", which then

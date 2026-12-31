@@ -25,6 +25,8 @@ function place(card: Element, log: Element) {
   return { top: c.top - l.top, whole: c.top >= l.top && c.bottom <= l.bottom, any: c.bottom > l.top && c.top < l.bottom };
 }
 
+const sizeOf = (log: Element) => `${log.clientWidth}x${log.clientHeight}`;
+
 /** Looked up in the page: while React draws the log, refs to the cards may be unset. */
 const cardsIn = (log: Element) => [...log.querySelectorAll<HTMLElement>("[data-hitl-id]")];
 const cardIn = (log: Element, id: string | null) => cardsIn(log).find((el) => el.dataset.hitlId === id);
@@ -91,12 +93,14 @@ export function useChatApprovals(
   const shownRef = useRef<string | null>(null);
   // Where the cards were when the log last came to rest.
   const seen = useRef(new Map<Element, ReturnType<typeof place>>());
+  const seenSize = useRef("");
   const { moved, onClickCapture } = useSwapGuard();
   const { messages, busy, streaming } = content;
   const rest = useCallback(() => {
     const log = logRef.current;
     if (!log) return;
     const before = seen.current;
+    seenSize.current = sizeOf(log);
     seen.current = new Map(cardsIn(log).map((el) => {
       const [was, at] = [before.get(el), place(el, log)];
       // The log scrolls in whole pixels. Taking the remainder for a move by the
@@ -104,18 +108,36 @@ export function useChatApprovals(
       return [el, was && Math.abs(at.top - was.top) < 1 ? { ...at, top: was.top } : at];
     }));
   }, []);
-  /** The log, or a card in it, was drawn again. Whatever changed, keep the held
-   *  card where it is; a card that moved all the same takes no click for a while. */
+  /** How far a card went since then; NaN for a new one, which was nowhere before. */
+  const shift = useCallback((el: Element, log: Element) => place(el, log).top - (seen.current.get(el)?.top ?? NaN), []);
+  /** Cards that are not where they were take no click for a while. */
+  const guard = useCallback((log: Element) => {
+    for (const el of cardsIn(log)) if (Math.abs(shift(el, log)) >= 1) moved(el);
+    rest();
+  }, [moved, rest, shift]);
+  /** The log, or a card in it, was drawn again or has a new size. Whatever changed,
+   *  keep the held card where it is; one that moved all the same is guarded. */
   const drawn = useCallback(() => {
     const log = logRef.current;
     if (!log) return;
-    // NaN for a new card, which was nowhere before.
-    const shift = (el: Element) => place(el, log).top - (seen.current.get(el)?.top ?? NaN);
     const held = cardIn(log, shownRef.current);
-    if (held && seen.current.get(held)?.any) log.scrollTop += shift(held);
-    for (const el of cardsIn(log)) if (Math.abs(shift(el)) >= 1) moved(el);
-    rest();
-  }, [moved, rest]);
+    if (held && seen.current.get(held)?.any) log.scrollTop += shift(held, log);
+    guard(log);
+  }, [guard, shift]);
+  /** A log that gets taller at its end scrolls by itself, and that may be reported
+   *  before the new size is. Only guard then: the reader may be scrolling too. */
+  const onScroll = useCallback(() => {
+    const log = logRef.current;
+    if (log && sizeOf(log) !== seenSize.current) guard(log);
+    else rest();
+  }, [guard, rest]);
+  // The window, or what is below the log, can change its size without drawing it.
+  useLayoutEffect(() => {
+    if (!logRef.current) return;
+    const watch = new ResizeObserver(drawn);
+    watch.observe(logRef.current);
+    return () => watch.disconnect();
+  }, [drawn]);
   // Cards left over from an earlier turn hold nothing. The next reply pushes them
   // on for as long as it runs, and they must not be out of reach all that time.
   useLayoutEffect(() => (shownRef.current === null ? rest() : drawn()));
@@ -155,7 +177,7 @@ export function useChatApprovals(
     endRef,
     release,
     /** For the log itself. */
-    logProps: { ref: logRef, onClickCapture, onScroll: rest },
+    logProps: { ref: logRef, onClickCapture, onScroll },
     /** What `HitlCard` needs to know from the rest of the log. */
     cardProps: (req: HitlRequest) => ({
       answeredElsewhere: elsewhere.get(req.hitl_id),
