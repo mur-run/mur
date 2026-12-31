@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::hitl::authority;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use mur_channel::ChannelStore;
@@ -135,8 +136,24 @@ impl Follow {
         let requested = requested_ids(&evs);
         let mut out = Vec::new();
         let cursor = self.cursor;
-        for ev in evs.iter().filter(|e| e.seq >= cursor) {
+        let is_new_request = |e: &ChannelEvent| e.seq >= cursor && e.kind == EventKind::HitlRequest;
+        let vouched = if evs.iter().any(is_new_request) {
+            authority::router_requests(home, &self.channel_id, &evs)
+        } else {
+            HashSet::new()
+        };
+        for (i, ev) in evs.iter().enumerate().filter(|(_, e)| e.seq >= cursor) {
             self.cursor = ev.seq + 1;
+            // The line offers the approve command, and that answers the
+            // router's request with this id, not whatever this one says.
+            if ev.kind == EventKind::HitlRequest && !vouched.contains(&i) {
+                out.push(format!(
+                    "⟨{}⟩ {}",
+                    self.tag(),
+                    authority::UNVERIFIED_REQUEST
+                ));
+                continue;
+            }
             // Retract spec §4.4: follow hides retracts in both modes. The
             // withdrawn line was already printed live; history readers
             // (replay, model context) are where the withdrawal takes effect.

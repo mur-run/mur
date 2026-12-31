@@ -556,26 +556,43 @@ pub fn channel_query(
         }
         "events" => {
             let id = channel_id.ok_or_else(|| anyhow::anyhow!("events query needs channel_id"))?;
-            let evs: Vec<_> = svc
-                .load_events(&id)?
+            let evs = svc.load_events(&id)?;
+            let vouched = crate::hitl::authority::router_requests(home, &id, &evs);
+            let evs: Vec<_> = evs
                 .into_iter()
-                .filter(|e| since_seq.is_none_or(|s| e.seq >= s))
-                .map(|mut e| {
-                    // The phone's approval card shows `text`, else `summary`,
-                    // which need not be what will run (#3318).
-                    if e.kind == EventKind::HitlRequest
-                        && let Ok(r) = serde_json::from_value(e.payload.clone())
-                    {
-                        let asked = mur_common::hitl::asked::Asked::of(&r);
-                        e.payload["text"] = asked.to_string().into();
-                    }
-                    e
-                })
+                .enumerate()
+                .filter(|(_, e)| since_seq.is_none_or(|s| e.seq >= s))
+                .map(|(i, e)| phone_event(e, vouched.contains(&i)))
                 .collect();
             Ok(serde_json::to_value(evs)?)
         }
         other => anyhow::bail!("unknown channel query op `{other}`"),
     }
+}
+
+/// `ev` as the phone gets it. Its approval card shows `text`, else `summary`,
+/// which need not be what will run (#3318), and answers by `hitl_id` alone. So
+/// a request that is not the one an answer would refer to (`vouched`) is sent
+/// as a note, which has no card.
+fn phone_event(
+    mut ev: mur_common::channel::ChannelEvent,
+    vouched: bool,
+) -> mur_common::channel::ChannelEvent {
+    if ev.kind != EventKind::HitlRequest {
+        return ev;
+    }
+    match serde_json::from_value(ev.payload.clone()) {
+        // serde also reads a request from an array, which takes no `text`.
+        Ok(r) if vouched && ev.payload.is_object() => {
+            let asked = mur_common::hitl::asked::Asked::of(&r);
+            ev.payload["text"] = asked.to_string().into();
+        }
+        _ => {
+            ev.kind = EventKind::Note;
+            ev.payload = serde_json::json!({ "text": crate::hitl::authority::UNVERIFIED_REQUEST });
+        }
+    }
+    ev
 }
 
 /// The label a person sees for an agent: its profile's `display_name` (the

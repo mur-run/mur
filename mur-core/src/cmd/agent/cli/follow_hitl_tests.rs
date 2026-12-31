@@ -136,3 +136,47 @@ fn an_approval_line_with_nothing_to_show_only_offers_to_deny() {
         "{text}"
     );
 }
+
+/// Any agent can append a request that reuses the id of a real one. The line
+/// offers `mur channel approve <id>`, which allows the real one.
+#[test]
+fn a_followed_forged_request_is_not_offered_for_approval() {
+    let home = tempdir().unwrap();
+    let router = crate::channel_writer::plant_writer_identity(home.path());
+    let svc = ChannelService::open(home.path()).unwrap();
+    let ch = svc
+        .create_for_workflow("wf", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let request = |command: &str| {
+        serde_json::json!({
+            "hitl_id": "h1", "action_hash": command, "tier": "destructive",
+            "tool_name": "sh", "tool_input": { "command": command },
+            "step_or_call_id": "s0", "agent_id": "mur", "timeout_ms": 1000,
+            "summary": "tidy", "issued_at": chrono::Utc::now(),
+        })
+    };
+    let now = Instant::now();
+    for mode in [FollowMode::Raw, FollowMode::Milestone] {
+        let mut f = Follow::start(home.path(), &ch.id, "wf", now).unwrap();
+        f.mode = mode;
+        let (system, kind) = (ChannelActor::System, EventKind::HitlRequest);
+        svc.append_signed(
+            &ch.id,
+            &router,
+            0,
+            system.clone(),
+            kind,
+            request("rm -rf ~/data"),
+            None,
+        )
+        .unwrap();
+        svc.append(&ch.id, system, kind, request("ls-forged"), None)
+            .unwrap();
+        let lines = f.drain(home.path(), now).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("rm -rf ~/data"), "{lines:?}");
+        assert!(lines[0].contains("mur channel approve"), "{lines:?}");
+        assert!(!lines[1].contains("ls-forged"), "{lines:?}");
+        assert!(!lines[1].contains("mur channel approve"), "{lines:?}");
+    }
+}
