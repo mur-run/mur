@@ -8,8 +8,9 @@
 //! 2. The cached models.dev catalog, up to [`AUTO_CEILING`].
 //! 3. [`GUESSED_CEILING`], raised to [`AUTO_CEILING`] once a reply hits it.
 //!
-//! 2 and 3 apply only where sending a value helps: [`CEILING_REQUIRED`] and
-//! [`LOW_DEFAULT_VENDORS`]. Everyone else is left on the provider's own default.
+//! 2 applies only where sending a value helps, [`CEILING_REQUIRED`] and
+//! [`LOW_DEFAULT_VENDORS`]; 3 only where one must be sent, [`CEILING_REQUIRED`].
+//! Everyone else is left on the provider's own default.
 //! A provider that refuses a value is believed over all three, so a wrong
 //! catalog entry costs one free 400, not the agent.
 //!
@@ -26,7 +27,7 @@ use mur_common::model::ModelEntry;
 use mur_model_catalog::{Catalog, CatalogCache};
 
 pub(crate) use super::anthropic::DEFAULT_MAX_TOKENS as GUESSED_CEILING;
-use super::{LlmClient, LlmError, LlmRequest, LlmResponse, RichMessage, StreamDelta};
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, RichMessage, StopReason, StreamDelta};
 
 /// The most MUR asks for on its own. A runaway reply is billed up to the
 /// ceiling, so a model that can write more needs `max_tokens:` to do it.
@@ -47,6 +48,10 @@ const IMAGE_BYTES: usize = 15_000;
 
 /// Refusals one call may learn from: a named maximum, then an unnamed one.
 const MAX_REFUSALS: u32 = 2;
+
+/// In Anthropic's refusal of a prompt that leaves too little room: `input
+/// length and max_tokens exceed context limit: 150000 + 64000 > 200000, …`.
+const OVER_WINDOW: &str = "exceed context limit";
 
 static CATALOG: CatalogCache = CatalogCache::new();
 
@@ -131,23 +136,25 @@ fn resolve(entry: &ModelEntry, catalog: Option<&Catalog>, learned: Learned) -> O
     let vendors = entry.catalog_vendors();
     let listed = catalog.and_then(|c| vendors.iter().find_map(|v| c.limits(v, &entry.model)));
     let required = CEILING_REQUIRED.contains(&entry.provider.as_str());
-    let wanted = required
-        || vendors
-            .iter()
-            .any(|v| LOW_DEFAULT_VENDORS.contains(&v.as_str()));
-    let maximum = listed
-        .and_then(|l| l.output)
-        .filter(|_| wanted && !learned.refused);
+    // After an unnamed refusal: less, or nothing where the API allows that.
+    let most = if learned.refused {
+        GUESSED_CEILING
+    } else {
+        AUTO_CEILING
+    };
+    let low_default = vendors
+        .iter()
+        .any(|v| LOW_DEFAULT_VENDORS.contains(&v.as_str()));
+    let wanted = required || (low_default && !learned.refused);
+    let maximum = listed.and_then(|l| l.output).filter(|_| wanted);
     // A zero is a typo no provider accepts, so it counts as unset.
     let (tokens, source) = if let Some(n) = entry.max_tokens.filter(|n| *n > 0) {
         (n, Source::Configured)
     } else if let Some(n) = maximum {
-        let n = u32::try_from(n).unwrap_or(AUTO_CEILING);
-        (n.min(AUTO_CEILING), Source::Catalog)
-    } else if required && learned.raise && !learned.refused {
-        (AUTO_CEILING, Source::Guess)
+        (u32::try_from(n).unwrap_or(most).min(most), Source::Catalog)
     } else if required {
-        (GUESSED_CEILING, Source::Guess)
+        let n = if learned.raise { most } else { GUESSED_CEILING };
+        (n, Source::Guess)
     } else {
         return None;
     };
@@ -214,28 +221,24 @@ fn named_maximum(body: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
-/// Learn from a refused request. `true` = the next attempt sends something
-/// else. A refusal is free and arrives before any output, so it is safe to
-/// send the request again.
-fn learn_refusal(entry: &ModelEntry, ceiling: Ceiling, sent: u32, body: &str) -> bool {
+/// Learn from a refused request. Returns the most to ask for instead, or
+/// `None` when the refusal is not about a ceiling MUR may lower.
+fn learn_refusal(entry: &ModelEntry, source: Source, sent: u32, body: &str) -> Option<u32> {
     if !body.contains("max_tokens") {
-        return false;
+        return None;
     }
-    let named = named_maximum(body).filter(|m| (1..sent).contains(m));
-    if named.is_none() && (ceiling.source == Source::Configured || learned(entry).refused) {
-        return false;
+    if let Some(m) = named_maximum(body).filter(|m| (1..sent).contains(m)) {
+        learn(entry, |l| l.max = Some(m));
+        return Some(m);
     }
-    tracing::warn!(
-        model = %entry.model,
-        sent,
-        maximum = named,
-        "provider refused this output ceiling; using a smaller one"
-    );
-    learn(entry, |l| match named {
-        Some(m) => l.max = Some(m),
-        None => l.refused = true,
-    });
-    true
+    if source == Source::Configured {
+        return None;
+    }
+    // A full window is about this prompt. The next one may be shorter.
+    if !body.contains(OVER_WINDOW) {
+        learn(entry, |l| l.refused = true);
+    }
+    Some(GUESSED_CEILING)
 }
 
 struct OutputCeiling {
@@ -245,35 +248,54 @@ struct OutputCeiling {
 }
 
 impl OutputCeiling {
+    /// What to send with `req`, at most `most`, and who chose it. `None` when
+    /// the request names its own value or this model is sent none.
+    fn ask(&self, req: &LlmRequest, most: u32) -> Option<(u32, Source)> {
+        let ceiling =
+            ceiling_for(&self.entry, &self.mur_home).filter(|_| req.max_tokens.is_none())?;
+        Some((ceiling.fit(req).min(most), ceiling.source))
+    }
+
     async fn call(
         &self,
         req: LlmRequest,
         sink: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     ) -> Result<LlmResponse, LlmError> {
+        let mut asked = self.ask(&req, u32::MAX);
         let mut refusals = 0;
         loop {
-            let ceiling =
-                ceiling_for(&self.entry, &self.mur_home).filter(|_| req.max_tokens.is_none());
-            let sent = ceiling.map(|c| c.fit(&req));
             let mut attempt = req.clone();
-            attempt.max_tokens = req.max_tokens.or(sent);
-            tracing::debug!(model = %self.entry.model, max_tokens = attempt.max_tokens, ?ceiling);
+            attempt.max_tokens = req.max_tokens.or(asked.map(|(n, _)| n));
+            tracing::debug!(model = %self.entry.model, max_tokens = attempt.max_tokens, ?asked);
             let result = match &sink {
                 Some(s) => self.inner.generate_stream(attempt, s.clone()).await,
                 None => self.inner.generate(attempt).await,
             };
-            let (Some(ceiling), Some(sent)) = (ceiling, sent) else {
+            let Some((sent, source)) = asked else {
                 return result;
             };
             match &result {
-                Err(LlmError::Rejected(_, body))
-                    if refusals < MAX_REFUSALS
-                        && learn_refusal(&self.entry, ceiling, sent, body) =>
-                {
-                    refusals += 1;
-                    continue;
+                Err(LlmError::Rejected(_, body)) if refusals < MAX_REFUSALS => {
+                    let next = learn_refusal(&self.entry, source, sent, body)
+                        .map(|most| self.ask(&req, most));
+                    // A refusal is free and arrives before any output, so it is
+                    // safe to send the request again. It only helps with a
+                    // smaller value, or none.
+                    if let Some(next) = next
+                        && next.is_none_or(|(n, _)| n < sent)
+                    {
+                        tracing::warn!(
+                            model = %self.entry.model,
+                            sent,
+                            next = next.map(|(n, _)| n),
+                            "provider refused this output ceiling; trying a smaller one, or none"
+                        );
+                        asked = next;
+                        refusals += 1;
+                        continue;
+                    }
                 }
-                Ok(r) if r.truncated_by_max_tokens() && ceiling.source == Source::Guess => {
+                Ok(r) if r.stop_reason == StopReason::MaxTokens && source == Source::Guess => {
                     learn(&self.entry, |l| l.raise = true);
                 }
                 _ => {}

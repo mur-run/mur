@@ -350,7 +350,7 @@ impl TaskRunner {
             // persisted history — instead of passing truncated text off as a
             // complete answer (#715).
             let mut resp = resp;
-            if resp.truncated_by_max_tokens() {
+            if resp.stop_reason.hit_limit() {
                 self.mark_max_tokens_truncation(task_id, &mut resp);
                 if let Some(s) = &sink {
                     let _ = s
@@ -466,7 +466,9 @@ impl TaskRunner {
                 }
                 ledger.iterations = iteration;
                 ledger.stop = match resp.stop_reason {
-                    StopReason::MaxTokens => crate::turn_ledger::StopKind::MaxTokens,
+                    StopReason::MaxTokens | StopReason::ContextFull => {
+                        crate::turn_ledger::StopKind::MaxTokens
+                    }
                     // Not `EndTurn`: nothing ended the turn, the stream went
                     // quiet. The ledger is a durable audit record and this is
                     // the only place that distinction survives.

@@ -2,7 +2,7 @@
 //! usable: tell the model why, and stop once that keeps happening.
 
 use super::*;
-use crate::llm::{LlmResponse, StopReason};
+use crate::llm::LlmResponse;
 
 /// Unusable responses in a row before the turn stops. Each one can cost the
 /// model's whole ceiling, and a model that failed three times fails again.
@@ -16,7 +16,7 @@ const NOTICE: &str = "⚠ A response was cut off at the model's output limit thi
 /// its text is kept and marked.
 pub(super) fn guidance(resp: &LlmResponse, ceiling: Option<u32>) -> Option<String> {
     let in_tool_call = !resp.tool_calls.is_empty();
-    if resp.stop_reason != StopReason::MaxTokens || (!in_tool_call && !resp.text.is_empty()) {
+    if !resp.stop_reason.hit_limit() || (!in_tool_call && !resp.text.is_empty()) {
         return None;
     }
     let mut out = String::from(if in_tool_call {
