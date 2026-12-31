@@ -12,6 +12,9 @@ const ELSEWHERE_CHECK_MS = 1000;
  *  brief failure must not hide an answer, but an agent that is gone stays gone. */
 const LAST_LOOK_TRIES = 10;
 
+/** Fewer pixels than this are a remainder, not a move: scrolling may round to whole ones. */
+const MOVE_PX = 1;
+
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
 
 interface HitlAnswer {
@@ -24,6 +27,8 @@ function place(card: Element, log: Element) {
   const [c, l] = [card.getBoundingClientRect(), log.getBoundingClientRect()];
   return { top: c.top - l.top, whole: c.top >= l.top && c.bottom <= l.bottom, any: c.bottom > l.top && c.top < l.bottom };
 }
+
+const sizeOf = (log: Element) => `${log.clientWidth}x${log.clientHeight}`;
 
 /** Looked up in the page: while React draws the log, refs to the cards may be unset. */
 const cardsIn = (log: Element) => [...log.querySelectorAll<HTMLElement>("[data-hitl-id]")];
@@ -91,34 +96,68 @@ export function useChatApprovals(
   const shownRef = useRef<string | null>(null);
   // Where the cards were when the log last came to rest.
   const seen = useRef(new Map<Element, ReturnType<typeof place>>());
+  const seenSize = useRef("");
+  const seenTop = useRef(0);
   const { moved, onClickCapture } = useSwapGuard();
   const { messages, busy, streaming } = content;
   const rest = useCallback(() => {
     const log = logRef.current;
     if (!log) return;
     const before = seen.current;
+    seenSize.current = sizeOf(log);
+    seenTop.current = log.scrollTop;
     seen.current = new Map(cardsIn(log).map((el) => {
       const [was, at] = [before.get(el), place(el, log)];
-      // The log scrolls in whole pixels. Taking the remainder for a move by the
-      // reader would let the card creep away as the text grows.
-      return [el, was && Math.abs(at.top - was.top) < 1 ? { ...at, top: was.top } : at];
+      // Taking the remainder for a move by the reader would let the card creep
+      // away as the text grows.
+      return [el, was && Math.abs(at.top - was.top) < MOVE_PX ? { ...at, top: was.top } : at];
     }));
   }, []);
-  /** The log, or a card in it, was drawn again. Whatever changed, keep the held
-   *  card where it is; a card that moved all the same takes no click for a while. */
+  /** How far a card went since then; NaN for a new one, which was nowhere before. */
+  const shift = useCallback((el: Element, log: Element) => place(el, log).top - (seen.current.get(el)?.top ?? NaN), []);
+  /** Cards that are not where they were take no click for a while. */
+  const guard = useCallback((log: Element) => {
+    for (const el of cardsIn(log)) if (Math.abs(shift(el, log)) >= MOVE_PX) moved(el);
+    rest();
+  }, [moved, rest, shift]);
+  /** Did a new size of the log leave `card` where it was in the content? Then only
+   *  scrolling moved it on the screen, and that may have been the reader's. */
+  const onlyScrolled = useCallback((card: Element, log: Element) => {
+    const inContent = shift(card, log) + log.scrollTop - seenTop.current;
+    return sizeOf(log) !== seenSize.current && Math.abs(inContent) < MOVE_PX;
+  }, [shift]);
+  /** The log, or a card in it, was drawn again or has a new size. Whatever changed,
+   *  keep the held card where it is, unless that takes back what the reader
+   *  scrolled; one that moved all the same is guarded. */
   const drawn = useCallback(() => {
     const log = logRef.current;
     if (!log) return;
-    // NaN for a new card, which was nowhere before.
-    const shift = (el: Element) => place(el, log).top - (seen.current.get(el)?.top ?? NaN);
     const held = cardIn(log, shownRef.current);
-    if (held && seen.current.get(held)?.any) log.scrollTop += shift(held);
-    for (const el of cardsIn(log)) if (Math.abs(shift(el)) >= 1) moved(el);
-    rest();
-  }, [moved, rest]);
+    if (held && seen.current.get(held)?.any && !onlyScrolled(held, log)) log.scrollTop += shift(held, log);
+    guard(log);
+  }, [guard, onlyScrolled, shift]);
+  /** A log that gets taller at its end scrolls by itself, and that may be reported
+   *  before the new size is. Only guard then: the reader may be scrolling too. */
+  const onScroll = useCallback(() => {
+    const log = logRef.current;
+    if (log && sizeOf(log) !== seenSize.current) guard(log);
+    else rest();
+  }, [guard, rest]);
+  // The window, or what is below the log, can change its size without drawing it.
+  useLayoutEffect(() => {
+    if (!logRef.current) return;
+    const watch = new ResizeObserver(drawn);
+    watch.observe(logRef.current);
+    return () => watch.disconnect();
+  }, [drawn]);
   // Cards left over from an earlier turn hold nothing. The next reply pushes them
-  // on for as long as it runs, and they must not be out of reach all that time.
-  useLayoutEffect(() => (shownRef.current === null ? rest() : drawn()));
+  // on for as long as it runs, and they must not be out of reach all that time. A
+  // new size of the log is over soon, so that guards them too.
+  useLayoutEffect(() => {
+    const log = logRef.current;
+    if (log && shownRef.current === null && sizeOf(log) === seenSize.current) rest();
+    else drawn();
+  });
   // An approval has a countdown, so it must not land off-screen. Show it from its
   // top, since a long command must be read from the start. Once nothing holds the
   // log, follow the latest content again.
@@ -155,7 +194,7 @@ export function useChatApprovals(
     endRef,
     release,
     /** For the log itself. */
-    logProps: { ref: logRef, onClickCapture, onScroll: rest },
+    logProps: { ref: logRef, onClickCapture, onScroll },
     /** What `HitlCard` needs to know from the rest of the log. */
     cardProps: (req: HitlRequest) => ({
       answeredElsewhere: elsewhere.get(req.hitl_id),

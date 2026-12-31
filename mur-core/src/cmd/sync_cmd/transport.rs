@@ -1,4 +1,6 @@
 use super::workflow_base::{NotPushed, base_sha256, mark_synced};
+use super::workflow_lock::WorkflowLock;
+use super::workflow_sent::Sent;
 use super::*;
 
 /// Detect the default branch name (main or master).
@@ -281,6 +283,11 @@ pub(super) fn md5_simple(s: &str) -> u64 {
     hasher.finish()
 }
 
+const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Shorter than the whole timeout, so that a connection that was never made is
+/// told apart from a reply that was lost.
+const UPLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Push unsynced workflows to the cloud server.
 /// Uses `.synced` marker files in `~/.mur/workflows/` to track which have been pushed.
 /// Each upload names the version it is based on, so the server can refuse one
@@ -297,10 +304,16 @@ pub(super) async fn push_unsynced_workflows(
         return Ok(NotPushed::default());
     }
 
+    let _lock = WorkflowLock::acquire(&workflows_dir).await?;
+
     let device_id = crate::auth::get_device_id();
     let device_name = crate::auth::get_device_name();
     let device_os = crate::auth::get_device_os();
     let url = format!("{}/api/v1/workflows", server_url);
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(UPLOAD_CONNECT_TIMEOUT)
+        .build()?;
 
     let mut pushed = 0usize;
     let mut not_pushed = NotPushed::default();
@@ -318,11 +331,14 @@ pub(super) async fn push_unsynced_workflows(
 
         // Check .synced marker — skip if content hasn't changed
         let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
-        // Read before the content. A pull by another `mur` process writes the
-        // base last, so this order can pair new content with an old base,
-        // which is at worst refused, but never old content with a new base,
-        // which would replace the version just pulled.
+        // Read before the content. The lock keeps other pulls out, except
+        // those of an older MUR. They write the marker last, so if one runs
+        // now, this order pairs its new content with the old base, which the
+        // server refuses unless it stores that base again. The other order
+        // could pair the old content with the new base and replace the version
+        // just pulled.
         let base = base_sha256(&workflows_dir, &name);
+        let sent = Sent::read(&workflows_dir, &name);
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(e) => {
@@ -344,26 +360,40 @@ pub(super) async fn push_unsynced_workflows(
             continue;
         }
 
-        // POST workflow YAML to server
-        let payload = serde_json::json!({
-            "name": name,
-            "yaml_content": content,
-            "base_sha256": base,
-        });
-        let body = serde_json::to_string(&payload)?;
-
-        let client = reqwest::Client::new();
-        let resp = client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .header("Authorization", format!("Bearer {}", token))
-            .header("X-Device-ID", &device_id)
-            .header("X-Device-Name", &device_name)
-            .header("X-Device-OS", &device_os)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await;
+        // Before the request, so that it also holds if this process is stopped
+        // while it waits.
+        sent.with(&content).save_or_warn(&workflows_dir, &name);
+        let post = |base: String| {
+            let payload = serde_json::json!({
+                "name": name,
+                "yaml_content": content,
+                "base_sha256": base,
+            });
+            client
+                .post(&url)
+                .timeout(UPLOAD_TIMEOUT)
+                .header("Authorization", format!("Bearer {}", token))
+                .header("X-Device-ID", &device_id)
+                .header("X-Device-Name", &device_name)
+                .header("X-Device-OS", &device_os)
+                .json(&payload)
+                .send()
+        };
+        let refused = |resp: &reqwest::Result<reqwest::Response>| matches!(resp, Ok(r) if r.status() == reqwest::StatusCode::CONFLICT);
+        let others = sent.other_bases(&base, &content);
+        let mut resp = post(base).await;
+        // The server may hold an earlier upload from here whose reply was
+        // lost. The file was edited from that, so it is a valid base too.
+        for earlier in others {
+            if !refused(&resp) {
+                break;
+            }
+            resp = post(earlier).await;
+        }
+        // Certainly not stored, so it must not push out an upload that may be.
+        if refused(&resp) || matches!(&resp, Err(e) if e.is_connect()) {
+            sent.save_or_warn(&workflows_dir, &name);
+        }
 
         match resp {
             Ok(r) if r.status().is_success() => {

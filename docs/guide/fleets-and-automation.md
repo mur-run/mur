@@ -80,7 +80,13 @@
   run keeps the last report, names the unresolved citations and ends as
   `unsourced`, not as converged. `mur fleet set-loop` refuses a
   value that would be silently reinterpreted: a calendar date is not a deadline,
-  a cron expression that can never fire is not a schedule. `mur fleet stop`
+  a cron expression that can never fire is not a schedule. A `cron:` or
+  `interval:` trigger also needs a `done_when` the loop can check itself,
+  `marker:<TEXT>` or `queue-empty`: without one `set-loop` refuses the trigger,
+  the daemon does not start the fleet, and `mur fleet status <name>` gives the
+  reason and the command that fixes it. A fleet that ends on a marker and
+  reports briefly also needs `--min-synthesis-chars 0`, or it can repeat the
+  work until a limit stops it. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.
@@ -155,7 +161,8 @@
   one-line remedy.
 - **A goal for one run, without editing the fleet** — `mur fleet run <name>
   --loop --goal "<text>"` loops toward that goal instead of the standing one
-  in `fleet.yaml`, which is left untouched. An agent's `fleet_run` tool does
+  in `fleet.yaml`, which is left untouched. A `done_when: queue-empty` fleet
+  runs it once, after the queued jobs. An agent's `fleet_run` tool does
   the same with `goal`; its new `job` field is the one-shot task (passing
   `goal` alone used to run it as a one-shot job).
 - **`parallel_jobs` from a sandboxed agent goes through the daemon** — the

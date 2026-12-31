@@ -3,7 +3,8 @@
 
 use super::super::{DeviceSyncDirection, device_sync, push_unsynced_workflows};
 use super::*;
-use crate::cmd::sync_cmd::workflow_pull::HeldBack;
+use crate::cmd::sync_cmd::workflow_lock::{WorkflowLock, lock_path};
+use crate::cmd::sync_cmd::workflow_pull::{HeldBack, pull_workflows};
 use mur_common::test_env::EnvGuard;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,13 @@ struct State {
     after_list: Option<(String, String)>,
     /// Store the next upload, but answer with an error.
     lose_reply: bool,
+    /// Answer the next upload with an error and do not store it yet.
+    delay_upload: bool,
+    /// Answer the next list this much later, with what is stored now.
+    slow_list: Option<std::time::Duration>,
+    /// Must be locked during every request.
+    lock: Option<PathBuf>,
+    requests_without_lock: usize,
     /// The `base_sha256` of every upload.
     bases: Vec<String>,
 }
@@ -33,6 +41,12 @@ struct Rule(Arc<Mutex<State>>);
 impl Respond for Rule {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let mut state = self.0.lock().unwrap();
+        if let Some(path) = &state.lock {
+            let file = std::fs::File::options().write(true).open(path);
+            // No file yet means that nobody has taken the lock.
+            let held = file.is_ok_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err());
+            state.requests_without_lock += usize::from(!held);
+        }
         if request.method.as_str() == "GET" {
             let data: Vec<_> = state
                 .stored
@@ -47,7 +61,8 @@ impl Respond for Rule {
             }
             let meta = serde_json::json!({"total": data.len()});
             return ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"data": data, "meta": meta}));
+                .set_body_json(serde_json::json!({"data": data, "meta": meta}))
+                .set_delay(state.slow_list.take().unwrap_or_default());
         }
         let body: serde_json::Value = request.body_json().unwrap();
         let field = |key: &str| body[key].as_str().expect(key).to_string();
@@ -59,6 +74,9 @@ impl Respond for Rule {
             && sha256_hex(stored.as_bytes()) != base
         {
             return ResponseTemplate::new(409);
+        }
+        if std::mem::take(&mut state.delay_upload) {
+            return ResponseTemplate::new(500);
         }
         state.stored.insert(name, yaml);
         ResponseTemplate::new(if std::mem::take(&mut state.lose_reply) {
@@ -217,12 +235,105 @@ async fn a_version_stored_between_the_pull_and_the_push_survives() {
     assert_eq!(b.saved(), [wf("b")]);
 }
 
-/// Another `mur` process on the same device pulls a newer version while a push
-/// is reading the file. The FIFO holds the push at that point: it hands over
+#[tokio::test]
+async fn the_lock_is_held_while_the_server_is_asked() {
+    let server = Server::start().await;
+    let d = Device::new(&server);
+    d.edit(&wf("v1"));
+    server.state().lock = Some(lock_path(&d.dir()));
+    d.sync().await;
+    assert_eq!(server.demo(), wf("v1"));
+    assert_eq!(server.state().requests_without_lock, 0);
+    // Free again afterwards.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(lock_path(&d.dir()));
+    fs2::FileExt::try_lock_exclusive(&file.unwrap()).unwrap();
+}
+
+/// The first sync gets a list that is out of date by the time it arrives.
+#[tokio::test]
+async fn a_slow_pull_does_not_undo_a_pull_by_another_process() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    server.state().slow_list = Some(std::time::Duration::from_millis(500));
+    let _env = b.env();
+    let sync = || device_sync(true, DeviceSyncDirection::Both, None);
+    let other = async {
+        // Until the server has answered the first one.
+        while server.state().slow_list.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        server.state().stored.insert("demo".into(), wf("a"));
+        sync().await
+    };
+    let (first, second) = tokio::join!(sync(), other);
+    first.unwrap();
+    second.unwrap();
+    assert_eq!((server.demo(), b.local()), (wf("a"), wf("a")));
+    assert!(b.saved().is_empty());
+}
+
+/// Takes as long as the wait for the lock.
+#[tokio::test]
+async fn nothing_is_synced_while_another_process_holds_the_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::set([("MUR_HOME", home.path())]);
+    let dir = home.path().join("workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("demo.yaml"), wf("b")).unwrap();
+    let _held = WorkflowLock::acquire(&dir).await.unwrap();
+
+    // Any request would fail with another error.
+    let url = "http://127.0.0.1:1";
+    let client = reqwest::Client::new();
+    let (pull, push) = tokio::join!(
+        pull_workflows(home.path(), &client, url, "t", None),
+        push_unsynced_workflows(url, "t", true, &HeldBack::Nothing),
+    );
+    for error in [pull.unwrap_err(), push.unwrap_err()] {
+        assert!(
+            error.to_string().contains("another `mur` process"),
+            "{error:#}"
+        );
+    }
+    assert!(!dir.join("demo.synced-sent").exists());
+}
+
+/// The state after a pull that wrote the file and was stopped before it wrote
+/// the markers.
+#[tokio::test]
+async fn an_interrupted_pull_does_not_replace_a_newer_version() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("a"));
+    server.state().stored.insert("demo".into(), wf("a2"));
+    assert_eq!(b.push().await, ["demo"]);
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("a2"), wf("a2")));
+}
+
+/// The uploads on record must not count for a file that a pull wrote.
+#[tokio::test]
+async fn a_pull_keeps_the_file_if_the_record_cannot_be_removed() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    std::fs::create_dir(b.dir().join("demo.synced-sent")).unwrap();
+    server.state().stored.insert("demo".into(), wf("a"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("a"), wf("v1")));
+    assert_eq!(
+        base_sha256(&b.dir(), "demo"),
+        sha256_hex(wf("v1").as_bytes())
+    );
+}
+
+/// An older MUR, which takes no lock, pulls a newer version while a push is
+/// reading the file. The FIFO holds the push at that point: it hands over
 /// the old content only after the markers of the new version are written.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_pull_by_another_process_during_a_push_does_not_lose_its_version() {
+async fn a_pull_by_an_older_mur_during_a_push_does_not_lose_its_version() {
     let server = Server::start().await;
     let (a, b) = two_devices(&server).await;
     a.edit(&wf("a"));
@@ -330,6 +441,141 @@ async fn an_upload_whose_reply_was_lost_is_not_a_conflict() {
         assert_eq!(server.demo(), wf("b2"));
         assert!(b.saved().is_empty());
     }
+}
+
+/// Like above, but the workflow is edited again before anything is retried.
+#[tokio::test]
+async fn an_edit_after_a_lost_reply_is_not_a_conflict() {
+    for synced_before in [false, true] {
+        for pull_first in [false, true] {
+            let server = Server::start().await;
+            let b = Device::new(&server);
+            if synced_before {
+                b.edit(&wf("v1"));
+                b.sync().await;
+            }
+            // Two in a row: the second is refused, then stored on the retry.
+            for version in ["b", "b2"] {
+                b.edit(&wf(version));
+                server.state().lose_reply = true;
+                assert!(b.push().await.is_empty());
+                assert_eq!(server.demo(), wf(version));
+            }
+            b.edit(&wf("b3"));
+            if pull_first {
+                b.sync().await;
+            } else {
+                assert!(b.push().await.is_empty());
+            }
+            assert_eq!((server.demo(), b.local()), (wf("b3"), wf("b3")));
+            assert!(b.saved().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_reply_does_not_hide_a_newer_version_from_elsewhere() {
+    let server = Server::start().await;
+    let (a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().lose_reply = true;
+    b.push().await;
+    a.sync().await;
+    a.edit(&wf("a"));
+    assert!(a.push().await.is_empty());
+    b.edit(&wf("b2"));
+    assert_eq!(b.push().await, ["demo"]);
+    assert_eq!(server.demo(), wf("a"));
+    b.sync().await;
+    assert_eq!(b.local(), wf("a"));
+    assert_eq!(b.saved(), [wf("b2")]);
+}
+
+/// The edit undoes the upload, so the file matches the last synced version.
+#[tokio::test]
+async fn undoing_an_upload_whose_reply_was_lost_is_kept() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().lose_reply = true;
+    b.push().await;
+    b.edit(&wf("v1"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("v1"), wf("v1")));
+    assert!(b.saved().is_empty());
+}
+
+#[tokio::test]
+async fn a_fix_follows_a_broken_upload_whose_reply_was_lost() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit("steps: [");
+    server.state().lose_reply = true;
+    b.push().await;
+    b.edit(&wf("fixed"));
+    b.sync().await;
+    assert_eq!(server.demo(), wf("fixed"));
+}
+
+/// An upload that was certainly not stored leaves the record as it was.
+#[tokio::test]
+async fn an_upload_that_was_not_stored_is_not_recorded() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    let record = || std::fs::read_to_string(b.dir().join("demo.synced-sent")).unwrap();
+    b.edit(&wf("b"));
+    server.state().lose_reply = true;
+    b.push().await;
+    let before = record();
+    assert!(before.contains(&sha256_hex(wf("b").as_bytes())));
+
+    b.edit(&wf("b2"));
+    {
+        let _env = b.env();
+        // Port 1 refuses the connection.
+        push_unsynced_workflows("http://127.0.0.1:1", "t", true, &HeldBack::Nothing)
+            .await
+            .unwrap();
+    }
+    assert_eq!(record(), before);
+
+    server.state().stored.insert("demo".into(), wf("a"));
+    assert_eq!(b.push().await, ["demo"]);
+    assert_eq!(record(), before);
+}
+
+/// The upload is still under way when its edit is undone and synced.
+#[tokio::test]
+async fn an_upload_that_arrives_after_its_edit_was_undone_is_not_a_conflict() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().delay_upload = true;
+    b.push().await;
+    assert_eq!(server.demo(), wf("v1"));
+    b.edit(&wf("v1"));
+    b.sync().await;
+    server.state().stored.insert("demo".into(), wf("b"));
+    b.edit(&wf("v2"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("v2"), wf("v2")));
+    assert!(b.saved().is_empty());
+}
+
+/// A file that a pull wrote is not an edit of an earlier upload.
+#[tokio::test]
+async fn a_pulled_file_does_not_replace_an_earlier_upload() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().delay_upload = true;
+    b.push().await;
+    std::fs::remove_file(b.dir().join("demo.yaml")).unwrap();
+    b.sync().await;
+    assert_eq!(b.local(), wf("v1"));
+    server.state().stored.insert("demo".into(), wf("b"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("b"), wf("b")));
 }
 
 #[tokio::test]

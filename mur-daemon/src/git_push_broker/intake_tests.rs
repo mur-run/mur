@@ -48,7 +48,7 @@ fn status(home: &Path, request_id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn panics_on_poison(
+fn decide_panics_on_poison(
     home: &Path,
     cfg: &Config,
     slot: &BrokerSlot,
@@ -63,11 +63,15 @@ fn panics_on_poison(
 #[test]
 fn a_request_that_panics_is_answered_and_dropped_and_the_others_are_served() {
     let (h, id) = home();
-    // Listing order is not defined, so neighbours on both sides by name.
+    // Served in name order, so "z" comes after the panic.
     for r in ["a", POISON, "z"] {
         drop_request(h.path(), &id, r);
     }
-    sweep_deciding(h.path(), &BrokerSlot::default(), panics_on_poison);
+    let steps = Steps {
+        decide: decide_panics_on_poison,
+        ..STEPS
+    };
+    sweep_steps(h.path(), &BrokerSlot::default(), &steps);
 
     assert_eq!(
         std::fs::read_dir(inbox(h.path())).unwrap().count(),
@@ -87,15 +91,66 @@ fn a_request_that_panics_is_answered_and_dropped_and_the_others_are_served() {
     }
 }
 
+fn verify_panics_on_poison(
+    path: &Path,
+    agent: &str,
+    pubkey: &[u8; 32],
+) -> Result<RequestFile, RequestFileError> {
+    assert!(path.file_stem().unwrap() != POISON, "poison");
+    verify_request(path, agent, pubkey)
+}
+
+/// Nothing catches this panic inside `intake_one`, so only unwinding can remove the files.
+#[test]
+fn a_request_that_panics_before_it_is_verified_is_dropped_without_an_answer() {
+    let (h, id) = home();
+    for r in ["a", POISON, "z"] {
+        drop_request(h.path(), &id, r);
+    }
+    let steps = Steps {
+        verify: verify_panics_on_poison,
+        ..STEPS
+    };
+    sweep_steps(h.path(), &BrokerSlot::default(), &steps);
+
+    assert_eq!(std::fs::read_dir(inbox(h.path())).unwrap().count(), 0);
+    assert_eq!(status(h.path(), POISON), "", "it was never verified");
+    for r in ["a", "z"] {
+        assert_eq!(
+            status(h.path(), r),
+            "state: rejected\ncode: not_enrolled\n",
+            "{r}"
+        );
+    }
+}
+
+fn decide_panics_holding_the_store(
+    home: &Path,
+    _: &Config,
+    slot: &BrokerSlot,
+    _: &str,
+    _: &RequestFile,
+    _: Option<&Path>,
+) -> Result<String, String> {
+    slot.get(home)
+        .unwrap()
+        .store()
+        .panic_while_locked_for_test()
+}
+
 #[test]
 fn a_panic_drops_the_broker_so_a_poisoned_store_is_not_reused() {
     let (h, id) = home();
     let slot = BrokerSlot::default();
     let before = slot.get(h.path()).unwrap();
     drop_request(h.path(), &id, POISON);
-    sweep_deciding(h.path(), &slot, panics_on_poison);
+    let steps = Steps {
+        decide: decide_panics_holding_the_store,
+        ..STEPS
+    };
+    sweep_steps(h.path(), &slot, &steps);
+    assert!(before.store().list_pending().is_err(), "really poisoned");
     let after = slot.get(h.path()).unwrap();
-    assert!(!Arc::ptr_eq(&before, &after));
     after.store().list_pending().unwrap();
 }
 

@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::tree_path::{blocking_parent, files_below, is_real_dir, read_dir};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -139,7 +140,7 @@ impl UndoStore {
         std::fs::create_dir_all(self.root.join(TURNS_DIR))?;
         let mut entries = Vec::with_capacity(files.len());
         for rel in files {
-            entries.push(self.snapshot_one(rel, &project.join(rel), &track.join(rel))?);
+            entries.push(self.snapshot_one(rel, project, track)?);
         }
         let manifest = TurnManifest {
             turn: turn.to_string(),
@@ -152,7 +153,7 @@ impl UndoStore {
         Ok(manifest)
     }
 
-    fn snapshot_one(&self, rel: &Path, before: &Path, after: &Path) -> Result<Entry> {
+    fn snapshot_one(&self, rel: &Path, project: &Path, track: &Path) -> Result<Entry> {
         let skip = |reason: &str| Entry {
             path: rel.to_path_buf(),
             kind: EntryKind::Skipped,
@@ -160,16 +161,33 @@ impl UndoStore {
             after: None,
             reason: Some(reason.to_string()),
         };
-        let before_bytes = match before_state(before)? {
-            Before::Absent => None,
-            Before::Storable(b) => Some(b),
-            Before::Refused(why) => return Ok(skip(&why)),
+        let before = project.join(rel);
+        let after_hash = after_state(track, rel)?;
+        // A directory the turn replaced: its files are entries of their own,
+        // and undo has to clear the place before it can restore them.
+        if is_real_dir(&before) && after_hash.as_deref().is_some_and(|h| h != AFTER_DIRECTORY) {
+            return Ok(Entry {
+                path: rel.to_path_buf(),
+                kind: EntryKind::Added,
+                before: None,
+                after: after_hash,
+                reason: None,
+            });
+        }
+        let before_bytes = if blocking_parent(project, rel).is_some() {
+            None
+        } else {
+            match before_state(&before)? {
+                Before::Absent => None,
+                Before::Storable(b) => Some(b),
+                Before::Refused(why) => return Ok(skip(&why)),
+            }
         };
-        let after_hash = after_state(after)?;
         // The original bytes are kept whatever replaced them (#3257); only a
         // new link or directory has nothing to keep.
         if before_bytes.is_none()
-            && let Shape::Other(what) = regular_file(after)?
+            && after_hash.is_some()
+            && let Shape::Other(what) = regular_file(&track.join(rel))?
         {
             return Ok(skip(&format!("{what} after the turn")));
         }
@@ -243,7 +261,7 @@ impl UndoStore {
     pub fn drift(&self, m: &TurnManifest) -> Result<Vec<Drift>> {
         let mut out = Vec::new();
         for e in m.restorable() {
-            let now = after_state(&m.project.join(&e.path))?;
+            let now = after_state(&m.project, &e.path)?;
             if now != e.after {
                 out.push(Drift {
                     path: e.path.clone(),
@@ -257,20 +275,26 @@ impl UndoStore {
     /// Put the project back to the turn's before-state. Last write wins:
     /// the caller is expected to have shown [`Self::drift`] first. A second
     /// undo of the same turn is refused, and so is one that would have to
-    /// delete a directory holding files the manifest does not record; that
-    /// is checked before anything is written.
+    /// delete a directory holding files the manifest does not record, or
+    /// write through a symlink it does not record; that is checked before
+    /// anything is written.
     pub fn undo(&self, m: &mut TurnManifest) -> Result<UndoReport> {
         if let Some(at) = &m.undone_at {
             bail!("turn {} was already undone at {at}", m.turn);
         }
-        check_directories(m)?;
+        check_places(m)?;
         let mut report = UndoReport::default();
         // Added files go first: they may be inside a directory that stands
         // where a file has to be restored.
         for e in m.entries.iter().filter(|e| e.kind == EntryKind::Added) {
+            let dst = m.project.join(&e.path);
+            if is_real_dir(&dst) {
+                let why = "a directory is there now".to_string();
+                report.skipped.push((e.path.clone(), why));
+                continue;
+            }
             // Below a symlink it is somebody else's file, not the turn's.
-            if !below_symlink(&m.project, &e.path) {
-                let dst = m.project.join(&e.path);
+            if blocking_parent(&m.project, &e.path).is_none() {
                 match std::fs::remove_file(&dst) {
                     Err(err) if !is_absent(&err) => {
                         return Err(err).with_context(|| format!("remove {}", dst.display()));
@@ -342,8 +366,13 @@ fn before_state(p: &Path) -> Result<Before> {
     })
 }
 
-/// What is at `p` now, in the form of [`Entry::after`].
-fn after_state(p: &Path) -> Result<Option<String>> {
+/// What is at `rel` in the tree at `root` now, in the form of
+/// [`Entry::after`].
+fn after_state(root: &Path, rel: &Path) -> Result<Option<String>> {
+    if blocking_parent(root, rel).is_some() {
+        return Ok(None);
+    }
+    let p = &root.join(rel);
     Ok(match regular_file(p)? {
         Shape::Absent => None,
         Shape::Regular(b) => Some(hex_sha256(&b)),
@@ -356,40 +385,47 @@ fn after_state(p: &Path) -> Result<Option<String>> {
     })
 }
 
-/// A file cannot be put back over a directory with content in it. Refuse
-/// unless all of that content is what the turn added.
-fn check_directories(m: &TurnManifest) -> Result<()> {
-    let added: HashSet<PathBuf> = m
+/// Refuse an undo that cannot put every file back in its place: below a
+/// symlink or file the turn did not put there, or over a directory whose
+/// content is not all the turn's.
+fn check_places(m: &TurnManifest) -> Result<()> {
+    let added: HashSet<&Path> = m
         .entries
         .iter()
         .filter(|e| e.kind == EntryKind::Added)
-        .map(|e| m.project.join(&e.path))
+        .map(|e| e.path.as_path())
         .collect();
     for e in m.restorable().filter(|e| e.kind != EntryKind::Added) {
-        let dst = m.project.join(&e.path);
-        if !is_real_dir(&dst) {
+        if let Some(parent) = blocking_parent(&m.project, &e.path) {
+            if added.contains(parent.as_path()) {
+                continue;
+            }
+            bail!(
+                "cannot restore {}: {} is not a directory now, and this turn's undo did not \
+                 record that; move it away and undo again",
+                e.path.display(),
+                parent.display()
+            );
+        }
+        if !is_real_dir(&m.project.join(&e.path)) {
             continue;
         }
-        let mut stack = vec![dst];
-        while let Some(dir) = stack.pop() {
-            for child in read_dir(&dir)? {
-                if is_real_dir(&child) {
-                    stack.push(child);
-                } else if !added.contains(&child) {
-                    bail!(
-                        "cannot restore {}: a directory is there now and holds {}, which this \
-                         turn's undo did not record; move it away and undo again",
-                        e.path.display(),
-                        child.strip_prefix(&m.project).unwrap_or(&child).display()
-                    );
-                }
-            }
+        if let Some(other) = files_below(&m.project, &e.path)?
+            .iter()
+            .find(|f| !added.contains(f.as_path()))
+        {
+            bail!(
+                "cannot restore {}: a directory is there now and holds {}, which this \
+                 turn's undo did not record; move it away and undo again",
+                e.path.display(),
+                other.display()
+            );
         }
     }
     Ok(())
 }
 
-/// Never deletes a file, so one that appeared after [`check_directories`]
+/// Never deletes a file, so one that appeared after [`check_places`]
 /// makes this fail instead of being lost.
 fn remove_empty_dirs(dir: &Path) -> Result<()> {
     for child in read_dir(dir)? {
@@ -398,24 +434,6 @@ fn remove_empty_dirs(dir: &Path) -> Result<()> {
         }
     }
     std::fs::remove_dir(dir).with_context(|| format!("remove {}", dir.display()))
-}
-
-fn read_dir(dir: &Path) -> Result<Vec<PathBuf>> {
-    std::fs::read_dir(dir)
-        .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect())
-        .with_context(|| format!("read {}", dir.display()))
-}
-
-/// A directory itself, not a symlink to one.
-fn is_real_dir(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
-}
-
-fn below_symlink(project: &Path, rel: &Path) -> bool {
-    rel.ancestors()
-        .skip(1)
-        .filter(|a| !a.as_os_str().is_empty())
-        .any(|a| project.join(a).is_symlink())
 }
 
 /// Nothing at the path, including because a parent is a file.

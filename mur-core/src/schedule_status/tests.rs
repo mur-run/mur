@@ -37,7 +37,9 @@ fn every_item_either_has_a_next_fire_or_says_why_not() {
         fs::create_dir_all(&d).unwrap();
         fs::write(
             d.join("fleet.yaml"),
-            format!("name: {name}\nchannel_id: fleet-{name}\nloop:\n  trigger: \"{trigger}\"\n"),
+            format!(
+                "name: {name}\nchannel_id: fleet-{name}\nloop:\n  trigger: \"{trigger}\"\n  done_when: queue-empty\n"
+            ),
         )
         .unwrap();
     }
@@ -62,7 +64,7 @@ fn an_interval_fleet_with_a_last_run_gets_real_fire_times() {
     fs::create_dir_all(&d).unwrap();
     fs::write(
         d.join("fleet.yaml"),
-        "name: paced\nchannel_id: fleet-paced\nloop:\n  trigger: \"interval:30m\"\n",
+        "name: paced\nchannel_id: fleet-paced\nloop:\n  trigger: \"interval:30m\"\n  done_when: queue-empty\n",
     )
     .unwrap();
     let ten_min_ago = chrono::Local::now().timestamp() - 600;
@@ -97,7 +99,7 @@ fn an_overdue_interval_fleet_says_it_is_overdue() {
     fs::create_dir_all(&d).unwrap();
     fs::write(
         d.join("fleet.yaml"),
-        "name: stalled\nchannel_id: fleet-stalled\nloop:\n  trigger: \"interval:5m\"\n",
+        "name: stalled\nchannel_id: fleet-stalled\nloop:\n  trigger: \"interval:5m\"\n  done_when: queue-empty\n",
     )
     .unwrap();
     fs::write(
@@ -131,7 +133,7 @@ fn an_interval_fleet_says_why_it_has_no_next_time() {
     fs::create_dir_all(&d).unwrap();
     fs::write(
         d.join("fleet.yaml"),
-        "name: smoke\nchannel_id: fleet-smoke\nloop:\n  trigger: \"interval:30m\"\n",
+        "name: smoke\nchannel_id: fleet-smoke\nloop:\n  trigger: \"interval:30m\"\n  done_when: queue-empty\n",
     )
     .unwrap();
     let st = schedule_status(home.path(), None);
@@ -148,6 +150,33 @@ fn an_interval_fleet_says_why_it_has_no_next_time() {
         next_note.as_deref().unwrap().contains("last run"),
         "{next_note:?}"
     );
+}
+
+/// #3312: the daemon does not start a scheduled fleet whose `done_when` it
+/// cannot check, so a next fire time would be a promise nobody keeps.
+#[test]
+fn a_fleet_the_daemon_refuses_gets_the_reason_instead_of_a_time() {
+    let home = tempfile::tempdir().unwrap();
+    for (name, trigger) in [("nightly", "cron:0 3 * * *"), ("paced", "interval:30m")] {
+        let d = home.path().join("fleets").join(name);
+        write(
+            &d.join("fleet.yaml"),
+            &format!("name: {name}\nchannel_id: fleet-{name}\nloop:\n  trigger: \"{trigger}\"\n"),
+        );
+        fs::write(d.join(".last_run"), Local::now().timestamp().to_string()).unwrap();
+    }
+    let st = schedule_status(home.path(), None);
+    let fleets: Vec<_> = st
+        .schedules
+        .iter()
+        .filter(|s| matches!(s, ScheduleItem::Fleet { .. }))
+        .collect();
+    assert_eq!(fleets.len(), 2, "{fleets:?}");
+    for it in fleets {
+        let (has_fire, note) = next_state(it);
+        assert!(!has_fire, "{it:?}");
+        assert!(note.unwrap().contains("done_when is empty"), "{note:?}");
+    }
 }
 
 #[test]

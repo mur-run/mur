@@ -412,12 +412,22 @@ fn a_reentered_iteration_reuses_its_running_job_and_never_claims_another() {
     let queued = crate::cmd::fleet::jobs::enqueue_job(home.path(), "dev", "next", "cli").unwrap();
 
     let r = resume_from(&cp(Some(&held.id)), None, false).unwrap();
-    let (goal, job) = reentered_goal(home.path(), "dev", "standing", &r).unwrap();
-    assert_eq!(goal, "held");
-    assert_eq!(job.unwrap().id, held.id);
+    let mut iteration = r.iteration;
+    let mut under_way = || under_way(home.path(), "dev", "g", &r, &mut iteration).unwrap();
+    let work = under_way().expect("the job still runs");
+    assert_eq!(
+        (work.goal.as_str(), work.job_id()),
+        ("held", Some(&*held.id))
+    );
     let jobs = crate::cmd::fleet::jobs::list_jobs_raw(home.path(), "dev").unwrap();
     let q = jobs.iter().find(|j| j.id == queued.id).unwrap();
     assert_eq!(q.status, JobStatus::Queued, "the queue was not drained");
+
+    // Settled during the pause: neither it nor its plan is taken up again.
+    held.status = JobStatus::Canceled;
+    crate::cmd::fleet::jobs::save_job(home.path(), "dev", &held).unwrap();
+    assert!(under_way().is_none());
+    assert_eq!(iteration, r.iteration + 1);
 }
 
 #[tokio::test]

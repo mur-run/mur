@@ -70,7 +70,7 @@ impl TaskRunner {
         };
         match llm_result {
             Ok(mut resp) => {
-                if resp.truncated_by_max_tokens() {
+                if resp.stop_reason.hit_limit() {
                     self.mark_max_tokens_truncation(task_id, &mut resp);
                     if let Some(s) = &sink {
                         let _ = s

@@ -203,7 +203,11 @@ async fn a_key_that_cannot_be_read_does_not_show_its_command() {
             m.ask(question(None)).await.unwrap_err(),
             m.clone().with_key_read().unwrap_err(),
         ] {
-            assert!(matches!(e, LocalMediaError::Key { .. }), "{e:?}");
+            // Under the id that `models.yaml` has it, so it can be found there.
+            assert!(
+                matches!(&e, LocalMediaError::Key { model, .. } if model == "m"),
+                "{e:?}"
+            );
             assert!(!format!("{e} {e:?}").contains("hunter2"), "{e:?}");
         }
     }

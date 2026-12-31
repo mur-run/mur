@@ -312,7 +312,10 @@ pub fn sensitive_changes(current: &Fleet, proposed: &Fleet) -> Vec<&'static str>
 /// `loop:`, so the trigger, iteration cap, budget and deadline are limits in
 /// all but name.
 /// `done_when`, `min_synthesis_chars` and `max_unsourced_reports` only tune
-/// convergence, so editing them alone is not a spend change.
+/// convergence, so editing them alone is not a spend change, with one
+/// exception: the daemon starts a scheduled fleet only when its `done_when` can
+/// be checked (#3312), so on such a fleet that edit can switch the schedule on.
+/// Every trigger but `manual` counts as one, so an unknown value is reviewed.
 fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>) -> bool {
     match (current, proposed) {
         (None, None) => false,
@@ -321,6 +324,7 @@ fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>)
                 || a.max_iterations != b.max_iterations
                 || a.budget_usd != b.budget_usd
                 || a.deadline != b.deadline
+                || (b.trigger != "manual" && a.done_when != b.done_when)
         }
         _ => true,
     }

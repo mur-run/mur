@@ -14,6 +14,7 @@ pub mod fleet_dispatch_request;
 pub mod jobs_dispatch_request;
 pub mod signed_request;
 pub mod snapshot_request;
+mod tree_path;
 pub mod turn;
 pub mod zfs_protocol;
 

@@ -51,6 +51,14 @@ Element.prototype.getBoundingClientRect = function () {
   const top = (tops[this.querySelector(".hitl-args")?.textContent ?? ""] ?? 200) - log().scrollTop;
   return { top, bottom: top + 30 } as DOMRect;
 };
+/** Tells the log that its size changed, as browsers do after they laid it out. */
+let reportSize: () => void = () => {};
+globalThis.ResizeObserver = class {
+  constructor(private report: ResizeObserverCallback) {}
+  observe(el: Element) { if (el === log()) reportSize = () => this.report([], this); }
+  unobserve() {}
+  disconnect() {}
+};
 /** As when everything in it fits. */
 const keepLogFromScrolling = () => Object.defineProperty(log(), "scrollTop", { get: () => 0, set: () => {} });
 
@@ -82,12 +90,14 @@ const allow = (card: number, detail?: number) => press(cards()[card].querySelect
 /** Long enough for a card that has just moved to take an answer. */
 const settle = () => wait(1000);
 const allowed = () => invoke.mock.calls.filter(([c]) => c === "agent_hitl_respond").map(([, a]) => (a as { hitlId: string }).hitlId);
-async function send(text: string) {
-  const input = host.querySelector("textarea")!;
-  await act(async () => {
+const type = (text: string) =>
+  act(async () => {
+    const input = host.querySelector("textarea")!;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
+async function send(text: string) {
+  await type(text);
   await press(host.querySelector(".chat__send"));
 }
 
@@ -379,6 +389,208 @@ it("takes a click on a card left over from an earlier turn while the next reply 
   await settle();
   tops = { first: 30 };
   await say("a reply that runs for a long time");
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+/** The log is at its end and gets 20 pixels taller, so the browser scrolls it back by as much. */
+async function growLog(...reports: (() => void)[]) {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 120 });
+  let top = 40;
+  // Its end is as far down as it goes.
+  Object.defineProperty(log(), "scrollTop", { configurable: true, get: () => top, set: (to: number) => (top = Math.min(to, 40)) });
+  for (const report of reports) await act(async () => report());
+}
+const scrolled = () => void log().dispatchEvent(new Event("scroll"));
+
+it.each([
+  ["size, then the scrolling", [() => reportSize(), scrolled]],
+  ["scrolling, then the size", [scrolled, () => reportSize()]],
+])("takes no click on a card right after the log got taller and moved it (reported: %s)", async (_, reports) => {
+  await growLog(...reports);
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await allow(0, 0); // a key is for the button that has the focus
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes a click again once the log has kept its size for a while", async () => {
+  await growLog(() => reportSize(), scrolled);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes a click at once after the reader scrolled, or when a new size moved nothing", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  await settle();
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
+  await act(async () => reportSize());
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes no click on a card right after a new size moved it in a log that cannot scroll", async () => {
+  keepLogFromScrolling();
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await settle();
+  tops = { first: 40 }; // nothing scrolls, so only the size is reported
+  await act(async () => reportSize());
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it.each([
+  ["reported by the browser", () => act(async () => reportSize())],
+  ["found when the chat is drawn", () => say("more")],
+])("takes no click on a card left over from an earlier turn right after a new size moved it (%s)", async (_, notice) => {
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await send("do it differently");
+  await settle();
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 120 });
+  tops = { first: 40 };
+  await notice();
+  expect(log().scrollTop).toBe(0); // it does not hold the log
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("keeps the waiting card in place when a new width wraps the text above it", async () => {
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  tops = { first: 60 };
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(50);
+});
+
+it.each([
+  ["scrolling, then the size", [scrolled, () => reportSize()]],
+  ["size, then the scrolling", [() => reportSize(), scrolled]],
+  ["a draw of the chat, before both", [() => handlers.get("chat-delta")!({ payload: thought }), scrolled, () => reportSize()]],
+])("does not take back what the reader scrolls while the log changes its size (noticed by: %s)", async (_, notices) => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
+  log().scrollTop = 45;
+  for (const notice of notices) await act(async () => notice());
+  expect(log().scrollTop).toBe(45);
+  // Who moved the card cannot be told apart then, so it takes no click for a while.
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("does not take back what the reader scrolls when less than a pixel was left over before", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  let top = 60;
+  Object.defineProperty(log(), "scrollTop", { get: () => top, set: (to: number) => (top = Math.round(to)) });
+  await act(async () => scrolled());
+  tops = { first: 80.4 };
+  await say("more");
+  expect(top).toBe(60);
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
+  top = 45;
+  await act(async () => reportSize());
+  expect(top).toBe(45);
+});
+
+it("keeps the waiting card in place, and takes a click at once, when a line is added to the input field", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  // Measuring the field makes the log taller for a moment, and WebKit scrolls it.
+  const field = host.querySelector("textarea")!;
+  Object.defineProperty(field, "scrollHeight", {
+    get: () => {
+      if (field.style.height === "auto") log().scrollTop = 10;
+      return 90;
+    },
+  });
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 82 });
+  await type("one more\n");
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(60);
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it.each([
+  ["down, and the browser makes up for a part of it", 130, 70],
+  ["up, and the log is now so short that it scrolls by itself", 40, 35],
+])("keeps the waiting card in place when a new width moves it %s", async (_, cardTop, scrollTop) => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  tops = { first: cardTop };
+  Object.defineProperty(log(), "clientWidth", { configurable: true, value: 400 });
+  log().scrollTop = scrollTop;
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(cardTop - 20);
+});
+
+it("does not scroll back when scrolling is reported before a new width that moved the card", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  tops = { first: 90 };
+  Object.defineProperty(log(), "clientWidth", { configurable: true, value: 400 });
+  log().scrollTop = 45;
+  await act(async () => scrolled());
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(45);
+  await allow(0);
+  expect(allowed()).toEqual([]);
+});
+
+it("holds the waiting card against a scroll to the end that is still under way when more text comes", async () => {
+  tops = { first: 30 };
+  await ask({ h1: "first" });
+  log().scrollTop = 15; // not reported yet, and the log keeps its size
+  await say("more");
+  expect(log().scrollTop).toBe(0);
+});
+
+it("takes a click 800 ms after the last of several moves, not after the first", async () => {
+  keepLogFromScrolling();
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await settle();
+  for (const top of [20, 30, 40]) {
+    tops = { first: top };
+    await act(async () => reportSize());
+    await wait(100);
+  }
+  await wait(690);
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await wait(20);
   await allow(0);
   expect(allowed()).toEqual(["h1"]);
 });

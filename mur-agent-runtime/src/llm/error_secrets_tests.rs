@@ -117,6 +117,25 @@ async fn an_error_inside_a_stream_does_not_carry_the_key() {
     );
 }
 
+/// An OpenAI-compatible server reports the same failure as an `error` object
+/// in place of a delta. Its message reaches the error, without the key.
+#[tokio::test]
+async fn an_error_inside_an_openai_stream_does_not_carry_the_key() {
+    let chunk = json!({"error": {
+        "type": "upstream_error", "message": format!("bad key {KEY} for {PATH_SECRET}"),
+    }});
+    let errors = errors(200, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+    let (_, e) = errors.iter().find(|(c, _)| c == "openai stream").unwrap();
+    let shown = format!("{e:?}");
+    assert!(!shown.contains(KEY), "{shown}");
+    assert!(!shown.contains(PATH_SECRET), "{shown}");
+    assert!(shown.contains("bad key"), "{shown}");
+    assert!(
+        matches!(e, LlmError::InvalidResponse(m) if m.starts_with("empty streamed response")),
+        "{shown}"
+    );
+}
+
 /// What `AnthropicClient` returns and logs, streamed or not, when the server
 /// answers 200 with `body`.
 async fn anthropic_on_200(body: &str, stream: bool) -> String {
