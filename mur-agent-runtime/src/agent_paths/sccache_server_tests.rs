@@ -185,10 +185,12 @@ async fn a_build_restarts_the_idle_timer_of_a_running_server() {
     };
     let most_of_the_timeout = Duration::from_secs(5);
     drop(hold_for("cargo build", &s.env).await);
+    let first = s.socket_made_at();
     tokio::time::sleep(most_of_the_timeout).await;
     drop(hold_for("cargo build", &s.env).await);
     tokio::time::sleep(most_of_the_timeout).await;
     assert!(s.is_up(), "the server exited on the timer of its start");
+    assert_eq!(s.socket_made_at(), first, "the server was replaced");
 }
 
 /// The first compile can come later than the idle timeout (#3353).
@@ -274,6 +276,44 @@ async fn a_server_started_during_the_command_is_left_to_exit() {
     assert!(up, "ours did not take over");
 }
 
+/// The same when another command is the first to see that server: it was there
+/// before that command, but not before the one whose `make` may wait for it.
+/// Needs no sccache.
+#[tokio::test]
+async fn a_second_command_does_not_keep_up_the_server_of_the_first() {
+    let d = tempfile::tempdir().unwrap();
+    let (socket, log) = (d.path().join(SOCKET_FILE), d.path().join("log"));
+    // Records its calls and starts nothing.
+    let bin = script_bin(&format!(
+        "echo \"$1\" >> '{}'\n[ \"$1\" != --start-server ]",
+        log.display()
+    ));
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let e = env(&[("PATH", &path), (SOCKET_KEY, &socket.to_string_lossy())]);
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+    let requests = || calls().matches("--show-stats").count();
+
+    let first = hold_for("cargo build", &e).await;
+    assert!(
+        calls().contains("--start-server"),
+        "the stand-in was not run"
+    );
+    let _theirs = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(hold_for("grep cargo x", &e).await);
+    // More than the wait of the first command before it looks again.
+    tokio::time::sleep(FIRST_RETRY * 4).await;
+    assert_eq!(requests(), 0, "the server of the first command was kept up");
+
+    // After the first command nothing waits for that server any more.
+    drop(first);
+    let _third = hold_for("cargo build", &e).await;
+    assert_eq!(requests(), 1, "the server was not kept up");
+}
+
 /// A stuck server with a full backlog: a blocking connect would wait for it
 /// without limit on Linux. Needs no sccache, so it also runs in CI.
 #[tokio::test]
@@ -285,9 +325,11 @@ async fn a_full_backlog_does_not_block_the_command() {
     let _stuck = server.listen(1).unwrap();
     let mut waiting = Vec::new();
     let full = loop {
-        match tokio::net::UnixStream::connect(&socket).await {
-            Ok(c) => waiting.push(c),
-            Err(e) => break e,
+        let connect = tokio::net::UnixStream::connect(&socket);
+        match tokio::time::timeout(REQUEST_TIMEOUT, connect).await {
+            Ok(Ok(c)) => waiting.push(c),
+            Ok(Err(e)) => break e,
+            Err(_) => panic!("a connect blocked"),
         }
         assert!(waiting.len() < 1000, "the backlog never filled up");
     };

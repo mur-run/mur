@@ -21,7 +21,7 @@
 //!
 //! A server that a compile started during the command is left alone: it may be
 //! the kind `make` waits for, and requests would keep it from exiting. See
-//! [`KEPT`].
+//! [`SocketState`].
 
 use std::path::Path;
 #[cfg(unix)]
@@ -122,38 +122,93 @@ impl ServerId {
     }
 }
 
-/// The last server seen on each socket path, and whether to keep it up: yes for
-/// one we started or that was there before a command began, no for one that
-/// appeared during a command. Shared by all commands, because those that run at
-/// the same time use the same server: a second command must not keep up a
-/// server that the `make` of the first one is waiting for.
+/// What the commands that use one socket path know about its server. Shared,
+/// because a server that the `make` of one command is waiting for must not be
+/// kept up by another one either.
 #[cfg(unix)]
-static KEPT: Mutex<Option<HashMap<String, (ServerId, bool)>>> = Mutex::new(None);
+#[derive(Default)]
+struct SocketState {
+    /// Commands that are running now, not those still waiting for a check.
+    running: usize,
+    /// The last server seen, and whether to keep it up.
+    last: Option<(ServerId, bool)>,
+}
 
-/// Whether to keep up the server on `socket`. The first answer for a server
-/// stands; `if_new` is the answer for one not seen before.
 #[cfg(unix)]
-fn keeps(socket: &str, if_new: bool) -> bool {
-    let Some(id) = ServerId::at(socket) else {
-        return false;
-    };
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = kept.get_or_insert_default();
-    match kept.get(socket) {
-        Some((seen, keep)) if *seen == id => *keep,
-        _ => {
-            kept.insert(socket.to_owned(), (id, if_new));
-            if_new
+static SOCKETS: Mutex<Option<HashMap<String, SocketState>>> = Mutex::new(None);
+
+#[cfg(unix)]
+fn with_state<T>(socket: &str, f: impl FnOnce(&mut SocketState) -> T) -> T {
+    let mut sockets = SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let sockets = sockets.get_or_insert_default();
+    f(sockets.entry(socket.to_owned()).or_default())
+}
+
+/// Whether to keep up the server on `socket`. One not seen before may have
+/// been started by a compile of any running command, so it is kept only when
+/// there is none. The answer stands while commands run.
+#[cfg(unix)]
+fn keeps(socket: &str) -> bool {
+    with_state(socket, |state| {
+        let Some(id) = ServerId::at(socket) else {
+            return false;
+        };
+        match state.last {
+            Some((seen, keep)) if seen == id => keep,
+            _ => {
+                let keep = state.running == 0;
+                state.last = Some((id, keep));
+                keep
+            }
         }
+    })
+}
+
+/// Record that the server on `socket` is one we started.
+#[cfg(unix)]
+fn keep_ours(socket: &str) {
+    with_state(socket, |state| {
+        state.last = ServerId::at(socket).map(|id| (id, true));
+    });
+}
+
+/// Counts a command as running until it is dropped.
+#[cfg(unix)]
+struct Running(String);
+
+#[cfg(unix)]
+impl Running {
+    fn new(socket: &str) -> Self {
+        with_state(socket, |state| state.running += 1);
+        Self(socket.to_owned())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        with_state(&self.0, |state| {
+            state.running -= 1;
+            // No `make` is left that could wait for the server.
+            if state.running == 0
+                && let Some((_, keep)) = &mut state.last
+            {
+                *keep = true;
+            }
+        });
     }
 }
 
 /// Keeps the server up until it is dropped.
-pub struct ServerHold(tokio::task::JoinHandle<()>);
+pub struct ServerHold {
+    checks: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
+    _running: Option<Running>,
+}
 
 impl Drop for ServerHold {
     fn drop(&mut self) {
-        self.0.abort();
+        self.checks.abort();
     }
 }
 
@@ -161,10 +216,13 @@ impl Drop for ServerHold {
 impl ServerHold {
     /// A hold without a server that owns `probe` until it is dropped.
     pub(crate) fn for_test(probe: impl Send + 'static) -> Self {
-        Self(tokio::spawn(async move {
-            let _probe = probe;
-            std::future::pending::<()>().await
-        }))
+        Self {
+            checks: tokio::spawn(async move {
+                let _probe = probe;
+                std::future::pending::<()>().await
+            }),
+            _running: None,
+        }
     }
 }
 
@@ -179,10 +237,14 @@ pub async fn hold_for(command: &str, env: &[(String, String)]) -> Option<ServerH
     }
     let socket = socket_from_env(env)?.to_owned();
     let (checked, first_check) = tokio::sync::oneshot::channel();
-    let hold = ServerHold(tokio::spawn(keep_up(socket, env.to_vec(), checked)));
+    let mut hold = ServerHold {
+        checks: tokio::spawn(keep_up(socket.clone(), env.to_vec(), checked)),
+        _running: None,
+    };
     // The check goes on in the background when this gives up. An error from
     // the channel means there is no sccache to wait for.
     let _ = tokio::time::timeout(START_TIMEOUT, first_check).await;
+    hold._running = Some(Running::new(&socket));
     Some(hold)
 }
 
@@ -203,9 +265,7 @@ async fn keep_up(
     let mut checked = Some(checked);
     let mut retry = FIRST_RETRY;
     loop {
-        // The receiver is gone once `hold_for` has stopped waiting.
-        let before_command = || checked.as_ref().is_some_and(|tx| !tx.is_closed());
-        let wait = match start_or_touch(&socket, &env, before_command).await {
+        let wait = match start_or_touch(&socket, &env).await {
             Check::Up => {
                 retry = FIRST_RETRY;
                 interval
@@ -231,7 +291,7 @@ enum Check {
     /// The server answered, or was started, and is listening.
     Up,
     Failed,
-    /// Something in the command started this server; see [`KEPT`].
+    /// A compile may have started this server; see [`SocketState`].
     NotOurs,
     NoSccache,
 }
@@ -251,14 +311,10 @@ async fn is_listening(socket: &str) -> bool {
 /// Send a running server a request, or start one. Only a request restarts the
 /// idle timer; a connect does not.
 #[cfg(unix)]
-async fn start_or_touch(
-    socket: &str,
-    env: &[(String, String)],
-    before_command: impl Fn() -> bool,
-) -> Check {
+async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
     let mut check = Check::Failed;
     if is_listening(socket).await {
-        if !keeps(socket, before_command()) {
+        if !keeps(socket) {
             return Check::NotOurs;
         }
         check = call_sccache("--show-stats", REQUEST_TIMEOUT, socket, env).await;
@@ -268,11 +324,8 @@ async fn start_or_touch(
     if check != Check::NoSccache && !is_listening(socket).await {
         check = call_sccache("--start-server", START_TIMEOUT, socket, env).await;
         if check == Check::Up {
-            keeps(socket, true);
-        } else if check == Check::Failed
-            && is_listening(socket).await
-            && keeps(socket, before_command())
-        {
+            keep_ours(socket);
+        } else if check == Check::Failed && is_listening(socket).await && keeps(socket) {
             // Another command started one at the same moment.
             check = call_sccache("--show-stats", REQUEST_TIMEOUT, socket, env).await;
         }
