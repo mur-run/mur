@@ -316,9 +316,14 @@ async fn api_key_ref_takes_precedence_over_env() {
     // ref resolves → build succeeds even though api_key_env is unset
     assert!(build(&cfg).is_ok());
     envg.unset_var("MUR_TEST_REF_KEY");
-    // ref no longer resolves → error mentions the ref
+    // ref no longer resolves → error names the field to fix, but not what it
+    // holds: a key can be pasted after `env:`
     let err = format!("{:#}", build(&cfg).err().unwrap());
-    assert!(err.contains("MUR_TEST_REF_KEY"), "err was: {err}");
+    assert!(
+        err.contains("api_key_ref did not resolve"),
+        "err was: {err}"
+    );
+    assert!(!err.contains("MUR_TEST_REF_KEY"), "err was: {err}");
 }
 
 #[test]
