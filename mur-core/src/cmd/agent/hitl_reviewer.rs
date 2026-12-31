@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::hitl_releases::{
-    Log, ReviewerRelease, named_releases, read_log, signed, unreadable_releases,
+    Log, ReviewerRelease, named_releases, printable, read_log, signed, unreadable_releases,
 };
 use super::{load_profile_at, resolve_mur_home, save_profile, save_profile_pinned_held};
 use crate::a2a_dial::{canonicalize_agent_name, dial_answer};
@@ -30,10 +30,32 @@ pub fn cmd_hitl_undo(agent: &str, hitl_id: &str, force: bool) -> Result<()> {
 }
 
 /// Restore one release's checkpoint. The runtime trips the breaker as well.
-pub fn undo_release(home: &Path, agent: &str, hitl_id: &str, force: bool) -> Result<()> {
+fn undo_release(home: &Path, agent: &str, hitl_id: &str, force: bool) -> Result<()> {
     let p = json!({ "hitl_id": hitl_id, "force": force });
     dial_answer(home, agent, mur_common::hitl::HITL_UNDO_METHOD, p)?;
     Ok(())
+}
+
+/// [`undo_release`] for a caller whose list may be out of date (the Hub). The
+/// runtime trips the breaker even when the turn has ended and nothing can be
+/// restored, so a release that no longer has its own undo is not sent.
+pub fn undo_open_release(home: &Path, agent: &str, hitl_id: &str) -> Result<()> {
+    let log = read_log(home, agent)?.ok_or_else(|| anyhow!("'{agent}' has no decision log"))?;
+    let release = named_releases(&log, home, agent)
+        .into_iter()
+        .find(|r| r.hitl_id == hitl_id)
+        .ok_or_else(|| anyhow!("`{hitl_id}` is not a reviewer release"))?;
+    match (&release.undo, release.turn_undo_only) {
+        (Some(_), false) => undo_release(home, agent, hitl_id, false),
+        (Some(turn), true) => bail!(
+            "nothing was undone and the reviewer was not stopped: that turn has ended. To undo \
+             the whole turn, run `{turn}`"
+        ),
+        (None, _) => bail!(
+            "nothing was undone and the reviewer was not stopped: {}",
+            release.undo_note.unwrap_or_default()
+        ),
+    }
 }
 
 /// Undoing a whole turn undoes the reviewer's releases in it, so it trips the
@@ -101,6 +123,9 @@ fn trip_with(
 #[derive(Debug, Clone, Serialize)]
 pub struct ReviewerOverview {
     pub configured: ReviewerMode,
+    /// The settings come from the global config. Setting a mode copies them
+    /// into the agent's profile, and later global changes no longer reach it.
+    pub inherited: bool,
     pub in_force: ReviewerMode,
     pub model: Option<String>,
     /// Why `shadow` / `on` would not run if chosen now; `None` = it would.
@@ -122,7 +147,10 @@ pub struct ReviewerTrip {
 }
 
 pub fn reviewer_overview(home: &Path, agent: &str) -> Result<ReviewerOverview> {
-    let cfg = configured(home, agent)?.unwrap_or_default();
+    let cfg = configured(home, agent)?;
+    let (_, profile) = load_profile_at(home, agent)?;
+    let inherited = cfg.is_some() && profile.hitl.reviewer.is_none();
+    let cfg = cfg.unwrap_or_default();
     let (log, log_error) = match read_log(home, agent) {
         Ok(log) => (log, None),
         Err(e) => (None, Some(format!("{e:#}"))),
@@ -133,6 +161,7 @@ pub fn reviewer_overview(home: &Path, agent: &str) -> Result<ReviewerOverview> {
     };
     Ok(ReviewerOverview {
         configured: cfg.mode,
+        inherited,
         in_force: config::mode_in_force(Some(&cfg), home).0,
         shadow_blocked: blocked(&cfg, ReviewerMode::Shadow, home),
         on_blocked: blocked(&cfg, ReviewerMode::On, home),
@@ -142,8 +171,23 @@ pub fn reviewer_overview(home: &Path, agent: &str) -> Result<ReviewerOverview> {
         unreadable_releases: log.as_ref().map_or(0, |l| {
             unreadable_releases(&l.channel_id, &l.events, &l.pubkey)
         }),
-        releases: log.map_or_else(Vec::new, |l| named_releases(&l, home, agent)),
+        releases: log.map_or_else(Vec::new, |l| {
+            let rows = named_releases(&l, home, agent);
+            rows.into_iter().map(shown).collect()
+        }),
     })
+}
+
+/// `r` with the text a model or a file name supplied made safe to show: a
+/// bidi control in it could make the list read as something else.
+fn shown(mut r: ReviewerRelease) -> ReviewerRelease {
+    for text in [&mut r.label, &mut r.reason, &mut r.model, &mut r.undo_note] {
+        *text = text.as_deref().map(printable);
+    }
+    for f in &mut r.not_restorable {
+        *f = printable(f);
+    }
+    r
 }
 
 /// Write the mode into the agent's profile. A mode that would not run is
@@ -168,7 +212,7 @@ pub fn set_reviewer_mode(home: &Path, agent: &str, mode: ReviewerMode) -> Result
 
 /// A global config that cannot be read is an error when the agent inherits from
 /// it: reading it as the defaults would let a mode switch save those defaults.
-fn configured(home: &Path, agent: &str) -> Result<Option<ReviewerConfig>> {
+pub(super) fn configured(home: &Path, agent: &str) -> Result<Option<ReviewerConfig>> {
     let (_, profile) = load_profile_at(home, agent)?;
     let global = if profile.hitl.reviewer.is_some() {
         Config::default()

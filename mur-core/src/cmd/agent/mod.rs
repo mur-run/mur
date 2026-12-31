@@ -127,7 +127,7 @@ pub use hitl_reviewer::{cmd_hitl_undo, cmd_reviewer_status};
 // Exported for the Hub GUI; the `mur` binary never names these.
 #[allow(unused_imports)]
 pub use hitl_reviewer::{
-    ReviewerOverview, ReviewerTrip, reviewer_overview, set_reviewer_mode, undo_release,
+    ReviewerOverview, ReviewerTrip, reviewer_overview, set_reviewer_mode, undo_open_release,
 };
 #[allow(unused_imports)]
 pub use hub::cmd_migrate_to_hub;

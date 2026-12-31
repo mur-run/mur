@@ -4,6 +4,7 @@ import { blockedWhy, stopped, undoKind } from "./reviewerModel";
 
 const base: ReviewerOverview = {
   configured: "shadow",
+  inherited: false,
   in_force: "shadow",
   model: "m",
   shadow_blocked: null,
@@ -29,6 +30,8 @@ describe("stopped", () => {
     const trip = { at: "2026-12-25T00:00:00Z", trigger: "user_undo" };
     expect(stopped(base)).toBeNull();
     expect(stopped({ ...base, trip })).toBe("reviewer.tripped");
+    const replaced = { ...trip, trigger: "log_replaced" };
+    expect(stopped({ ...base, trip: replaced })).toBe("reviewer.logReplaced");
     expect(stopped({ ...base, trip, log_error: "gone" })).toBe("reviewer.logError");
   });
 });

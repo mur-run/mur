@@ -1,21 +1,44 @@
 //! Permissions tab, approval reviewer (reviewer spec §7): mode switch, breaker
 //! state, and what it released with an undo.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../i18n";
 import type { TranslationKey } from "../../i18n/types";
 import { type ReviewerMode, type ReviewerOverview, reviewerApi } from "./reviewerApi";
 import { REVIEWER_MODES, blockedWhy, stopped, undoKind } from "./reviewerModel";
 
+const POLL_INTERVAL_MS = 30_000;
+
 export function ReviewerBlock({ agent }: { agent: string }) {
   const { t } = useT();
   const [ov, setOv] = useState<ReviewerOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Apart from `error`: the next good read clears it, and must not clear why
+  // something the user did was refused.
+  const [readError, setReadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [confirm, setConfirm] = useState<string | null>(null);
+  // Undone here, by the model each undo stopped. Only a finished undo counts:
+  // the log records that one was asked for, not that it worked.
+  const [undone, setUndone] = useState<Record<string, string | null>>({});
+  // Raised by everything the user does, so that a read which began before it
+  // cannot put the older state back.
+  const actions = useRef(0);
+
+  const refresh = useCallback(() => {
+    const began = actions.current;
+    return reviewerApi
+      .overview(agent)
+      .then((o) => {
+        setReadError(null);
+        if (actions.current === began) setOv(o);
+      })
+      .catch((e) => setReadError(String(e)));
+  }, [agent]);
 
   const run = useCallback((call: Promise<ReviewerOverview>) => {
+    actions.current += 1;
     setBusy(true);
     setSaved(false);
     return call
@@ -28,23 +51,39 @@ export function ReviewerBlock({ agent }: { agent: string }) {
         setError(String(e));
         return false;
       })
-      .finally(() => setBusy(false));
+      .finally(() => {
+        actions.current += 1;
+        setBusy(false);
+      });
   }, []);
 
+  // A turn ending takes a row's own undo away, and the mode can be changed
+  // from the CLI, so what is shown is read again while it is open.
   useEffect(() => {
-    void run(reviewerApi.overview(agent));
-  }, [agent, run]);
+    void refresh();
+    const onFocus = () => void refresh();
+    const timer = setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, POLL_INTERVAL_MS);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refresh]);
 
-  async function undo(id: string) {
+  async function undo(id: string, model: string | null) {
     if (confirm !== id) {
       setConfirm(id);
       return;
     }
     setConfirm(null);
+    actions.current += 1;
     setBusy(true);
     setSaved(false);
     try {
       setOv(await reviewerApi.undo(agent, id));
+      setUndone((u) => ({ ...u, [id]: model }));
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -52,6 +91,7 @@ export function ReviewerBlock({ agent }: { agent: string }) {
       // controls stay off until then: a late answer would hide a newer change.
       await reviewerApi.overview(agent).then(setOv).catch(console.error);
     } finally {
+      actions.current += 1;
       setBusy(false);
     }
   }
@@ -63,6 +103,7 @@ export function ReviewerBlock({ agent }: { agent: string }) {
     <div>
       <p className="field-muted perm__muted">{t("reviewer.note")}</p>
       {error && <p className="save-error">{error}</p>}
+      {readError && readError !== error && <p className="save-error">{readError}</p>}
       {ov && (
         <>
           <select
@@ -80,6 +121,15 @@ export function ReviewerBlock({ agent }: { agent: string }) {
               </option>
             ))}
           </select>
+          {ov.in_force !== ov.configured && (
+            <p className="perm__note perm__note--attention">
+              {t("reviewer.notRunning", {
+                configured: t(`reviewer.mode.${ov.configured}` as TranslationKey),
+                running: t(`reviewer.mode.${ov.in_force}` as TranslationKey),
+              })}
+            </p>
+          )}
+          {ov.inherited && <p className="field-muted perm__muted">{t("reviewer.inherited")}</p>}
           {saved && <p className="perm__hint field-muted">{t("reviewer.saved")}</p>}
           {ov.model && <p className="field-muted perm__muted">{t("reviewer.model", { model: ov.model })}</p>}
           {onBlocked && <p className="field-muted perm__muted">{t("reviewer.onBlocked", { why: onBlocked })}</p>}
@@ -104,12 +154,12 @@ export function ReviewerBlock({ agent }: { agent: string }) {
                   <div className="perm__row">
                     <code>{r.label ?? r.hitl_id}</code>
                     {r.at && <span className="perm__detail">{new Date(r.at).toLocaleString()}</span>}
-                    {undoKind(r) === "release" && (
+                    {undoKind(r) === "release" && !(r.hitl_id in undone) && (
                       <button
                         type="button"
                         className="btn btn--sm btn--secondary"
                         disabled={busy}
-                        onClick={() => void undo(r.hitl_id)}
+                        onClick={() => void undo(r.hitl_id, r.model)}
                       >
                         {confirm === r.hitl_id
                           ? t("reviewer.undoConfirm", { model: r.model ?? t("reviewer.thatModel") })
@@ -117,6 +167,11 @@ export function ReviewerBlock({ agent }: { agent: string }) {
                       </button>
                     )}
                   </div>
+                  {r.hitl_id in undone && (
+                    <p className="perm__detail" role="status">
+                      {t("reviewer.undone", { model: undone[r.hitl_id] ?? t("reviewer.thatModel") })}
+                    </p>
+                  )}
                   {r.reason && <p className="perm__detail">{r.reason}</p>}
                   {undoKind(r) === "turn" && (
                     <p className="perm__detail">

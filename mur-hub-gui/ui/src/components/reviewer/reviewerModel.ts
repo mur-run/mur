@@ -9,9 +9,11 @@ export function blockedWhy(o: ReviewerOverview, mode: ReviewerMode): string | nu
 }
 
 /** What stops the reviewer whatever its mode says. */
-export function stopped(o: ReviewerOverview): "reviewer.logError" | "reviewer.tripped" | null {
+export function stopped(o: ReviewerOverview): "reviewer.logError" | "reviewer.logReplaced" | "reviewer.tripped" | null {
   if (o.log_error !== null) return "reviewer.logError";
-  return o.trip ? "reviewer.tripped" : null;
+  if (!o.trip) return null;
+  // Applies to every model, unlike the other triggers.
+  return o.trip.trigger === "log_replaced" ? "reviewer.logReplaced" : "reviewer.tripped";
 }
 
 /** Which undo a row offers: its own button, the whole turn's command, or none. */

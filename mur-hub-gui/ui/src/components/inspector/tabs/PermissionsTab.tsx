@@ -113,7 +113,7 @@ export function PermissionsTab({
       </Block>
 
       <Block title={t("reviewer.title")}>
-        <ReviewerBlock agent={detail.agent_name} />
+        <ReviewerBlock key={detail.agent_name} agent={detail.agent_name} />
       </Block>
 
       <Block title={t("perm.limits")}>

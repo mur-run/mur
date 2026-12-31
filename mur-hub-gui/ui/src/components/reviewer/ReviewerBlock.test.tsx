@@ -30,6 +30,7 @@ const release: ReviewerReleaseView = {
 };
 const base: ReviewerOverview = {
   configured: "shadow",
+  inherited: false,
   in_force: "shadow",
   model: "new-model",
   shadow_blocked: null,
@@ -96,6 +97,7 @@ describe("ReviewerBlock", () => {
     await click();
     await click();
     expect(host.textContent).toContain("turn has ended");
+    expect(host.textContent).not.toContain("Files restored");
     expect(select().disabled).toBe(true);
     expect(button().disabled).toBe(true);
 
@@ -103,5 +105,73 @@ describe("ReviewerBlock", () => {
     expect(select().disabled).toBe(false);
     expect(host.querySelector(".perm__note--attention")).not.toBeNull();
     expect(host.textContent).toContain("turn has ended");
+  });
+
+  const choose = (mode: string) =>
+    act(async () => {
+      select().value = mode;
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const focus = () => act(async () => window.dispatchEvent(new Event("focus")));
+
+  it("sends the chosen mode and shows what was stored", async () => {
+    await show(base);
+    invoke.mockResolvedValueOnce({ ...base, configured: "off", in_force: "off" });
+    await choose("off");
+    expect(invoke).toHaveBeenLastCalledWith("agent_reviewer_set_mode", { name: "qa", mode: "off" });
+    expect(select().value).toBe("off");
+    expect(host.textContent).toContain(en["reviewer.saved"]);
+  });
+
+  it("keeps the old mode and says why when a change is refused", async () => {
+    await show(base);
+    invoke.mockRejectedValueOnce("no eval record");
+    await choose("on");
+    expect(select().value).toBe("shadow");
+    expect(host.textContent).toContain("no eval record");
+    expect(host.textContent).not.toContain(en["reviewer.saved"]);
+  });
+
+  it("says a finished undo worked and takes its button away", async () => {
+    await show(base);
+    invoke.mockResolvedValueOnce(base);
+    await click();
+    await click();
+    expect(invoke).toHaveBeenLastCalledWith("agent_reviewer_undo", { name: "qa", hitlId: "h1" });
+    expect(host.textContent).toContain(en["reviewer.undone"].replace("{model}", "old-model"));
+    expect(host.querySelector("button")).toBeNull();
+  });
+
+  it("drops a row's undo when its turn ends while the tab is open", async () => {
+    await show(base);
+    await click();
+    invoke.mockResolvedValueOnce({
+      ...base,
+      releases: [{ ...release, undo: "mur agent turn undo qa t1", turn_undo_only: true }],
+    });
+    await focus();
+    expect(host.querySelector("button")).toBeNull();
+    expect(host.textContent).toContain("mur agent turn undo qa t1");
+  });
+
+  it("shows a failed read until the next good one", async () => {
+    await show(base);
+    invoke.mockRejectedValueOnce("cannot read profile");
+    await focus();
+    expect(host.textContent).toContain("cannot read profile");
+    invoke.mockResolvedValueOnce(base);
+    await focus();
+    expect(host.textContent).not.toContain("cannot read profile");
+  });
+
+  it("does not let an older read put the previous mode back", async () => {
+    await show(base);
+    let late!: (o: ReviewerOverview) => void;
+    invoke.mockReturnValueOnce(new Promise((done) => (late = done)));
+    await focus();
+    invoke.mockResolvedValueOnce({ ...base, configured: "off", in_force: "off" });
+    await choose("off");
+    await act(async () => late(base));
+    expect(select().value).toBe("off");
   });
 });

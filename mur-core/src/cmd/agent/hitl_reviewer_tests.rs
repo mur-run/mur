@@ -172,7 +172,9 @@ fn switching_keeps_an_inherited_global_block() {
         "hitl:\n  reviewer:\n    mode: off\n    model: g\n    breaker_failures: 7\n",
     )
     .unwrap();
+    assert!(reviewer_overview(home.path(), AGENT).unwrap().inherited);
     set_reviewer_mode(home.path(), AGENT, ReviewerMode::Shadow).unwrap();
+    assert!(!reviewer_overview(home.path(), AGENT).unwrap().inherited);
     let (_, p) = load_profile_at(home.path(), AGENT).unwrap();
     let cfg = p.hitl.reviewer.unwrap();
     assert_eq!(cfg.mode, ReviewerMode::Shadow);
@@ -198,6 +200,30 @@ fn the_overview_shows_releases_and_the_trip() {
     trip_for_undone_turn(home.path(), AGENT, "t1");
     let o = reviewer_overview(home.path(), AGENT).unwrap();
     assert_eq!(o.trip.unwrap().trigger, BreakerTrigger::UserUndo);
+}
+
+/// Once the turn is over the row's own undo no longer works, and asking for it
+/// would still stop the reviewer: the Hub decides on this field.
+#[test]
+fn a_release_in_an_ended_turn_offers_only_the_turn_undo() {
+    let home = home_with(&[("h1", REVIEWER_SURFACE, "t1", "a\u{202e}")]);
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "a")));
+    let (root, track) = (home.path().join("proj"), home.path().join("track"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&track).unwrap();
+    mur_track::UndoStore::new(&home.path().join("agents").join(AGENT))
+        .snapshot("t1", &root, &track, &[])
+        .unwrap();
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert!(o.releases[0].turn_undo_only);
+    assert_eq!(o.releases[0].model.as_deref(), Some("a\\u{202e}"));
+
+    let err = undo_open_release(home.path(), AGENT, "h1").unwrap_err();
+    assert!(
+        err.to_string().contains("mur agent turn undo qa t1"),
+        "{err}"
+    );
+    assert!(!tripped(&home, "a\u{202e}"));
 }
 
 /// The Hub must still be able to switch the mode, and must not read the lost

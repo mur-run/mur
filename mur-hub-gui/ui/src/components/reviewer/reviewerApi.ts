@@ -22,6 +22,8 @@ export interface ReviewerReleaseView {
 
 export interface ReviewerOverview {
   configured: ReviewerMode;
+  /** From the global config; setting a mode copies it into the agent's profile. */
+  inherited: boolean;
   in_force: ReviewerMode;
   model: string | null;
   shadow_blocked: string | null;

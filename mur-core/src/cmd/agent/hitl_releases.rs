@@ -451,8 +451,9 @@ pub(super) fn report_view(
             if bad > 0 {
                 warnings.push(UNREADABLE_RELEASES.replace("{n}", &bad.to_string()));
             }
-            let mut rows = reviewer_releases(id, events, key);
-            name_undo(&mut rows, agent, &mur_home.join("agents").join(agent));
+            let rows = log
+                .as_ref()
+                .map_or_else(Vec::new, |l| named_releases(l, mur_home, agent));
             if json {
                 serde_json::to_string_pretty(&rows)? + "\n"
             } else if rows.is_empty() {

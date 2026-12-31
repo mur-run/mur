@@ -77,6 +77,10 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             }
             // Reviewer shadow (spec §9): only a gate a human is about to see,
             // so after every auto lane. It records evidence and decides nothing.
+            if !auto {
+                let (home, agent) = (app.home.clone(), app.agent.clone());
+                app.reviewer.refresh(&home, &agent);
+            }
             if !auto && reviewer::on::start(app, &task_id, &req, tx) {
                 app.reviewer.on.pending += 1;
                 return;
