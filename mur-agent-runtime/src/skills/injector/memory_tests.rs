@@ -44,7 +44,6 @@ fn prompt(skills: &[LoadedSkill], mem: &MemoryConfig) -> String {
         skills,
         &SkillsConfig::default(),
         mem,
-        0.0,
         None,
         None,
         None,
