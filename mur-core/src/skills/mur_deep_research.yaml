@@ -38,7 +38,7 @@ content:
        (model, workers, budget, egress consent). Run it WITH the user:
        egress consent is an explicit human decision, never assume it.
     3. Provisioned → `mur deep-research "the question"` — preflight
-       checks, then a guarded fleet loop (iteration cap, deadline,
+       checks, then a guarded fleet loop (deadline, stuck-detection,
        budget, kill-switch, RESEARCH_COMPLETE marker convergence).
 
     ## CLI flags

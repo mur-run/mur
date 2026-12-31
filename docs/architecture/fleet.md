@@ -21,9 +21,10 @@ channels (blackboard), `channel/delegate` (supervisor edge), the DAG executor, s
 ### 2. Execution — how it runs
 
 - `mur fleet run <name> [job]` — one iteration.
-- `mur fleet run <name> --loop [--max-iterations N] [--deadline 2h] [--budget-usd X]` — guarded
-  loop: stops on iteration cap / deadline / budget / stuck-detection, or converges on
-  `done_when: marker:<TEXT>` (a member emits the marker as an own-line sentinel),
+- `mur fleet run <name> --loop [--goal TEXT] [--deadline 2h] [--budget-usd X]` — guarded
+  loop: stops on deadline / budget / stuck-detection (`--max-iterations` is accepted but ignored
+  since 2.79), or converges on `done_when: marker:<TEXT>` (an own-line sentinel; the router writes a
+  final report after each successful iteration and the loop appends the marker if it is missing),
   `done_when: queue-empty` (stops once an iteration finds nothing queued; a run's own `--goal` is
   done once, after the queued jobs), or router DONE/CONTINUE.
 - **daemon auto-run** — `fleet_tick` fires any fleet whose `loop.trigger` is due (`interval:<dur>`
