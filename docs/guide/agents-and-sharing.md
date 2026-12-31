@@ -93,7 +93,8 @@ cut is named rather than silently dropped.
   one can take a minute or more, while the model loads. They are in the language you
   chat in. Say "shh" (or 「噓」) to mute. The session ends when the
   agent restarts, after an hour with nothing playing, or when the model does not
-  load or fails three times in a row; it then says so in the conversation.
+  load or fails three times without an answer in between; it then says so in the
+  conversation.
 - **Bridges** — Slack, Telegram, Jira (`@mur implement PROJ-123`), and webhooks.
 
 ## 🎁 Be given away
@@ -137,6 +138,13 @@ skill with zero relevance to the project, however often it's used elsewhere. If
 nothing qualifies, the file is left untouched. `--project` widens the match from
 the directory name to also include the detected language and the git remote's
 repo name.
+
+These files stay yours. MUR writes only between its `MUR:START` and `MUR:END`
+markers, so keep your own rules outside them. Before it first adds them to a
+file, and before it replaces anything you wrote between them, it saves that file
+in `~/.mur/rules-backups/`. The unmarked list that older versions wrote is
+removed at the same time, but a section you changed or added to stays. MUR does
+not write to a file that is a link to somewhere outside the project.
 
 With cloud sync on (`sync.method: cloud`), `mur sync` also syncs your workflows
 between devices. An edit you have not uploaded yet is kept and then uploaded. If

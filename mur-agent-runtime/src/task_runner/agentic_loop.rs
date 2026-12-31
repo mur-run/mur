@@ -193,11 +193,14 @@ impl TaskRunner {
             // momentary network/proxy blip (sometimes surfacing as a totally
             // blank agent reply), so retry the call ONCE. Any other error type,
             // or a second consecutive empty-stream, propagates as before.
-            let resp = {
+            let (resp, call_took) = {
                 let mut attempt = 0u8;
                 let mut rate_limit_attempt = 0u8;
                 loop {
                     let req_try = req.clone();
+                    // Per attempt: a retried call reports the time of the
+                    // attempt that answered, not the waits before it.
+                    let asked = std::time::Instant::now();
                     let result = match &sink {
                         Some(s) if bubble_has_text => {
                             let (tx, fwd) = separated(s.clone());
@@ -211,7 +214,7 @@ impl TaskRunner {
                         None => crate::llm::generate_unattended(client, req_try).await,
                     };
                     match result {
-                        Ok(r) => break r.with_distinct_call_ids(),
+                        Ok(r) => break (r.with_distinct_call_ids(), asked.elapsed()),
                         // Checked before the blip retry: asking the same
                         // question again only gets the same silence (turn 243).
                         Err(LlmError::InvalidResponse(ref msg))
@@ -295,13 +298,8 @@ impl TaskRunner {
                 bubble_has_text = true;
             }
 
-            self.cumulative_input_tokens
-                .fetch_add(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
-            self.last_input_tokens
-                .store(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
-            self.cumulative_output_tokens
-                .fetch_add(resp.output_tokens, std::sync::atomic::Ordering::Relaxed);
-            super::turn_models::record(&resp);
+            self.record_llm_call(task_id, &resp, call_took, Vec::new())
+                .await;
 
             // Before anything can run a tool or, under `autonomy: continue`,
             // send the declined request again.

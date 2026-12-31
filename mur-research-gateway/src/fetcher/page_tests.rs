@@ -138,16 +138,38 @@ async fn an_error_page_is_a_failure_that_quotes_it() {
 }
 
 #[tokio::test]
-async fn a_pdf_is_a_failure_however_it_is_labelled() {
+async fn a_pdf_is_read_however_it_is_labelled() {
     for headers in [
         "Content-Type: application/pdf\r\n",
         "Content-Type: application/octet-stream\r\n",
         "Content-Type: text/html\r\n",
         "",
     ] {
-        let m = refusal(reply("200 OK", headers, b"%PDF-1.7\n\x00\x01binary")).await;
-        assert!(m.contains("PDF"), "{headers:?}: {m}");
+        let raw = reply("200 OK", headers, &pdf::tests::pdf(&["Attention."]));
+        let (base, _) = serve(move |_| raw.clone()).await;
+        let page = get(&base).await.unwrap();
+        assert_eq!(page.text, "Attention.", "{headers:?}");
     }
+    let m = refusal(reply("200 OK", "", b"%PDF-1.7\n\x00\x01binary")).await;
+    assert!(m.contains("PDF"), "{m}");
+}
+
+#[tokio::test]
+async fn only_a_pdf_may_pass_the_page_size_cap() {
+    let mut body = pdf::tests::pdf(&["Large."]);
+    // Trailing filler: still a valid PDF, now over the cap for a page.
+    body.resize(MAX_BODY_BYTES + 1, b'\n');
+    let html = vec![b'a'; MAX_BODY_BYTES + 1];
+    let (base, _) = serve(move |p| match p {
+        "/pdf" => reply("200 OK", "", &body),
+        _ => reply("200 OK", "Content-Type: text/html\r\n", &html),
+    })
+    .await;
+    // Not asserted to succeed: a parser may want its trailer near the end.
+    let pdf = get(&format!("{base}/pdf")).await;
+    assert!(!matches!(pdf, Err(FetchError::TooLarge)), "{pdf:?}");
+    let page = get(&format!("{base}/html")).await;
+    assert!(matches!(page, Err(FetchError::TooLarge)), "{page:?}");
 }
 
 #[tokio::test]

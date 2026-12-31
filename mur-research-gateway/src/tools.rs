@@ -34,8 +34,9 @@ pub fn all_tools() -> Vec<Tool> {
         },
         Tool {
             name: FETCH_TOOL.into(),
-            description: "Fetch one URL's readable text, following redirects. Fails on error \
-                pages, PDFs and other non-text content. Read-only GET. SSRF-guarded. \
+            description: "Fetch one URL's readable text, following redirects. Reads PDFs that \
+                have a text layer (leave `render` off for them). Fails on error pages, \
+                scanned PDFs and other non-text content. Read-only GET. SSRF-guarded. \
                 Long pages come back in pages: when the result has `next_start_index`, \
                 call fetch again with `start_index` set to it and `expect_digest` set to \
                 the previous `content_digest`. If the result says `content_changed`, the \

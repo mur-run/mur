@@ -494,3 +494,82 @@ fn promote_allows_a_small_repo_to_delete_most_of_itself() {
     }
     assert_eq!(track.promote().unwrap().promoted.len(), 3);
 }
+
+/// A turn track that has replaced the committed file `gone.txt`.
+fn replaced(td: &tempfile::TempDir, with: impl FnOnce(&Path)) -> TurnTrack {
+    let track = TurnTrack::create(&root(td), "turn-swap", TreeClone::Copy).unwrap();
+    let at = track.path().join("gone.txt");
+    std::fs::remove_file(&at).unwrap();
+    with(&at);
+    track
+}
+
+fn swap_and_undo(with: impl FnOnce(&Path), after: impl FnOnce(&Path)) {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = replaced(&td, with);
+    let agent = tempfile::tempdir().unwrap();
+    let store = crate::UndoStore::new(agent.path());
+    let files = track.diff_files().unwrap();
+    let mut m = store.snapshot("t", &project, track.path(), &files).unwrap();
+    let out = track.promote().unwrap();
+    assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
+    after(&project);
+    assert_eq!(store.drift(&m).unwrap(), []);
+    store.undo(&mut m).unwrap();
+    assert_eq!(read(&project.join("gone.txt")), "gone");
+    assert_eq!(read(&project.join("keep.txt")), "keep-dirty");
+}
+
+#[test]
+fn a_file_replaced_by_a_directory_is_promoted_and_undone() {
+    swap_and_undo(
+        |at| {
+            std::fs::create_dir_all(at.join("deep")).unwrap();
+            std::fs::write(at.join("deep/n"), "n").unwrap();
+        },
+        |project| assert_eq!(read(&project.join("gone.txt/deep/n")), "n"),
+    );
+    swap_and_undo(
+        |at| std::fs::create_dir(at).unwrap(),
+        |project| assert!(project.join("gone.txt").is_dir()),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_symlink_is_promoted_and_undone() {
+    swap_and_undo(
+        |at| std::os::unix::fs::symlink("keep.txt", at).unwrap(),
+        |project| assert!(project.join("gone.txt").is_symlink()),
+    );
+}
+
+/// The refusal must come before the project's file is removed.
+#[test]
+fn promote_refuses_a_nested_repository_and_keeps_the_file() {
+    let td = dirty_repo();
+    let track = replaced(&td, |at| {
+        let repo = at.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("f"), "f").unwrap();
+    });
+    let err = track.promote().unwrap_err();
+    assert!(format!("{err:#}").contains("nested"), "{err:#}");
+    assert_eq!(read(&root(&td).join("gone.txt")), "gone");
+}
+
+#[test]
+fn a_conflict_covers_what_the_turn_put_below_it() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = replaced(&td, |at| {
+        std::fs::create_dir(at).unwrap();
+        std::fs::write(at.join("n"), "n").unwrap();
+    });
+    std::fs::write(project.join("gone.txt"), "user edit").unwrap();
+    let out = track.promote().unwrap();
+    assert_eq!(out.conflicts, ["gone.txt", "gone.txt/n"].map(PathBuf::from));
+    assert_eq!(read(&project.join("gone.txt")), "user edit");
+}

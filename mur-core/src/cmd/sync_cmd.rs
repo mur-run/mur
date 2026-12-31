@@ -51,6 +51,8 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
         return Ok(());
     }
 
+    let known: Vec<_> = candidates.iter().map(|c| c.to_injected_item()).collect();
+
     // Get current working directory for project-scoped sync
     let cwd = std::env::current_dir()?;
     let targets = default_targets();
@@ -67,12 +69,10 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
     let active_scope = crate::retrieve::skill_candidates::ActiveScope::detect();
 
     for target in &targets {
-        let target_path = cwd.join(&target.file);
-
         // Only write to files that already exist on disk
-        if !target_path.exists() {
+        let Some(target_path) = inject::sync::file_to_sync(&cwd, &target.file) else {
             continue;
-        }
+        };
 
         let top = inject::sync::select_sync_skills(
             candidates.clone(),
@@ -85,15 +85,24 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
             continue;
         }
 
-        let content = generate_sync_content_from_items(&top, &target.format);
-        write_sync_file(&target_path, &content, &target.format)?;
-        if !quiet {
-            println!(
-                "  {} — wrote {} skills to {}",
-                target.name,
-                top.len(),
-                target_path.display()
+        let content = generate_sync_content_from_items(&top);
+        let synced = write_sync_file(&target_path, &content, &known, &mur_dir)?;
+        // Said even when quiet: it is rare, and the only way to learn of the copy.
+        if let Some(saved) = synced.saved {
+            eprintln!(
+                "  {}: the file as it was before this sync is saved at {}",
+                target.file,
+                saved.display()
             );
+        }
+        if !quiet {
+            let (name, count) = (&target.name, top.len());
+            let path = target_path.display();
+            if synced.changed {
+                println!("  {name} — wrote {count} skills to {path}");
+            } else {
+                println!("  {name} — {path} already has these {count} skills");
+            }
         }
     }
 

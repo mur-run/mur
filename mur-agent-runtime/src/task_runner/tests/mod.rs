@@ -267,6 +267,7 @@ mod tool_order;
 mod truncation;
 mod turn_lease;
 mod turn_retrievable;
+mod turn_telemetry;
 mod turn_track;
 mod turn_track_target;
 mod unknown_tool_hint;

@@ -1,10 +1,11 @@
 //! Tier-1 page fetch: a plain GET, no browser.
 //!
 //! A worker cites whatever comes back as a success, so anything that is not the
-//! page's text (an error page, a PDF, an empty shell) is returned as a failure
+//! page's text (an error page, an image, an empty shell) is returned as a failure
 //! that says what it was.
 
 use super::markup::{self, Kind, Readable};
+use super::pdf;
 use super::{
     FetchError, FetchResult, MAX_BODY_BYTES, build_client, screen_url_blocking, would_exceed,
 };
@@ -28,9 +29,6 @@ const MIN_SCRIPT_NOTICE_CHARS: usize = 500;
 /// the wrong encoding. A stray bad byte, or accents in an undeclared Western
 /// page, stay well below it.
 const GARBLED_ONE_IN: usize = 20;
-
-/// How a PDF starts, whatever the server labels it.
-const PDF_MAGIC: &[u8] = b"%PDF-";
 
 pub async fn fetch_tier1(
     url: &str,
@@ -87,10 +85,19 @@ async fn fetch_screened(
     let media = media_type(&label);
     if !status.is_success() {
         // The status is the finding; an unreadable body must not hide it.
-        let body = read_body(resp).await.unwrap_or_default();
+        let body = read_body(resp, &media).await.unwrap_or_default();
         return Err(FetchError::Http(error_page(status, &label, &body)));
     }
-    let body = read_body(resp).await?;
+    let body = read_body(resp, &media).await?;
+    if pdf::is_pdf(&media, &body) {
+        return Ok(FetchResult {
+            url: current.to_string(),
+            status: status.as_u16(),
+            title: None,
+            text: pdf::read(&body, timeout).await?,
+            tier: 1,
+        });
+    }
     if let Some(reason) = not_text(&media, &body) {
         return Err(FetchError::Http(reason));
     }
@@ -134,10 +141,11 @@ fn redirect_target(
 }
 
 /// Read the body, enforcing the cap as it streams: a lying or absent
-/// Content-Length must never let us buffer an unbounded body.
-async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, FetchError> {
+/// Content-Length must never let us buffer an unbounded body. A PDF may be
+/// larger than a page, and may only show itself by how it starts.
+async fn read_body(mut resp: reqwest::Response, media: &str) -> Result<Vec<u8>, FetchError> {
     if let Some(len) = resp.content_length()
-        && len > MAX_BODY_BYTES as u64
+        && len > pdf::MAX_PDF_BYTES as u64
     {
         return Err(FetchError::TooLarge);
     }
@@ -147,10 +155,13 @@ async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, FetchError> {
         .await
         .map_err(|e| FetchError::Http(e.to_string()))?
     {
-        if would_exceed(buf.len(), chunk.len(), MAX_BODY_BYTES) {
+        if would_exceed(buf.len(), chunk.len(), pdf::MAX_PDF_BYTES) {
             return Err(FetchError::TooLarge);
         }
         buf.extend_from_slice(&chunk);
+        if buf.len() > MAX_BODY_BYTES && !pdf::is_pdf(media, &buf) {
+            return Err(FetchError::TooLarge);
+        }
     }
     Ok(buf)
 }
@@ -169,10 +180,8 @@ fn media_type(content_type: &str) -> String {
 
 /// Why this body cannot be read as text, or `None` when it can.
 fn not_text(content_type: &str, body: &[u8]) -> Option<String> {
-    if content_type == "application/pdf" || body.starts_with(PDF_MAGIC) {
-        return Some(
-            "this is a PDF, which fetch cannot read; look for an HTML version of it".into(),
-        );
+    if pdf::is_pdf(content_type, body) {
+        return Some("this is a PDF".into());
     }
     let declared_text = content_type.starts_with("text/")
         || ["json", "xml", "javascript", "yaml"]
