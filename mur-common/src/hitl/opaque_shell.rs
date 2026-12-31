@@ -28,6 +28,8 @@
 //! - Known limit: write-then-execute (`printf … > a.sh && bash a.sh`) is not
 //!   caught. A per-command classifier cannot see what a file will contain.
 
+use super::tool_tier::variables::Variables;
+
 /// Shells whose `-c` body or stdin is executed as a script.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
 
@@ -35,9 +37,28 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
 pub(super) fn is_opaque_shell(cmd: &str) -> bool {
     in_any_spelling(cmd, |cmd| {
         let visible = visible_vars(cmd);
-        segments(cmd)
-            .iter()
-            .any(|(seg, piped)| segment_is_opaque(seg, *piped, &visible))
+        any_segment(cmd, |seg, piped| segment_is_opaque(seg, piped, &visible))
+    })
+}
+
+/// Does `test` hold for one of the [`segments`], as written or with the values
+/// of its variables? `S=sh; cat f | $S` runs a script from stdin. More values
+/// than can be read count as a yes.
+fn any_segment(cmd: &str, test: impl Fn(&str, bool) -> bool) -> bool {
+    let segments = segments(cmd);
+    if segments.iter().any(|(seg, piped)| test(seg, *piped)) {
+        return true;
+    }
+    if !segments.iter().any(|(seg, _)| seg.contains('$')) {
+        return false;
+    }
+    let Some(vars) = Variables::in_text(&super::heredoc_data::scan_text(cmd)) else {
+        return true;
+    };
+    let mut bytes = 0;
+    segments.iter().any(|(seg, piped)| {
+        vars.write_out(seg, &mut bytes)
+            .is_none_or(|written| written.iter().any(|w| test(w, *piped)))
     })
 }
 
@@ -340,7 +361,7 @@ pub(super) fn runs_interpreter(cmd: &str) -> bool {
 }
 
 fn any_segment_runs_interpreter(cmd: &str) -> bool {
-    segments(cmd).iter().any(|(seg, _)| {
+    any_segment(cmd, |seg, _| {
         let words: Vec<&str> = seg
             .split_whitespace()
             .map(|w| w.trim_start_matches(['(', '{']))

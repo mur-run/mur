@@ -600,7 +600,7 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
                 .map(|w| {
                     if w.quoted {
                         // Escaped, so `"a'b"` stays one word for the scan.
-                        format!("'{}'", w.text.replace('\'', r"'\''"))
+                        format!("'{}'", scan_word(w).replace('\'', r"'\''"))
                     } else {
                         w.text.clone()
                     }
@@ -610,6 +610,35 @@ pub fn unproven_text(cmd: &str) -> Option<String> {
         })
         .collect();
     Some(rest.join(" ; "))
+}
+
+/// The text of a quoted word. `$x"m"` is written `${x}m`: with no more than its
+/// quotes gone it would use the variable `xm`.
+fn scan_word(w: &Word) -> String {
+    const QUOTES: &[char] = &['"', '\''];
+    let mut out = String::with_capacity(w.raw.len());
+    let mut quote = None;
+    let mut rest = w.raw.as_str();
+    while let Some(c) = rest.chars().next() {
+        if quote != Some('\'')
+            && let Some((name, after)) = shell_flow::plain_ref(rest)
+            && after.starts_with(QUOTES)
+            && after
+                .trim_start_matches(QUOTES)
+                .starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+        {
+            out.extend(["${", name, "}"]);
+            rest = after;
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if QUOTES.contains(&c) => quote = Some(c),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// `depth` counts `ssh` hops. One is the most a grant may describe, because

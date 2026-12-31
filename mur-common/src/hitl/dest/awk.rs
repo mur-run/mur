@@ -2,8 +2,9 @@
 //!
 //! The program is the first operand. It runs a command through `system` or a
 //! single `|` (`print | "cmd"`, `"cmd" | getline`, gawk's `|&`), and writes a
-//! file through `>`. A `|` inside a regex asks too: telling `/a|b/` from a
-//! division followed by a pipe needs an awk parser.
+//! file through `>`. A `|` inside a string is text (`print $1" | "$2`). One
+//! inside a regex asks: telling `/a|b/` from a division followed by a pipe
+//! needs an awk parser.
 
 use super::live::UNKNOWN;
 
@@ -45,9 +46,25 @@ pub(super) fn only_reads(args: &[&str]) -> bool {
 }
 
 fn program_only_reads(program: &str) -> bool {
+    let code = without_strings(program).unwrap_or_else(|| program.to_string());
     // `||` is "or"; any other bar may be a pipe.
-    !program.replace("||", "").contains(['|', UNKNOWN])
+    !code.replace("||", "").contains('|')
+        && !program.contains(UNKNOWN)
         && !PROGRAM_MARKERS.iter().any(|m| program.contains(m))
+}
+
+/// `program` with its strings emptied, or `None` when a `"` may be something
+/// else: part of a regex, escaped, in a comment, or never closed.
+fn without_strings(program: &str) -> Option<String> {
+    let pieces: Vec<&str> = program.split('"').collect();
+    let clear = !program.contains(['/', '\\', '#']) && pieces.len() % 2 == 1;
+    clear.then(|| {
+        pieces
+            .into_iter()
+            .step_by(2)
+            .collect::<Vec<_>>()
+            .join("\"\"")
+    })
 }
 
 #[cfg(test)]

