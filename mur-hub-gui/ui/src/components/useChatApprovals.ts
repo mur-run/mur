@@ -25,7 +25,11 @@ function place(card: Element, log: Element) {
   return { top: c.top - l.top, whole: c.top >= l.top && c.bottom <= l.bottom, any: c.bottom > l.top && c.top < l.bottom };
 }
 
-/** `chat` names the conversation; `content` is what the log shows besides the cards. */
+/** Looked up in the page: while React draws the log, refs to the cards may be unset. */
+const cardsIn = (log: Element) => [...log.querySelectorAll<HTMLElement>("[data-hitl-id]")];
+const cardIn = (log: Element, id: string | null) => cardsIn(log).find((el) => el.dataset.hitlId === id);
+
+/** `chat` names the conversation; `content` is what the log follows besides the cards. */
 export function useChatApprovals(
   agentName: string,
   chat: string,
@@ -84,24 +88,40 @@ export function useChatApprovals(
 
   const logRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
-  const cards = useRef(new Map<string, HTMLElement>());
   const shownRef = useRef<string | null>(null);
-  // Where the held card was when the log last came to rest; null when out of sight.
-  const restRef = useRef<number | null>(null);
+  // Where the cards were when the log last came to rest.
+  const seen = useRef(new Map<Element, ReturnType<typeof place>>());
   const { moved, onClickCapture } = useSwapGuard();
   const { messages, busy, streaming } = content;
   const rest = useCallback(() => {
-    const card = cards.current.get(shownRef.current ?? "");
-    const at = card && logRef.current ? place(card, logRef.current) : null;
-    // The log scrolls in whole pixels. Taking the remainder for a move by the
-    // reader would let the card creep away as the text grows.
-    if (at?.any && restRef.current !== null && Math.abs(at.top - restRef.current) < 1) return;
-    restRef.current = at?.any ? at.top : null;
+    const log = logRef.current;
+    if (!log) return;
+    const before = seen.current;
+    seen.current = new Map(cardsIn(log).map((el) => {
+      const [was, at] = [before.get(el), place(el, log)];
+      // The log scrolls in whole pixels. Taking the remainder for a move by the
+      // reader would let the card creep away as the text grows.
+      return [el, was && Math.abs(at.top - was.top) < 1 ? { ...at, top: was.top } : at];
+    }));
   }, []);
+  /** The log, or a card in it, was drawn again. Whatever changed, keep the held
+   *  card where it is; a card that moved all the same takes no click for a while. */
+  const drawn = useCallback(() => {
+    const log = logRef.current;
+    if (!log) return;
+    // NaN for a new card, which was nowhere before.
+    const shift = (el: Element) => place(el, log).top - (seen.current.get(el)?.top ?? NaN);
+    const held = cardIn(log, shownRef.current);
+    if (held && seen.current.get(held)?.any) log.scrollTop += shift(held);
+    for (const el of cardsIn(log)) if (Math.abs(shift(el)) >= 1) moved(el);
+    rest();
+  }, [moved, rest]);
+  // Cards left over from an earlier turn hold nothing. The next reply pushes them
+  // on for as long as it runs, and they must not be out of reach all that time.
+  useLayoutEffect(() => (shownRef.current === null ? rest() : drawn()));
   // An approval has a countdown, so it must not land off-screen. Show it from its
-  // top, since a long command must be read from the start, and then keep it
-  // there, also when a reply grows above it. Once nothing holds the log, follow
-  // the latest content again.
+  // top, since a long command must be read from the start. Once nothing holds the
+  // log, follow the latest content again.
   useLayoutEffect(() => {
     const log = logRef.current;
     if (!log) return;
@@ -111,41 +131,14 @@ export function useChatApprovals(
       endRef.current?.scrollIntoView({ behavior: window.matchMedia?.(REDUCED_MOTION).matches ? "auto" : "smooth" });
       return;
     }
-    const card = cards.current.get(heldId);
-    if (!card) return;
-    const at = place(card, log);
-    if (heldId !== shownRef.current) {
-      shownRef.current = heldId;
-      if (!at.whole) {
-        card.scrollIntoView({ block: "start" });
-        moved(log);
-      }
-      rest();
-    } else if (restRef.current !== null) {
-      log.scrollTop += at.top - restRef.current;
-    }
+    const card = cardIn(log, heldId);
+    if (!card || heldId === shownRef.current) return;
+    shownRef.current = heldId;
+    if (place(card, log).whole) return;
+    card.scrollIntoView({ block: "start" });
+    moved(log);
+    rest();
   }, [heldId, moved, rest, requests, messages, busy, streaming]);
-
-  /** A card grew or shrank by itself. Keep the held card where it is if that is
-   *  below; any other card further down has moved under the pointer. */
-  const resized = useCallback((hitlId: string) => {
-    const log = logRef.current;
-    const card = cards.current.get(hitlId);
-    if (!log || !card) return;
-    const below = (a: Element, b: Element) => !!(b.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
-    const held = cards.current.get(shownRef.current ?? "");
-    let steady = false;
-    if (held && below(held, card) && restRef.current !== null) {
-      log.scrollTop += place(held, log).top - restRef.current;
-      // The log may be unable to scroll that far.
-      steady = Math.abs(place(held, log).top - restRef.current) < 1;
-    }
-    for (const el of cards.current.values()) {
-      if (!below(el, card)) continue;
-      if (steady && held && (el === held || below(el, held))) continue;
-      moved(el);
-    }
-  }, [moved]);
 
   const latest = useRef({ chat, requests });
   latest.current = { chat, requests };
@@ -163,16 +156,12 @@ export function useChatApprovals(
     release,
     /** For the log itself. */
     logProps: { ref: logRef, onClickCapture, onScroll: rest },
-    cardRef: (id: string) => (el: HTMLElement | null) => {
-      if (el) cards.current.set(id, el);
-      else cards.current.delete(id);
-    },
     /** What `HitlCard` needs to know from the rest of the log. */
     cardProps: (req: HitlRequest) => ({
       answeredElsewhere: elsewhere.get(req.hitl_id),
       othersWaiting: requests.some((r) => r.hitl_id !== req.hitl_id && waits(r)),
       onSettled: settle,
-      onResized: resized,
+      onResized: drawn,
     }),
   };
 }
