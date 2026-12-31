@@ -49,21 +49,26 @@ fn resolve_api_key(cfg: &mur_common::config::Config) -> (String, Option<String>)
         match raw.parse::<mur_common::secret::SecretRef>() {
             Ok(sref) => match sref.resolve_to_string_blocking() {
                 Some(key) if !key.is_empty() => return (key, None),
-                Some(_) => misses.push(format!("api_key_ref `{raw}` resolved to an empty secret")),
+                Some(_) => misses.push(format!(
+                    "api_key_ref `{}` resolved to an empty secret",
+                    sref.label()
+                )),
                 // Re-resolve purely to recover the error text for the hint;
                 // only ever runs on the path that already failed.
                 None => {
                     let why = sref
                         .resolve_blocking()
                         .err()
-                        .map(|e| e.to_string())
+                        .map(|e| e.log_reason())
                         .unwrap_or_else(|| "not found".into());
-                    misses.push(format!("api_key_ref `{raw}` did not resolve ({why})"));
+                    misses.push(format!(
+                        "api_key_ref `{}` did not resolve ({why})",
+                        sref.label()
+                    ));
                 }
             },
-            Err(e) => misses.push(format!(
-                "api_key_ref `{raw}` is not a valid secret ref ({e})"
-            )),
+            // Not `raw`: it may be a key pasted in place of a ref.
+            Err(e) => misses.push(format!("api_key_ref is not usable ({e})")),
         }
     }
 
@@ -513,6 +518,29 @@ mod tests {
                 );
             }
             _ => panic!("expected OpenAI provider"),
+        }
+    }
+
+    /// The hint ends up in the HTTP error, which users and agents read.
+    #[cfg(unix)]
+    #[test]
+    fn key_hint_never_quotes_a_pasted_key_or_a_command_line() {
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("OPENAI_API_KEY", "");
+        for (key_ref, why) in [
+            ("sk-hunter2", "missing scheme"),
+            ("hunter2:tail", "unknown scheme"),
+            ("cmd:false --token=hunter2", "cmd failed with status 1"),
+            ("cmd:true --token=hunter2", "resolved to an empty secret"),
+        ] {
+            let mut cfg = mur_common::config::Config::default();
+            cfg.embedding.provider = "openai".into();
+            cfg.embedding.api_key_ref = Some(key_ref.into());
+            let (key, hint) = resolve_api_key(&cfg);
+            let hint = hint.expect("an unusable ref must produce a hint");
+            assert!(key.is_empty());
+            assert!(hint.contains(why), "{hint}");
+            assert!(!hint.contains("hunter2"), "{hint}");
         }
     }
 

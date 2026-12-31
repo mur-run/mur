@@ -47,6 +47,8 @@ pub enum SecretError {
     /// quote the command line or its output, because it is logged.
     #[error("cmd {cmd} failed: {reason}")]
     CmdFailed { cmd: String, reason: String },
+    /// Must never quote the input: it may be a key pasted in place of a ref,
+    /// and this text reaches terminals, logs and conversations.
     #[error("invalid SecretRef syntax: {0}")]
     Parse(String),
 }
@@ -158,17 +160,21 @@ impl std::fmt::Display for SecretRef {
     }
 }
 
+/// The forms a reference can take, for errors that must not quote the input.
+const EXPECTED_FORMS: &str =
+    "expected `env:NAME`, `keychain:service/account`, `file:PATH` or `cmd:...`";
+
 impl std::str::FromStr for SecretRef {
     type Err = SecretError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (scheme, rest) = s
             .split_once(':')
-            .ok_or_else(|| SecretError::Parse(format!("missing scheme: {s}")))?;
+            .ok_or_else(|| SecretError::Parse(format!("missing scheme ({EXPECTED_FORMS})")))?;
         match scheme {
             "env" => Ok(SecretRef::Env(rest.to_string())),
             "keychain" => {
                 let (service, account) = rest.split_once('/').ok_or_else(|| {
-                    SecretError::Parse(format!("keychain ref needs service/account: {s}"))
+                    SecretError::Parse("keychain ref needs `keychain:service/account`".into())
                 })?;
                 Ok(SecretRef::Keychain {
                     service: service.to_string(),
@@ -177,7 +183,10 @@ impl std::str::FromStr for SecretRef {
             }
             "file" => Ok(SecretRef::File(PathBuf::from(rest))),
             "cmd" => Ok(SecretRef::Cmd(rest.to_string())),
-            other => Err(SecretError::Parse(format!("unknown scheme: {other}"))),
+            // The "scheme" may be the first half of a pasted key.
+            _ => Err(SecretError::Parse(format!(
+                "unknown scheme ({EXPECTED_FORMS})"
+            ))),
         }
     }
 }
@@ -191,8 +200,8 @@ impl Serialize for SecretRef {
 impl<'de> Deserialize<'de> for SecretRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        // Not the error itself: it quotes `s`, which may be a key pasted in
-        // place of a ref, and this text reaches logs and conversations.
+        // `log_reason`, so that this text never depends on what `Display` says:
+        // `s` may be a key pasted in place of a ref.
         s.parse().map_err(|e: SecretError| {
             serde::de::Error::custom(format!(
                 "{} (expected `env:`, `keychain:`, `file:` or `cmd:`)",
@@ -476,8 +485,8 @@ pub async fn keychain_delete(service: &str, account: &str) -> Result<(), SecretE
 }
 
 async fn resolve_cmd(spec: &str) -> Result<SecretString, SecretError> {
-    let mut parts = shell_words::split(spec)
-        .map_err(|e| SecretError::Parse(format!("split cmd {spec:?}: {e}")))?;
+    let mut parts =
+        shell_words::split(spec).map_err(|e| SecretError::Parse(format!("split cmd: {e}")))?;
     if parts.is_empty() {
         return Err(SecretError::Parse("empty cmd".into()));
     }
