@@ -1,6 +1,30 @@
 //! Desktop notification for an unfocused terminal, moved out of `mod.rs` for CLAUDE.md §4's
 //! 800-line rule.
 
+use super::app::App;
+use super::persist::ChannelMeta;
+use super::stream::HitlRequest;
+
+/// Tell the user something about `conversation` while they look elsewhere.
+/// The title is the address its status bar shows (`mur#12`), which is what
+/// tells two windows apart.
+pub(super) fn notify_about(app: &App, conversation: Option<&ChannelMeta>, message: &str) {
+    if app.focused {
+        return;
+    }
+    let title = conversation
+        .and_then(|c| c.address(&app.agent))
+        .unwrap_or_else(|| app.agent.clone());
+    notify_unfocused(&title, message);
+}
+
+/// What a call waiting for approval runs. A notification also shows on a
+/// locked screen, so this is the redacted label the decision log keeps.
+pub(super) fn call_label(req: &HitlRequest) -> String {
+    use mur_common::hitl::{label::decision_label, shown::inline};
+    inline(&decision_label(&req.tool_name, &req.tool_input))
+}
+
 /// Terminals we can name a bundle id for, keyed by the `TERM_PROGRAM` value
 /// each one exports. Only consulted when `__CFBundleIdentifier` is absent.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -107,7 +131,12 @@ fn notify_via_terminal_notifier(
 /// Best-effort OS notification — fired only when the terminal is unfocused.
 /// Never blocks or errors the event loop (spawn-and-ignore), and emits no
 /// in-terminal bell (the TUI owns the alternate screen).
-pub(super) fn notify_unfocused(title: &str, message: &str) {
+fn notify_unfocused(title: &str, message: &str) {
+    #[cfg(test)]
+    SENT.with_borrow_mut(|sent| sent.push((title.to_owned(), message.to_owned())));
+    if cfg!(test) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         // `status()` waits, so the whole attempt runs off the event loop.
@@ -143,4 +172,16 @@ pub(super) fn notify_unfocused(title: &str, message: &str) {
     {
         let _ = (title, message); // no-op on other platforms
     }
+}
+
+// What a test's thread would have posted; nothing reaches the desktop.
+#[cfg(test)]
+thread_local! {
+    static SENT: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The `(title, message)` pairs this test has sent, oldest first.
+#[cfg(test)]
+pub(super) fn take_sent() -> Vec<(String, String)> {
+    SENT.take()
 }
