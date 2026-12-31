@@ -278,11 +278,22 @@ impl TurnTrack {
     pub fn promote(&self) -> Result<PromoteOutcome> {
         let files = self.diff_files()?;
         self.check_promotable(&files)?;
+        // Before the first write: a copy that fails later has already removed
+        // the project's file.
+        for rel in &files {
+            check_copyable(&self.path.join(rel))?;
+        }
         let project_dirty = fingerprint_dirty(&self.project)?;
         let mut out = PromoteOutcome::default();
         for rel in files {
             let src = self.path.join(&rel);
             let dst = self.project.join(&rel);
+            // Sorted, so a parent comes first. The project kept what it has
+            // there, and that need not be a directory.
+            if out.conflicts.iter().any(|c| rel.starts_with(c)) {
+                out.conflicts.push(rel);
+                continue;
+            }
             let project_now = fingerprint_path(&dst)?;
             let project_moved = match self.base.get(&rel) {
                 Some(base) => &project_now != base,
@@ -672,7 +683,31 @@ fn fingerprint_path(p: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", h.finalize())))
 }
 
-/// Copy one non-directory entry, preserving symlinks as symlinks.
+/// Refuse what [`copy_entry`] cannot reproduce. A missing `from` is a deletion.
+fn check_copyable(from: &Path) -> Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(from) else {
+        return Ok(());
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        #[cfg(not(unix))]
+        bail!("symlinks in a turn track are unsupported on this platform");
+    } else if kind.is_dir() {
+        // git does not list what is inside one, so it would arrive empty.
+        if std::fs::symlink_metadata(from.join(".git")).is_ok() {
+            bail!(
+                "{} is a nested git repository; it cannot be promoted",
+                from.display()
+            );
+        }
+    } else if !kind.is_file() {
+        bail!("{} is not a regular file", from.display());
+    }
+    Ok(())
+}
+
+/// Copy one entry, preserving symlinks as symlinks. A directory is only
+/// created: the files in it are entries of their own.
 fn copy_entry(from: &Path, to: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
@@ -681,6 +716,8 @@ fn copy_entry(from: &Path, to: &Path) -> Result<()> {
             .with_context(|| format!("symlink {}", to.display()))?;
         #[cfg(not(unix))]
         bail!("symlinks in a turn track are unsupported on this platform");
+    } else if meta.is_dir() {
+        std::fs::create_dir(to).with_context(|| format!("create {}", to.display()))?;
     } else {
         std::fs::copy(from, to).with_context(|| format!("copy {}", from.display()))?;
     }
