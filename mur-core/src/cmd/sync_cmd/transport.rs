@@ -1,4 +1,5 @@
 use super::workflow_base::{NotPushed, base_sha256, mark_synced};
+use super::workflow_sent;
 use super::*;
 
 /// Detect the default branch name (main or master).
@@ -323,6 +324,7 @@ pub(super) async fn push_unsynced_workflows(
         // which is at worst refused, but never old content with a new base,
         // which would replace the version just pulled.
         let base = base_sha256(&workflows_dir, &name);
+        let sent = workflow_sent::sent(&workflows_dir, &name);
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(e) => {
@@ -344,26 +346,38 @@ pub(super) async fn push_unsynced_workflows(
             continue;
         }
 
-        // POST workflow YAML to server
-        let payload = serde_json::json!({
-            "name": name,
-            "yaml_content": content,
-            "base_sha256": base,
-        });
-        let body = serde_json::to_string(&payload)?;
-
+        workflow_sent::record(&workflows_dir, &name, &content);
         let client = reqwest::Client::new();
-        let resp = client
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(15))
-            .header("Authorization", format!("Bearer {}", token))
-            .header("X-Device-ID", &device_id)
-            .header("X-Device-Name", &device_name)
-            .header("X-Device-OS", &device_os)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await;
+        let post = |base: String| {
+            let payload = serde_json::json!({
+                "name": name,
+                "yaml_content": content,
+                "base_sha256": base,
+            });
+            client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(15))
+                .header("Authorization", format!("Bearer {}", token))
+                .header("X-Device-ID", &device_id)
+                .header("X-Device-Name", &device_name)
+                .header("X-Device-OS", &device_os)
+                .json(&payload)
+                .send()
+        };
+        let mut resp = post(base).await;
+        // The server may hold an earlier upload from here whose reply was
+        // lost. The file was edited from that, so it is a valid base too.
+        for earlier in sent.iter().rev() {
+            if !matches!(&resp, Ok(r) if r.status() == reqwest::StatusCode::CONFLICT) {
+                break;
+            }
+            resp = post(earlier.clone()).await;
+        }
+        // Never left this device. Working offline must not push out the
+        // uploads that did.
+        if matches!(&resp, Err(e) if e.is_connect()) {
+            workflow_sent::set(&workflows_dir, &name, &sent);
+        }
 
         match resp {
             Ok(r) if r.status().is_success() => {

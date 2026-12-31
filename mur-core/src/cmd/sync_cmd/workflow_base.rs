@@ -30,13 +30,21 @@ pub(super) fn base_sha256(workflows_dir: &Path, name: &str) -> String {
     }
 }
 
-fn is_sha256(s: &str) -> bool {
+pub(super) fn is_sha256(s: &str) -> bool {
     s.len() == SHA256_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Record that this device and the server agree on `content`. `.synced` is
-/// written last: a pull compares its time with that of the workflow.
+/// Record that this device and the server agree on `content`. Earlier uploads
+/// no longer matter: the server refuses one that arrives after this.
 pub(super) fn mark_synced(workflows_dir: &Path, name: &str, content: &str) -> Result<()> {
+    mark_base(workflows_dir, name, content)?;
+    super::workflow_sent::set(workflows_dir, name, &[]);
+    Ok(())
+}
+
+/// Record that the local file is based on `content`. `.synced` is written
+/// last: a pull compares its time with that of the workflow.
+pub(super) fn mark_base(workflows_dir: &Path, name: &str, content: &str) -> Result<()> {
     write_base(workflows_dir, name, content);
     let marker = synced_path(workflows_dir, name);
     std::fs::write(&marker, content_hash(content))

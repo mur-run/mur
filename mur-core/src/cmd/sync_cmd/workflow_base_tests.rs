@@ -332,6 +332,93 @@ async fn an_upload_whose_reply_was_lost_is_not_a_conflict() {
     }
 }
 
+/// Like above, but the workflow is edited again before anything is retried.
+#[tokio::test]
+async fn an_edit_after_a_lost_reply_is_not_a_conflict() {
+    for synced_before in [false, true] {
+        for pull_first in [false, true] {
+            let server = Server::start().await;
+            let b = Device::new(&server);
+            if synced_before {
+                b.edit(&wf("v1"));
+                b.sync().await;
+            }
+            // Two in a row: the second is refused, then stored on the retry.
+            for version in ["b", "b2"] {
+                b.edit(&wf(version));
+                server.state().lose_reply = true;
+                assert!(b.push().await.is_empty());
+                assert_eq!(server.demo(), wf(version));
+            }
+            b.edit(&wf("b3"));
+            if pull_first {
+                b.sync().await;
+            } else {
+                assert!(b.push().await.is_empty());
+            }
+            assert_eq!((server.demo(), b.local()), (wf("b3"), wf("b3")));
+            assert!(b.saved().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_reply_does_not_hide_a_newer_version_from_elsewhere() {
+    let server = Server::start().await;
+    let (a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().lose_reply = true;
+    b.push().await;
+    a.sync().await;
+    a.edit(&wf("a"));
+    assert!(a.push().await.is_empty());
+    b.edit(&wf("b2"));
+    assert_eq!(b.push().await, ["demo"]);
+    assert_eq!(server.demo(), wf("a"));
+    b.sync().await;
+    assert_eq!(b.local(), wf("a"));
+    assert_eq!(b.saved(), [wf("b2")]);
+}
+
+/// The edit undoes the upload, so the file matches the last synced version.
+#[tokio::test]
+async fn undoing_an_upload_whose_reply_was_lost_is_kept() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().lose_reply = true;
+    b.push().await;
+    b.edit(&wf("v1"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("v1"), wf("v1")));
+    assert!(b.saved().is_empty());
+}
+
+#[tokio::test]
+async fn a_fix_follows_a_broken_upload_whose_reply_was_lost() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit("steps: [");
+    server.state().lose_reply = true;
+    b.push().await;
+    b.edit(&wf("fixed"));
+    b.sync().await;
+    assert_eq!(server.demo(), wf("fixed"));
+}
+
+#[tokio::test]
+async fn an_upload_that_never_left_is_not_recorded() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    let _env = b.env();
+    // Port 1 refuses the connection.
+    push_unsynced_workflows("http://127.0.0.1:1", "t", true, &HeldBack::Nothing)
+        .await
+        .unwrap();
+    assert!(crate::cmd::sync_cmd::workflow_sent::sent(&b.dir(), "demo").is_empty());
+}
+
 #[tokio::test]
 async fn a_refused_workflow_does_not_stop_the_others() {
     let server = Server::start().await;

@@ -6,6 +6,7 @@
 
 use super::transport::md5_simple;
 use super::workflow_base::{ensure_base, mark_synced};
+use super::workflow_sent;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -223,6 +224,10 @@ pub(super) fn apply_pulled(
         // did not create (#803).
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
             // Last synced from here and edited since, so the edit is the fix.
+            if edited_since_sent(&workflows_dir, &name, content) {
+                report.kept.push(name);
+                continue;
+            }
             if edited_since_synced(&workflows_dir, &name, content) {
                 ensure_base(&workflows_dir, &name, content);
                 report.kept.push(name);
@@ -253,6 +258,16 @@ fn edited_since_synced(workflows_dir: &Path, name: &str, server: &str) -> bool {
         if synced.trim() == content_hash(server) && local != server)
 }
 
+/// The same for a version this device uploaded without getting the reply.
+fn edited_since_sent(workflows_dir: &Path, name: &str, server: &str) -> bool {
+    let local = std::fs::read_to_string(workflows_dir.join(format!("{name}.yaml")));
+    local.is_ok_and(|local| local != server)
+        && workflow_sent::adopt(workflows_dir, name, server).unwrap_or_else(|e| {
+            tracing::warn!("Failed to record the upload of {name}: {e:#}");
+            false
+        })
+}
+
 fn apply_one(
     mur_dir: &Path,
     workflows_dir: &Path,
@@ -280,6 +295,10 @@ fn apply_one(
             let local_hash = content_hash(local);
             if server_hash == synced {
                 ensure_base(workflows_dir, name, content);
+                report.kept.push(name.to_string());
+                return Ok(());
+            }
+            if workflow_sent::adopt(workflows_dir, name, content)? {
                 report.kept.push(name.to_string());
                 return Ok(());
             }
