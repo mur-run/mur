@@ -11,6 +11,7 @@ fn spec<'a>(cmd: &'a str, dir: &'a Path, vault: Option<Arc<SecretVault>>) -> Spa
         spool_dir: dir,
         vault,
         slot: None,
+        sccache: None,
     }
 }
 
@@ -281,6 +282,30 @@ fn spool_stops_at_the_cap_and_the_tail_does_not() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789");
 }
 
+/// A build may need the sccache server for the first time near its end, so the
+/// hold must last as long as the job does (#3353).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_sccache_hold_lasts_until_the_job_exits() {
+    use crate::agent_paths::sccache_server::ServerHold;
+    let dir = tempfile::tempdir().unwrap();
+    let t = JobTable::new();
+    let probe = Arc::new(());
+    let mut s = spec("sleep 1", dir.path(), None);
+    s.sccache = Some(ServerHold::for_test(probe.clone()));
+    let id = t.spawn(s).unwrap();
+    let p = t.poll(&id, Duration::from_millis(200)).await.unwrap();
+    assert!(p.exit.is_none(), "{p:?}");
+    assert_eq!(Arc::strong_count(&probe), 2, "released while the job runs");
+    let p = t.poll(&id, Duration::from_secs(10)).await.unwrap();
+    assert!(p.exit.is_some(), "{p:?}");
+    let t0 = Instant::now();
+    while Arc::strong_count(&probe) > 1 && t0.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(Arc::strong_count(&probe), 1, "still held after the job");
+}
+
 /// A spool that cannot be written is a note, not a dead job.
 #[cfg(unix)]
 #[tokio::test]
@@ -296,6 +321,7 @@ async fn unwritable_spool_dir_is_a_note_not_a_failure() {
         spool_dir: &bad,
         vault: None,
         slot: None,
+        sccache: None,
     };
     let id = t.spawn(s).unwrap();
     let p = t.poll(&id, Duration::from_secs(5)).await.unwrap();
@@ -338,6 +364,7 @@ async fn child_env_is_exactly_the_spec_env() {
         spool_dir: dir.path(),
         vault: None,
         slot: None,
+        sccache: None,
     };
     let id = t.spawn(s).unwrap();
     let p = t.poll(&id, Duration::from_secs(5)).await.unwrap();

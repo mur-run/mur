@@ -172,9 +172,9 @@ agent or worktree always starts from no server. Reproduced with sccache 0.14:
 server started first, 0 in 16. A socket file left behind by a killed server is
 not the cause — `--start-server` succeeds over it.
 
-**Fix** — the agent bash tool now starts the server on the agent's socket
-before any command that runs `cargo` or `sccache`, when nothing is listening
-there. Outside an agent, or with an older runtime, start it once yourself
+**Fix** — the agent bash tool starts the server on the agent's socket before
+any command that runs `cargo` or `sccache`, and keeps it up until the command
+ends. Outside an agent, or with an older runtime, start it once yourself
 with the same environment the build will use:
 
 ```bash
@@ -182,9 +182,30 @@ sccache --start-server
 cargo nextest run --workspace --no-fail-fast
 ```
 
-`sccache --show-stats` succeeding is a quick check that the server is up. The
-server exits after `SCCACHE_IDLE_TIMEOUT` seconds idle (sccache default 600);
-the agent re-checks before each build, so that needs no action.
+`sccache --show-stats` does not tell you whether a server is up: without one
+it prints zeros and still exits 0.
+
+### Build stops at `whisper-rs-sys` for 10 minutes or more (sccache before 0.18)
+
+**Symptom** — no output and no CPU use while `whisper-rs-sys` builds. The build
+goes on by itself 10 minutes or more later. Seen on macOS.
+
+**Cause** — no sccache server was running when ggml's first C file was
+compiled, so that compile started one from inside `make`. Such a server keeps
+the pipe of make's jobserver open, and `make` waits until the server exits,
+600 s after its last request (#3353; fixed in mozilla/sccache#2841). A server
+started before the build is not always enough: it also exits after 600 s
+without a request, and a local `rustc` does not go through sccache.
+
+**Fix** — update to sccache 0.18 or newer. The agent bash tool avoids the stall
+with any version, because it keeps the server up while the command runs.
+Elsewhere, with an older sccache, start the server with a timeout longer than
+the build:
+
+```bash
+sccache --stop-server   # an error here means none was running
+SCCACHE_IDLE_TIMEOUT=7200 sccache --start-server
+```
 
 ### `ort-sys` build script fails inside a sandbox (ONNX Runtime cache dir)
 

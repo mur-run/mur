@@ -28,6 +28,7 @@ async fn spawn_job(jobs: &JobTable, dir: &std::path::Path, owner: &str) -> Strin
                 spool_dir: dir,
                 vault: None,
                 slot: None,
+                sccache: None,
             })
         })
         .await
