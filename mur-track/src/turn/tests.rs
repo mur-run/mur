@@ -682,3 +682,32 @@ fn undo_refuses_to_restore_through_a_symlink_made_after_the_turn() {
     assert_eq!(read(&project.join("gone.txt")), "edited", "nothing undone");
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+/// Files below a directory the turn replaced with a symlink are deletions,
+/// even when the link's target has files of the same names.
+#[cfg(unix)]
+#[test]
+fn mass_delete_guard_counts_files_behind_a_symlinked_parent() {
+    let n = MASS_DELETE_MIN * 2;
+    let td = dirty_repo();
+    let project = root(&td);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.join("many")).unwrap();
+    for i in 0..n {
+        std::fs::write(project.join(format!("many/f{i}")), "in").unwrap();
+        std::fs::write(outside.path().join(format!("f{i}")), "out").unwrap();
+    }
+    git(&project, &["add", "many"]);
+    git(&project, &["commit", "-q", "-m", "many"]);
+
+    let track = TurnTrack::create(&project, "turn-link", TreeClone::Copy).unwrap();
+    std::fs::remove_dir_all(track.path().join("many")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), track.path().join("many")).unwrap();
+
+    let err = track.promote().unwrap_err().to_string();
+    assert!(err.contains("looks emptied"), "{err}");
+    for i in 0..n {
+        assert_eq!(read(&project.join(format!("many/f{i}"))), "in");
+        assert_eq!(read(&outside.path().join(format!("f{i}"))), "out");
+    }
+}

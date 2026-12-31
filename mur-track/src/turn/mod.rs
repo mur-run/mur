@@ -386,7 +386,10 @@ impl TurnTrack {
         }
         let deleted = files
             .iter()
-            .filter(|rel| std::fs::symlink_metadata(self.path.join(rel)).is_err())
+            .filter(|rel| {
+                blocking_parent(&self.path, rel).is_some()
+                    || std::fs::symlink_metadata(self.path.join(rel)).is_err()
+            })
             .count();
         if deleted < MASS_DELETE_MIN {
             return Ok(());
