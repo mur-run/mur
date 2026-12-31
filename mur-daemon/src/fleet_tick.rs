@@ -165,15 +165,21 @@ static REFUSED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// on every tick would fill the log.
 ///
 /// `told` is left holding exactly the fleets refused now, so one that is fixed
-/// and later breaks again is reported again. A stopped fleet is left out: the
-/// operator already knows it does not run.
+/// and later breaks again is reported again. A fleet that cannot be read on
+/// this tick keeps its entry, because that says nothing about its `done_when`.
+/// A stopped fleet is left out: the operator already knows it does not run.
 fn newly_refused(mur_home: &Path, told: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
-    let refused: BTreeMap<String, String> = store::list_fleets(mur_home)
-        .unwrap_or_default()
+    let Ok(names) = store::list_fleets(mur_home) else {
+        return Vec::new();
+    };
+    let refused: BTreeMap<String, String> = names
         .into_iter()
         .filter(|name| !mur_core::cmd::fleet::control::is_stopped(mur_home, name))
         .filter_map(|name| {
-            let why = autorun_refusal(&store::load_fleet(mur_home, &name).ok()?)?;
+            let why = match store::load_fleet(mur_home, &name) {
+                Ok(fleet) => autorun_refusal(&fleet),
+                Err(_) => told.get(&name).cloned(),
+            }?;
             Some((name, why))
         })
         .collect();
@@ -569,6 +575,10 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].1.contains("set-loop docs"), "{first:?}");
         assert!(newly_refused(home, &mut told).is_empty(), "not every tick");
+        std::fs::write(store::fleet_path(home, "docs"), "{").unwrap();
+        assert!(newly_refused(home, &mut told).is_empty());
+        save("");
+        assert!(newly_refused(home, &mut told).is_empty(), "same reason");
 
         save("marker:DONE");
         assert!(newly_refused(home, &mut told).is_empty());

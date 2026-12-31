@@ -169,9 +169,10 @@ pub fn cmd_fleet_set_loop(
             bail!(
                 "not saved: a fleet with a cron: or interval: trigger needs a done_when the loop \
                  can check, and {problem}. Set it in the same call: {}<TEXT> if the fleet works \
-                 toward its goal, or {} if it only runs queued jobs",
+                 toward its goal, or {} if it only runs queued jobs{}",
                 super::done_policy::MARKER_PREFIX,
-                super::done_policy::DONE_WHEN_QUEUE_EMPTY
+                super::done_policy::DONE_WHEN_QUEUE_EMPTY,
+                super::done_policy::short_report_note(fleet)
             );
         }
         Ok(())
@@ -409,6 +410,7 @@ mod tests {
             let err = schedule(home, Some(trigger), None).unwrap_err().to_string();
             assert!(err.contains("marker:<TEXT>"), "{err}");
             assert!(err.contains("queue-empty"), "{err}");
+            assert!(err.contains("--min-synthesis-chars 0"), "{err}");
             assert!(loop_cfg().is_none(), "nothing was written");
         }
 

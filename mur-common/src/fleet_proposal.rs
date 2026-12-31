@@ -315,6 +315,7 @@ pub fn sensitive_changes(current: &Fleet, proposed: &Fleet) -> Vec<&'static str>
 /// convergence, so editing them alone is not a spend change, with one
 /// exception: the daemon starts a scheduled fleet only when its `done_when` can
 /// be checked (#3312), so on such a fleet that edit can switch the schedule on.
+/// Every trigger but `manual` counts as one, so an unknown value is reviewed.
 fn loop_spend_changed(current: &Option<FleetLoop>, proposed: &Option<FleetLoop>) -> bool {
     match (current, proposed) {
         (None, None) => false,

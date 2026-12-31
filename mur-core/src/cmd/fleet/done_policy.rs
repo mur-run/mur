@@ -85,9 +85,32 @@ pub fn autorun_refusal(fleet: &Fleet) -> Option<String> {
     Some(format!(
         "{problem}, so only a model could decide when it is finished. Fix: `mur fleet set-loop {} \
          --done-when {MARKER_PREFIX}DONE`, or `--done-when {DONE_WHEN_QUEUE_EMPTY}` if it only runs \
-         queued jobs",
-        fleet.name
+         queued jobs{}",
+        fleet.name,
+        short_report_note(fleet)
     ))
+}
+
+/// The catch in choosing a marker, worded to follow that choice: a final report
+/// under the fleet's minimum length does not end the run, so a fleet that
+/// reports briefly pays for the same work until a limit stops it. Empty when
+/// the fleet has that check turned off.
+pub(super) fn short_report_note(fleet: &Fleet) -> String {
+    match super::loop_run::synth::min_synthesis_chars(fleet) {
+        0 => String::new(),
+        min => format!(
+            ". With a marker, a final report under {min} characters does not end the run, which \
+             then repeats until a limit stops it: add `--min-synthesis-chars 0` if its reports \
+             are that short"
+        ),
+    }
+}
+
+/// [`autorun_refusal`] as one line, for a command that saves a fleet as it was
+/// given: an import or an accepted proposal keeps such a schedule, so it says
+/// that nothing will start.
+pub(super) fn schedule_warning(fleet: &Fleet) -> Option<String> {
+    autorun_refusal(fleet).map(|why| format!("⚠ its schedule will not start it: {why}"))
 }
 
 /// A structured `done_when` marker predicate: `marker:<TEXT>` means "converge
@@ -163,6 +186,20 @@ mod tests {
                 assert_eq!(autorun_refusal(&fleet("docs", &yaml)), None);
             }
         }
+    }
+
+    /// Copying the fix must not swap one run that never ends for another.
+    #[test]
+    fn the_fix_says_how_long_a_marker_report_must_be() {
+        let why = |min: &str| {
+            let yaml = format!("loop: {{trigger: 'interval:30m'{min}}}\n");
+            autorun_refusal(&fleet("docs", &yaml)).unwrap()
+        };
+        let default = why("");
+        assert!(default.contains("under 200 characters"), "{default}");
+        assert!(default.contains("`--min-synthesis-chars 0`"), "{default}");
+        assert!(why(", min_synthesis_chars: 500").contains("under 500 characters"));
+        assert!(!why(", min_synthesis_chars: 0").contains("--min-synthesis-chars"));
     }
 
     #[test]

@@ -84,7 +84,9 @@
   `interval:` trigger also needs a `done_when` the loop can check itself,
   `marker:<TEXT>` or `queue-empty`: without one `set-loop` refuses the trigger,
   the daemon does not start the fleet, and `mur fleet status <name>` gives the
-  reason and the command that fixes it. `mur fleet stop`
+  reason and the command that fixes it. A fleet that ends on a marker and
+  reports briefly also needs `--min-synthesis-chars 0`, or it repeats the work
+  until a limit stops it. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.

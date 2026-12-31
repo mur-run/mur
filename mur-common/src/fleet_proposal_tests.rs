@@ -190,14 +190,14 @@ fn membership_changes_are_refused_but_order_is_not() {
 #[test]
 fn a_schedule_is_a_sensitive_change() {
     let cur = parsed("");
-    let new = parsed("loop:\n  trigger: \"0 * * * *\"\n");
+    let new = parsed("loop:\n  trigger: \"cron:0 * * * *\"\n");
     assert_eq!(sensitive_changes(&cur, &new), vec!["loop"]);
     // The daemon starts this fleet only once `done_when` can be checked, so
     // adding one turns the schedule on (#3312).
-    let armed = parsed("loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n");
+    let armed = parsed("loop:\n  trigger: \"cron:0 * * * *\"\n  done_when: \"marker:DONE\"\n");
     assert_eq!(sensitive_changes(&new, &armed), vec!["loop"]);
     let tuned = parsed(
-        "loop:\n  trigger: \"0 * * * *\"\n  done_when: \"marker:DONE\"\n  min_synthesis_chars: 10\n",
+        "loop:\n  trigger: \"cron:0 * * * *\"\n  done_when: \"marker:DONE\"\n  min_synthesis_chars: 10\n",
     );
     assert!(sensitive_changes(&armed, &tuned).is_empty());
 }
