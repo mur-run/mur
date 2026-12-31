@@ -59,6 +59,9 @@ impl Respond for Store {
     }
 }
 
+/// Records what a device has synced of its agents.
+const MANIFEST: &str = ".fleet_manifest_agent_profile.json";
+
 struct Device(tempfile::TempDir, String, FleetEntityType);
 
 impl Device {
@@ -136,6 +139,14 @@ impl Device {
             _ => "agents/x/profile.yaml",
         };
         std::fs::read_to_string(self.home().join(file)).unwrap()
+    }
+    /// The ids of the agents that are in conflict.
+    fn held(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.home().join(MANIFEST)).unwrap();
+        let manifest: mur_core::cmd::fleet_sync::FleetManifest =
+            serde_json::from_str(&text).unwrap();
+        let held = manifest.into_iter().filter(|(_, m)| m.held);
+        held.map(|(id, _)| id).collect()
     }
     /// What `--force-remote` saved.
     fn copies(&self) -> Vec<String> {
@@ -252,6 +263,20 @@ async fn a_push_never_overwrites_an_edit_made_on_both_devices() {
     assert_eq!(b.try_push(true).await.unwrap(), Some(6));
     assert_eq!(store.payload("id-x"), profile("x", "from b"));
     assert_eq!(b.push().await, None);
+}
+
+/// It used to count as one without models, and the push as done.
+#[tokio::test]
+async fn an_unreadable_registry_is_an_error_for_a_push() {
+    let (server, _store) = serve().await;
+    let b = Device::new(&server, FleetEntityType::ModelBinding);
+    std::fs::write(
+        b.home().join("models.yaml"),
+        "models: [this is: not a map\n",
+    )
+    .unwrap();
+    let error = b.try_push(false).await.unwrap_err();
+    assert!(error.to_string().contains("models.yaml"), "{error}");
 }
 
 #[tokio::test]

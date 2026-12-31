@@ -1,6 +1,7 @@
 //! What a pull does to this device's own edits and to the manifest.
 
-use super::{FleetManifest, device_local, hash, model_url, profile_for_upload, profile_slug};
+use super::{ApplyReport, FleetManifest, device_local, hash, model_url};
+use super::{profile_for_upload, profile_slug};
 use crate::cmd::sync_cmd::reinstalls_skill;
 use crate::store::user_files;
 use anyhow::Result;
@@ -30,24 +31,35 @@ pub enum Prefer {
     Server,
 }
 
-/// Tell the user which of the `pulled` entities were not applied, and why.
-pub(super) fn print_skipped(
+/// Tell the user which of the `pulled` entities replaced an edit, and which were
+/// not applied and why.
+pub(super) fn print_report(
     etype: FleetEntityType,
     pulled: &[FleetEntity],
-    skipped: &[(String, String)],
+    report: &ApplyReport,
     prefer: Prefer,
 ) {
     let is_clash = |reason: &str| [TWO_VERSIONS, LOGIN_LOST].contains(&reason);
-    for (id, reason) in skipped {
-        let entity = pulled.iter().find(|e| e.logical_id == *id);
-        let label = label(etype, id, entity.and_then(|e| e.payload.as_deref()));
+    let label = |id: &str| {
+        let entity = pulled.iter().find(|e| e.logical_id == id);
+        label(etype, id, entity.and_then(|e| e.payload.as_deref()))
+    };
+    for (id, copy) in &report.saved {
+        eprintln!(
+            "  {}: took the server's version, yours is saved at {}",
+            label(id),
+            copy.display()
+        );
+    }
+    for (id, reason) in &report.skipped {
+        let label = label(id);
         if prefer == Prefer::Local && is_clash(reason) {
             eprintln!("  {label}: keeping this device's version");
         } else {
             eprintln!("  ⚠ {label}: not downloaded, yours is unchanged: {reason}");
         }
     }
-    if prefer == Prefer::Neither && skipped.iter().any(|(_, reason)| is_clash(reason)) {
+    if prefer == Prefer::Neither && report.skipped.iter().any(|(_, reason)| is_clash(reason)) {
         eprintln!("{HOW_TO_SETTLE}");
     }
 }
@@ -105,8 +117,8 @@ impl Local {
 /// What to do with a pulled entity that this device already has.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Decision {
-    /// Replace this device's.
-    Apply,
+    /// Replace this device's. If that was edited, a copy of it is at this path.
+    Apply(Option<PathBuf>),
     /// The server has nothing new. This device's may be a new edit.
     Keep,
     /// Leave both as they are, for this reason.
@@ -149,18 +161,14 @@ impl Resolver<'_> {
         } else if loses_login {
             LOGIN_LOST
         } else {
-            return Ok(Decision::Apply);
+            return Ok(Decision::Apply(None));
         };
         if self.prefer != Prefer::Server {
             return Ok(Decision::Leave(reason.to_string()));
         }
         let label = label(self.etype, &e.logical_id, e.payload.as_deref());
-        let saved = save_copy(self.mur_dir, &label, &local.text)?;
-        eprintln!(
-            "  {label}: taking the server's version, yours is saved at {}",
-            saved.display()
-        );
-        Ok(Decision::Apply)
+        let copy = save_copy(self.mur_dir, &label, &local.text)?;
+        Ok(Decision::Apply(Some(copy)))
     }
 }
 

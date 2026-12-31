@@ -58,7 +58,8 @@ async fn a_conflict_is_settled_with_the_servers_version_only_on_request() {
 async fn an_edit_saved_during_a_pull_is_not_lost() {
     for etype in [FleetEntityType::AgentProfile, FleetEntityType::ModelBinding] {
         for prefer in [Prefer::Neither, Prefer::Server] {
-            let (_server, b) = device_before_a_new_address(etype).await;
+            let (server, b) = device_before_a_new_address(etype).await;
+            let asked = server.received_requests().await.unwrap().len();
             let agent = mur_common::entitlements_pin::lock_profile(b.home(), "x", || {}).unwrap();
             let models = ModelRegistry::lock(&b.home().join("models.yaml")).unwrap();
             let (url, home) = (b.1.clone(), b.home().to_path_buf());
@@ -66,6 +67,10 @@ async fn an_edit_saved_during_a_pull_is_not_lost() {
                 let report = fleet_pull(&url, "tok", &home, etype, prefer).await;
                 report.map(|r| r.skipped.len())
             });
+            while server.received_requests().await.unwrap().len() == asked {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // From here to the lock it only has to read the answer.
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!pull.is_finished(), "{etype:?} did not wait for the lock");
             b.set_address("https://mine.example/t");
@@ -155,8 +160,7 @@ async fn a_damaged_manifest_hides_no_conflict() {
         a.push().await;
         b.edit("x", "from b");
         b.pull().await;
-        let manifest = b.home().join(".fleet_manifest_agent_profile.json");
-        std::fs::write(manifest, "{ damaged").unwrap();
+        std::fs::write(b.home().join(MANIFEST), "{ damaged").unwrap();
         b.edit("z", "new");
 
         if pull_first {
@@ -167,6 +171,75 @@ async fn a_damaged_manifest_hides_no_conflict() {
         assert_eq!(b.read("x"), profile("x", "from b"));
         assert_eq!(store.payload("id-x"), profile("x", "from a"));
         assert_eq!(store.payload("id-z"), profile("z", "new"));
+    }
+}
+
+/// Nothing shows then which versions are old. This one was never edited here.
+#[tokio::test]
+async fn a_damaged_manifest_allows_no_force_before_a_plain_sync() {
+    let (_server, store, a, b) = two_devices().await;
+    a.edit("x", "newer");
+    a.push().await;
+    std::fs::write(b.home().join(MANIFEST), "{ damaged").unwrap();
+
+    for _ in 0..2 {
+        let pull = fleet_pull(&b.1, "tok", b.home(), b.2, Prefer::Local).await;
+        let push = b.try_push(true).await;
+        for error in [pull.unwrap_err(), push.unwrap_err()] {
+            assert!(
+                error.to_string().contains("`mur sync fleet` first"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(store.payload("id-x"), profile("x", "newer"));
+
+    b.pull().await;
+    assert_eq!(b.held(), ["id-x"]);
+    assert_eq!(b.try_push(true).await.unwrap(), Some(3));
+    assert_eq!(b.held(), [""; 0]);
+}
+
+/// The hold is under the id that the agent has here, and the server has another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_agent_can_be_removed_renamed_or_made_again() {
+    for args in [&[][..], &["push"], &["push", "--force-local"]] {
+        for way in ["removed", "renamed", "made again"] {
+            let (server, store, a, _b) = two_devices().await;
+            serve_the_command(&server).await;
+            let c = Device::new(&server, FleetEntityType::AgentProfile);
+            let agents = c.home().join("agents");
+            let write = |name: &str, id: &str| {
+                std::fs::create_dir_all(agents.join(name)).unwrap();
+                let own = format!("id: {id}\nname: {name}\nnote: from c\n");
+                std::fs::write(agents.join(name).join("profile.yaml"), &own).unwrap();
+            };
+            write("x", "id-of-c");
+            c.pull().await;
+            assert_eq!(c.held(), ["id-of-c"]);
+
+            std::fs::remove_dir_all(agents.join("x")).unwrap();
+            match way {
+                "renamed" => write("mine", "id-of-c"),
+                "made again" => write("x", "another-id"),
+                _ => {}
+            }
+            let (ok, said) = c.run(args).await;
+
+            let case = format!("{way}, {args:?}: {said}");
+            let clash = way == "made again";
+            let forced = args.contains(&"--force-local");
+            assert_eq!(ok, !clash || forced, "{case}");
+            assert_eq!(c.held().is_empty(), !clash || forced, "{case}");
+            let here = std::fs::read_to_string(agents.join("x/profile.yaml")).unwrap();
+            assert_eq!(here.contains("from c"), clash, "{case}");
+            if way == "renamed" {
+                assert!(store.payload("id-of-c").contains("name: mine"), "{case}");
+            }
+            a.pull().await;
+            let expected = if clash && forced { "from c" } else { "old" };
+            assert_eq!(a.read("x"), profile("x", expected), "{case}");
+        }
     }
 }
 

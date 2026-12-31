@@ -18,7 +18,7 @@ use mur_common::skill::event_log::{
 use mur_common::skill::stats::SkillStats;
 use mur_common::sync_types::{FleetEntity, FleetEntityType, SkillFleetPayload};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default, Debug)]
 pub struct ApplyReport {
@@ -28,13 +28,19 @@ pub struct ApplyReport {
     pub unresolved_secrets: Vec<String>,
     /// Entities left as they were on this device, as `(logical_id, reason)`.
     pub skipped: Vec<(String, String)>,
+    /// Copies of the edits that were replaced, as `(logical_id, path)`.
+    pub saved: Vec<(String, PathBuf)>,
 }
 
 impl ApplyReport {
     /// One entity that fails must not stop the others.
     fn add(&mut self, e: &FleetEntity, decision: Result<Decision>) {
         match decision.unwrap_or_else(|err| Decision::Leave(format!("{err:#}"))) {
-            Decision::Apply => self.written += 1,
+            Decision::Apply(copy) => {
+                self.written += 1;
+                let copy = copy.map(|path| (e.logical_id.clone(), path));
+                self.saved.extend(copy);
+            }
             Decision::Keep => {}
             Decision::Leave(reason) => self.skipped.push((e.logical_id.clone(), reason)),
         }
@@ -85,7 +91,7 @@ fn apply_profile(
     let dir = resolver.mur_dir.join("agents").join(profile_slug(body));
     let path = dir.join("profile.yaml");
     let _lock = entitlements_pin::lock_for_profile(&path)?;
-    let mut decision = Decision::Apply;
+    let mut decision = Decision::Apply(None);
     user_files::edit_text(&path, |local| {
         // Never fall back to the pulled body: it would replace the only copy of
         // this device's secrets.
@@ -96,9 +102,9 @@ fn apply_profile(
                 let loses_login = loses_fetch_login(text, &new)?;
                 resolver.decide(e, &Local::profile(text)?, loses_login)?
             }
-            None => Decision::Apply,
+            None => Decision::Apply(None),
         };
-        if decision != Decision::Apply {
+        if !matches!(decision, Decision::Apply(_)) {
             return Ok(None);
         }
         std::fs::create_dir_all(&dir)?;
@@ -170,17 +176,18 @@ fn apply_model(
             Some(entry)
         }
     };
+    let mut decision = Decision::Apply(None);
     if let Some(local) = local {
         let new_url = new.as_ref().and_then(|new| new.base_url.as_deref());
         let loses_login = model_url::loses_login(own_url, new_url);
-        let decision = resolver.decide(e, &Local::model(local)?, loses_login)?;
-        if decision != Decision::Apply {
+        decision = resolver.decide(e, &Local::model(local)?, loses_login)?;
+        if !matches!(decision, Decision::Apply(_)) {
             return Ok(decision);
         }
     }
     let Some(entry) = new else {
         reg.models.remove(&e.logical_id);
-        return Ok(Decision::Apply);
+        return Ok(decision);
     };
     // Best-effort check: flag env-var refs that don't resolve locally.
     if let Some(mur_common::secret::SecretRef::Env(var)) = &entry.secret
@@ -189,7 +196,7 @@ fn apply_model(
         report.unresolved_secrets.push(e.logical_id.clone());
     }
     reg.models.insert(e.logical_id.clone(), entry);
-    Ok(Decision::Apply)
+    Ok(decision)
 }
 
 /// The events of both devices are merged, also when skill.yaml stays.
@@ -197,11 +204,11 @@ fn apply_skill(e: &FleetEntity, payload: &str, resolver: &Resolver) -> Result<De
     let payload: SkillFleetPayload =
         serde_json::from_str(payload).context("parse skill fleet payload")?;
     let dir = resolver.mur_dir.join("skills").join(&e.logical_id);
-    let mut decision = Decision::Apply;
+    let mut decision = Decision::Apply(None);
     user_files::edit_text(&dir.join("skill.yaml"), |local| {
         decision = match local {
             Some(text) => resolver.decide(e, &Local::skill(text), false)?,
-            None => Decision::Apply,
+            None => Decision::Apply(None),
         };
         if matches!(decision, Decision::Leave(_)) {
             return Ok(None);
@@ -209,7 +216,8 @@ fn apply_skill(e: &FleetEntity, payload: &str, resolver: &Resolver) -> Result<De
         std::fs::create_dir_all(&dir)?;
         // First, so that skill.yaml stays when this fails.
         merge_events(resolver.mur_dir, &e.logical_id, &payload)?;
-        Ok((decision == Decision::Apply).then(|| payload.manifest_yaml.clone()))
+        let apply = matches!(decision, Decision::Apply(_));
+        Ok(apply.then(|| payload.manifest_yaml.clone()))
     })?;
     Ok(decision)
 }
@@ -217,10 +225,12 @@ fn apply_skill(e: &FleetEntity, payload: &str, resolver: &Resolver) -> Result<De
 /// Add the events in `payload` that this device does not have to its log, and
 /// count them in the skill's stats.
 fn merge_events(mur_dir: &Path, name: &str, payload: &SkillFleetPayload) -> Result<()> {
-    let theirs = parse_events_jsonl(&payload.events_jsonl)?;
+    let theirs = parse_events_jsonl(&payload.events_jsonl).context("the server's events")?;
     let mut added = Vec::new();
-    user_files::edit_text(&event_log_path(mur_dir, name), |text| {
-        let ours = parse_events_jsonl(text.unwrap_or_default())?;
+    let path = event_log_path(mur_dir, name);
+    user_files::edit_text(&path, |text| {
+        let ours = parse_events_jsonl(text.unwrap_or_default())
+            .with_context(|| format!("read {}", path.display()))?;
         let known: HashSet<String> = ours.iter().map(|ev| ev.dedup_key()).collect();
         let is_new =
             |ev: &&_| !known.contains(&mur_common::skill::event_log::SkillEvent::dedup_key(ev));

@@ -8,6 +8,7 @@ use mur_common::sync_types::{FleetChange, FleetEntity, FleetEntityType};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 mod apply;
 pub use apply::{ApplyReport, apply_fleet_pull};
@@ -130,7 +131,8 @@ pub fn build_fleet_model_changes(
         if let Some(base_url) = &mut entry.base_url {
             let Some(shareable) = model_url::shareable(base_url) else {
                 eprintln!(
-                    "  ⚠ model {key}: not synced, its base_url cannot be checked for credentials"
+                    "  ⚠ model {key}: not synced, its base_url cannot be checked for credentials. \
+                     Correct the URL to sync it"
                 );
                 continue;
             };
@@ -283,8 +285,13 @@ fn manifest_path(mur_dir: &Path, etype: FleetEntityType) -> PathBuf {
 ///
 /// A damaged manifest no longer says what is held, and a push would overwrite
 /// that unseen. So this device then starts over from version 0, where the server
-/// refuses a push until a pull has compared everything again.
-fn load_state(mur_dir: &Path, etype: FleetEntityType) -> Result<(FleetManifest, i64)> {
+/// refuses a push until a pull has compared everything again. `force_local` skips
+/// that check, so it is an error until then.
+fn load_state(
+    mur_dir: &Path,
+    etype: FleetEntityType,
+    force_local: bool,
+) -> Result<(FleetManifest, i64)> {
     let path = manifest_path(mur_dir, etype);
     let manifest = match read_if_exists(&path) {
         // Builds before 2.116.2 did not write one on a pull.
@@ -294,6 +301,13 @@ fn load_state(mur_dir: &Path, etype: FleetEntityType) -> Result<(FleetManifest, 
     };
     if let Some(manifest) = manifest {
         return Ok((manifest, read_version(mur_dir, etype)));
+    }
+    if force_local {
+        bail!(
+            "{} cannot be read, so nothing shows which versions on this device are old ones. \
+             Run `mur sync fleet` first, which lists what differs. --force-local works after that",
+            path.display()
+        );
     }
     eprintln!(
         "  ⚠ {} cannot be read, so everything is compared with the server again",
@@ -376,6 +390,15 @@ fn update_held(manifest: &mut FleetManifest, ents: &[FleetEntity], skipped: &[(S
     }
 }
 
+/// Release the holds on ids that a full pull does not return. Such an agent was
+/// held under the id it has here, and has since been removed, renamed or made
+/// again. Returns whether there was one.
+fn release_gone(manifest: &mut FleetManifest, all: &[FleetEntity]) -> bool {
+    let before = manifest.len();
+    manifest.retain(|id, m| !m.held || all.iter().any(|e| e.logical_id == *id));
+    manifest.len() != before
+}
+
 fn drop_held(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
     changes.retain(|c| {
         let held = manifest.get(&c.logical_id).is_some_and(|m| m.held);
@@ -390,6 +413,18 @@ fn drop_held(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &
     });
 }
 
+/// A sync holds a lock, so one that waits forever for the server would block all
+/// later ones.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+fn http_client() -> Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
+    Ok(client.build()?)
+}
+
 async fn fetch_since(
     base: &str,
     token: &str,
@@ -400,7 +435,7 @@ async fn fetch_since(
         "{base}/api/v1/core/fleet/{}?since={since}",
         etype.path_segment()
     );
-    Ok(reqwest::Client::new()
+    Ok(http_client()?
         .get(url)
         .bearer_auth(token)
         .send()
@@ -420,7 +455,7 @@ pub async fn fleet_pull(
     prefer: Prefer,
 ) -> Result<ApplyReport> {
     let mp = manifest_path(mur_dir, etype);
-    let (mut manifest, mut stored) = load_state(mur_dir, etype)?;
+    let (mut manifest, mut stored) = load_state(mur_dir, etype, prefer == Prefer::Local)?;
     let mut since = pull_since(&manifest, stored);
     let mut resp = fetch_since(base, token, etype, since).await?;
     if resp.version < stored {
@@ -434,6 +469,10 @@ pub async fn fleet_pull(
         device_local::use_shared_hashes(&mut resp.entities, &mut manifest);
         device_local::adopt_local_ids(mur_dir, &mut resp.entities, &mut manifest);
     }
+    if since == 0 && release_gone(&mut manifest, &resp.entities) {
+        // What it clashed with was passed over and is still not here.
+        stored = 0;
+    }
     if since != stored {
         retain_unapplied(&mut resp.entities, &manifest, stored);
     }
@@ -446,11 +485,11 @@ pub async fn fleet_pull(
         prefer,
     };
     let report = apply::apply_pulled(&resp.entities, &resolver)?;
-    conflict::print_skipped(etype, &resp.entities, &report.skipped, prefer);
+    conflict::print_report(etype, &resp.entities, &report, prefer);
     // Before the version: once that advances, only the hold brings these back.
     update_held(&mut manifest, &resp.entities, &report.skipped);
     conflict::record_pulled(&mut manifest, &resp.entities, &report.skipped);
-    if any_pulled {
+    if any_pulled || mp.exists() {
         write_atomic(&mp, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
     }
     std::fs::write(version_path(mur_dir, etype), resp.version.to_string())?;
@@ -466,7 +505,8 @@ fn build_changes(
         FleetEntityType::AgentProfile => build_fleet_profile_changes(mur_dir, manifest),
         FleetEntityType::ModelBinding => {
             let reg_path = mur_dir.join("models.yaml");
-            let reg = ModelRegistry::load_from(&reg_path).unwrap_or_default();
+            let reg = ModelRegistry::load_from(&reg_path)
+                .with_context(|| format!("read {}", reg_path.display()))?;
             build_fleet_model_changes(&reg, manifest)
         }
         FleetEntityType::Skill => build_fleet_skill_changes(mur_dir, manifest),
@@ -485,12 +525,12 @@ pub async fn fleet_push(
     use mur_common::sync_types::{FleetPushRequest, FleetPushResponse};
 
     let mp = manifest_path(mur_dir, etype);
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let url = format!("{}/api/v1/core/fleet/{}", base, etype.path_segment());
 
     for attempt in 0..2 {
         // Built again after a conflict: the pull changed files and manifest.
-        let (mut manifest, base_version) = load_state(mur_dir, etype)?;
+        let (mut manifest, base_version) = load_state(mur_dir, etype, force_local)?;
         conflict::forget_refused(&mut manifest);
         let mut changes = build_changes(mur_dir, etype, &manifest)?;
         if !force_local {
@@ -587,10 +627,10 @@ pub async fn fleet_sync_cmd(
     let mut not_synced = 0;
     use mur_common::sync_types::FleetEntityType::*;
     for etype in [AgentProfile, ModelBinding, Skill] {
-        if matches!(
-            direction,
-            DeviceSyncDirection::Pull | DeviceSyncDirection::Both
-        ) {
+        // A held agent can have been removed, renamed or made again since. Only a
+        // pull can tell what the server's version clashes with now.
+        let push_only = matches!(direction, DeviceSyncDirection::Push);
+        if !push_only || count_held(&mur_dir, etype) > 0 {
             let token = &tokens.access_token;
             let r = fleet_pull(&server_url, token, &mur_dir, etype, prefer).await?;
             for id in &r.unresolved_secrets {
@@ -620,7 +660,7 @@ pub async fn fleet_sync_cmd(
         not_synced += count_held(&mur_dir, etype);
     }
     if not_synced > 0 {
-        bail!("{not_synced} not synced. The lines with ⚠ say why, or `mur sync fleet pull` does");
+        bail!("{not_synced} not synced, see the lines with ⚠");
     }
     Ok(())
 }

@@ -165,9 +165,30 @@ fn a_skill_whose_events_cannot_be_merged_stays_as_it_is() {
     }
     let report = apply_fleet_pull(mur.path(), FleetEntityType::Skill, &[pulled_skill()]).unwrap();
     assert_eq!((report.written, report.skipped.len()), (0, 1));
+    let reason = &report.skipped[0].1;
+    assert!(reason.contains("events.jsonl"), "{reason}");
     for (file, text) in files {
         assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), text);
     }
+}
+
+/// It takes the connection and says nothing. The sync holds a lock meanwhile.
+#[tokio::test]
+async fn a_server_that_never_answers_does_not_block_a_sync() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let mur = tempdir().unwrap();
+    let dir = mur.path().join("agents/x");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("profile.yaml"), "id: id-x\nname: x\n").unwrap();
+    let etype = FleetEntityType::AgentProfile;
+    let both = async {
+        let pull = fleet_pull(&url, "tok", mur.path(), etype, Prefer::Neither).await;
+        let push = fleet_push(&url, "tok", mur.path(), etype, false).await;
+        [pull.is_err(), push.is_err()]
+    };
+    let failed = tokio::time::timeout(REQUEST_TIMEOUT * 20, both).await;
+    assert_eq!(failed.expect("it still waits"), [true, true]);
 }
 
 #[test]
