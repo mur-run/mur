@@ -24,21 +24,23 @@ use crate::a2a_dial::{canonicalize_agent_name, dial_answer};
 pub fn cmd_hitl_undo(agent: &str, hitl_id: &str, force: bool) -> Result<()> {
     let home = resolve_mur_home()?;
     let name = canonicalize_agent_name(&home, agent);
-    undo_release(&home, &name, hitl_id, force)?;
+    let p = json!({ "hitl_id": hitl_id, "force": force });
+    undo_release(&home, &name, p)?;
     println!("restored; the reviewer is now off for '{name}'");
     Ok(())
 }
 
 /// Restore one release's checkpoint. The runtime trips the breaker as well.
-fn undo_release(home: &Path, agent: &str, hitl_id: &str, force: bool) -> Result<()> {
-    let p = json!({ "hitl_id": hitl_id, "force": force });
+fn undo_release(home: &Path, agent: &str, p: serde_json::Value) -> Result<()> {
     dial_answer(home, agent, mur_common::hitl::HITL_UNDO_METHOD, p)?;
     Ok(())
 }
 
 /// [`undo_release`] for a caller whose list may be out of date (the Hub). The
 /// runtime trips the breaker even when the turn has ended and nothing can be
-/// restored, so a release that no longer has its own undo is not sent.
+/// restored, so a release that no longer has its own undo is not sent, and
+/// `open_only` covers a turn that ends right after. A runtime from before
+/// `open_only` ignores it; there the check here is all there is.
 pub fn undo_open_release(home: &Path, agent: &str, hitl_id: &str) -> Result<()> {
     let log = read_log(home, agent)?.ok_or_else(|| anyhow!("'{agent}' has no decision log"))?;
     let release = named_releases(&log, home, agent)
@@ -46,7 +48,11 @@ pub fn undo_open_release(home: &Path, agent: &str, hitl_id: &str) -> Result<()> 
         .find(|r| r.hitl_id == hitl_id)
         .ok_or_else(|| anyhow!("`{hitl_id}` is not a reviewer release"))?;
     match (&release.undo, release.turn_undo_only) {
-        (Some(_), false) => undo_release(home, agent, hitl_id, false),
+        (Some(_), false) => undo_release(
+            home,
+            agent,
+            json!({ "hitl_id": hitl_id, "open_only": true }),
+        ),
         (Some(turn), true) => bail!(
             "nothing was undone and the reviewer was not stopped: that turn has ended. To undo \
              the whole turn, run `{turn}`"
@@ -163,11 +169,11 @@ pub fn reviewer_overview(home: &Path, agent: &str) -> Result<ReviewerOverview> {
         configured: cfg.mode,
         inherited,
         in_force: config::mode_in_force(Some(&cfg), home).0,
-        shadow_blocked: blocked(&cfg, ReviewerMode::Shadow, home),
-        on_blocked: blocked(&cfg, ReviewerMode::On, home),
-        model: cfg.model,
+        shadow_blocked: blocked(&cfg, ReviewerMode::Shadow, home).map(|s| printable(&s)),
+        on_blocked: blocked(&cfg, ReviewerMode::On, home).map(|s| printable(&s)),
+        model: cfg.model.as_deref().map(printable),
         trip,
-        log_error,
+        log_error: log_error.map(|s| printable(&s)),
         unreadable_releases: log.as_ref().map_or(0, |l| {
             unreadable_releases(&l.channel_id, &l.events, &l.pubkey)
         }),

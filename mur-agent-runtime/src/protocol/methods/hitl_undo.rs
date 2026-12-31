@@ -29,6 +29,10 @@ struct UndoParams {
     /// Replace content written after the release.
     #[serde(default)]
     force: bool,
+    /// Do nothing, and do not trip, unless the turn is still open. For a
+    /// caller whose list may be out of date (the Hub).
+    #[serde(default)]
+    open_only: bool,
 }
 
 #[async_trait]
@@ -40,6 +44,9 @@ impl MethodHandler for HitlUndoHandler {
             let release = store
                 .release(&q.hitl_id)?
                 .ok_or_else(|| anyhow::anyhow!("`{}` is not a reviewer release", q.hitl_id))?;
+            if q.open_only && open.is_none() {
+                anyhow::bail!("{}", mur_common::hitl::UNDO_NOT_OPEN);
+            }
             // Asking for the undo is the evidence, whether or not the
             // checkpoint is still there to restore.
             store.trip_reviewer(

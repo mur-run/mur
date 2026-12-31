@@ -22,23 +22,26 @@ export function ReviewerBlock({ agent }: { agent: string }) {
   // Undone here, by the model each undo stopped. Only a finished undo counts:
   // the log records that one was asked for, not that it worked.
   const [undone, setUndone] = useState<Record<string, string | null>>({});
-  // Raised by everything the user does, so that a read which began before it
-  // cannot put the older state back.
-  const actions = useRef(0);
+  // Raised by every read and everything the user does. A read counts only if
+  // nothing was raised since it began, so it cannot put an older state back.
+  const latest = useRef(0);
 
   const refresh = useCallback(() => {
-    const began = actions.current;
+    const mine = ++latest.current;
     return reviewerApi
       .overview(agent)
       .then((o) => {
+        if (latest.current !== mine) return;
         setReadError(null);
-        if (actions.current === began) setOv(o);
+        setOv(o);
       })
-      .catch((e) => setReadError(String(e)));
+      .catch((e) => {
+        if (latest.current === mine) setReadError(String(e));
+      });
   }, [agent]);
 
   const run = useCallback((call: Promise<ReviewerOverview>) => {
-    actions.current += 1;
+    latest.current += 1;
     setBusy(true);
     setSaved(false);
     return call
@@ -52,7 +55,7 @@ export function ReviewerBlock({ agent }: { agent: string }) {
         return false;
       })
       .finally(() => {
-        actions.current += 1;
+        latest.current += 1;
         setBusy(false);
       });
   }, []);
@@ -78,7 +81,7 @@ export function ReviewerBlock({ agent }: { agent: string }) {
       return;
     }
     setConfirm(null);
-    actions.current += 1;
+    latest.current += 1;
     setBusy(true);
     setSaved(false);
     try {
@@ -91,7 +94,7 @@ export function ReviewerBlock({ agent }: { agent: string }) {
       // controls stay off until then: a late answer would hide a newer change.
       await reviewerApi.overview(agent).then(setOv).catch(console.error);
     } finally {
-      actions.current += 1;
+      latest.current += 1;
       setBusy(false);
     }
   }

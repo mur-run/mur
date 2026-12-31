@@ -45,14 +45,16 @@ pub(crate) struct OnState {
     pub(crate) pending: usize,
     /// Model failures in a row. Losing it on exit only delays a trip.
     failures: u32,
-    /// Gates the reviewer said did not match the request.
-    mismatches: HashSet<String>,
+    /// Gates the reviewer said did not match the request, by the model that
+    /// said it.
+    mismatches: HashMap<String, String>,
     tripped: bool,
 }
 
 impl OnState {
-    pub(crate) fn note_mismatch(&mut self, hitl_id: &str) {
-        self.mismatches.insert(hitl_id.to_string());
+    pub(crate) fn note_mismatch(&mut self, hitl_id: &str, model: &str) {
+        self.mismatches
+            .insert(hitl_id.to_string(), model.to_string());
     }
 }
 

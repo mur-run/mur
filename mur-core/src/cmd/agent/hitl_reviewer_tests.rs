@@ -197,6 +197,10 @@ fn the_overview_shows_releases_and_the_trip() {
         Some("mur agent hitl qa undo h1")
     );
     assert!(!o.releases[0].turn_undo_only);
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "a\u{202e}")));
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert_eq!(o.model.as_deref(), Some("a\\u{202e}"));
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "a")));
     trip_for_undone_turn(home.path(), AGENT, "t1");
     let o = reviewer_overview(home.path(), AGENT).unwrap();
     assert_eq!(o.trip.unwrap().trigger, BreakerTrigger::UserUndo);

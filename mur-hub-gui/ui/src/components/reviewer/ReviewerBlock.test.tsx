@@ -174,4 +174,15 @@ describe("ReviewerBlock", () => {
     await act(async () => late(base));
     expect(select().value).toBe("off");
   });
+
+  it("keeps the newer of two reads that finish out of order", async () => {
+    await show(base);
+    let late!: (o: ReviewerOverview) => void;
+    invoke.mockReturnValueOnce(new Promise((done) => (late = done)));
+    await focus();
+    invoke.mockResolvedValueOnce({ ...base, configured: "off", in_force: "off" });
+    await focus();
+    await act(async () => late(base));
+    expect(select().value).toBe("off");
+  });
 });
