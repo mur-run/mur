@@ -24,8 +24,9 @@ pub(super) const SCOPE_HIDDEN_WORD: &str = "(needs a taller window)";
 /// The no-body hint for a call that carries a warning.
 pub(super) const WARNING_HINT: &str = "⚠ Ctrl+O shows a warning about this call: read it first";
 
-/// Leads the row with [`Notes::forget`].
-const FORGET_LEAD: &str = "to be asked again: ";
+/// Leads the row with [`Notes::forget`]. It says only what the command does: a
+/// safety rule or a failed check can still block the call without a question.
+const FORGET_LEAD: &str = "to remove your earlier no: ";
 
 /// The notes as text, for the panel and for the Ctrl+O view.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,7 +37,7 @@ pub(crate) struct Notes {
     pub(crate) warning: Option<&'static str>,
     /// `2 = …`: everything the session answer covers.
     pub(crate) scope: Option<String>,
-    /// The command that ends the questions, out of the reason for this one.
+    /// The command that removes the earlier no, out of the reason for this one.
     /// The reason has it already, so it is drawn only when that is folded.
     pub(super) forget: Option<String>,
 }
