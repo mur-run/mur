@@ -82,6 +82,42 @@ async fn every_page_is_read_in_order() {
     assert_eq!(text, "First page.\n\nSecond page.");
 }
 
+/// `mur update` replaces the binary of a gateway that keeps running.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pdf_is_still_read_after_the_binary_is_replaced() {
+    let exe = std::env::current_exe().unwrap();
+    // Beside the original, because a hard link cannot cross file systems.
+    let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let running = dir.path().join("gateway");
+    std::fs::hard_link(&exe, &running).unwrap();
+    let out = std::process::Command::new(&running)
+        .args([
+            "fetcher::pdf::tests::gateway_whose_binary_is_gone",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(!running.exists(), "the stand-in gateway did not run");
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "deletes its own binary; started by the test above"]
+async fn gateway_whose_binary_is_gone() {
+    std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
+    let text = read(&pdf(&["Still here."]), TIMEOUT).await.unwrap();
+    assert_eq!(text, "Still here.");
+}
+
 #[tokio::test]
 async fn a_scan_is_a_failure_that_says_so() {
     let m = refused(&pdf(&["", ""])).await;
