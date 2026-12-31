@@ -455,6 +455,13 @@ means the page changed between reads, and the worker is told to start over. `MUR
 the part size (`0` removes the cap). `search` results are not exempt: large ones
 are compressed, and the worker opens them with `mur_retrieve`.
 
+`fetch` also reads PDFs that have a text layer, up to 20 MB and 1,000 pages. A
+scanned or password-protected PDF fails with the reason. When pages gave no
+text, the end of the file is missing, or the PDF has more than 3 MB of text, the
+text starts with a note saying so. A character the PDF's fonts do not identify,
+such as some math symbols, is shown as `�` and counted in that note.
+Numbers from charts and footnotes can appear in the middle of the text.
+
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 
 ### Rendered pages and sources
