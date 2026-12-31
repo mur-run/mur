@@ -3,10 +3,11 @@
 //! Connects to `<relay_url>/api/v1/relay/ws` using the configured API key.
 //! The relay forwards phone `ClientFrame` bytes wrapped as:
 //!
-//!   `{ "type": "mobile_frame", "payload": <ClientFrame JSON> }`
+//!   `{ "type": "mobile_frame", "conn": "<id>", "payload": <ClientFrame JSON> }`
 //!
-//! This task unwraps them, processes them through the same pipeline used for
-//! LAN connections, and sends `ServerFrame` bytes back wrapped the same way.
+//! `conn` names the phone's connection to the relay. This task unwraps the
+//! frames, signs the phone in the way the LAN does (`crate::phone`), and sends
+//! `ServerFrame` bytes back wrapped the same way, under the same name.
 //!
 //! Reconnects indefinitely with exponential backoff (1 s → 60 s).
 
@@ -16,13 +17,20 @@ use std::time::Duration;
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use mur_common::mobile::{ClientFrame, ServerFrame};
-use mur_core::a2a_dial::{DialMode, canonicalize_agent_name, dial_method};
+use mur_core::a2a_dial::{DialMode, dial_method};
+use mur_core::mobile::PhoneRequest;
 use serde_json::{Value, json};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+use crate::phone::{Session, is_sign_in, read_call, reject};
+
+/// Announced to the relay when connecting. `mobile_conn` promises that a
+/// session ends when the phone connection's name changes; the relay links no
+/// phone to a Mac that does not promise it.
+const CAPABILITIES: [&str; 2] = ["mobile_relay", "mobile_conn"];
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const RELAY_WS_PATH: &str = "/api/v1/relay/ws";
 
@@ -107,7 +115,7 @@ async fn run_once(
     let heartbeat = serde_json::to_string(&json!({
         "type": "heartbeat",
         "agent_id": "mur-mobile-relay",
-        "capabilities": ["mobile_relay"],
+        "capabilities": CAPABILITIES,
     }))?;
     write.send(Message::Text(heartbeat.into())).await?;
     tracing::info!("mobile relay: connected to {}", relay_url);
@@ -115,16 +123,7 @@ async fn run_once(
     let mut hb_interval = tokio::time::interval(HEARTBEAT_INTERVAL);
     hb_interval.tick().await; // skip first immediate tick
 
-    // Per-connection audio accumulator for voice streaming over relay.
-    let mut audio_buf: Vec<u8> = Vec::new();
-    // Per-connection pairing state: `None` until a valid `Hello` (correct pair
-    // token) completes the handshake. Until then, no application frame is
-    // processed — mirrors the LAN server, which gates the whole connection.
-    let mut paired_pubkey: Option<String> = None;
-    // Pending Resume challenge for this connection: (pubkey, agent, nonce).
-    let mut pending_resume: Option<(String, String, String)> = None;
-    // Pending enrollment-proof challenge for this connection (proto≥2).
-    let mut pending_enroll: Option<PendingEnroll> = None;
+    let mut line = Line::default();
     // Live channel-update feed for this connection.
     let mut chan_rx = chan_tx.subscribe();
 
@@ -139,13 +138,12 @@ async fn run_once(
             }
 
             Ok(channel_id) = chan_rx.recv() => {
-                // Push live channel updates ONLY to a paired connection — never
-                // leak channel ids to an unauthenticated relay peer. A lagged
-                // receiver simply drops the missed id (the phone resyncs via
-                // ChannelQuery).
-                if paired_pubkey.is_some() {
+                // Only a signed-in phone hears about channels. A lagged receiver
+                // simply drops the missed id (the phone resyncs via ChannelQuery).
+                if line.session.phone(mur_home).is_some() {
                     relay_send(
                         &mut write,
+                        &line.conn,
                         &ServerFrame::Event {
                             name: "channel.updated".to_string(),
                             payload: json!({ "channel_id": channel_id }),
@@ -185,6 +183,20 @@ async fn run_once(
                             Some(p) => p.to_string(),
                             None => continue,
                         };
+                        let conn = envelope.get("conn").and_then(Value::as_str).unwrap_or("");
+                        if conn.is_empty() {
+                            // This relay does not say when the phone changes, so
+                            // no session on it could be trusted.
+                            relay_send(&mut write, conn, &reject("this relay is out of date"))
+                                .await?;
+                            continue;
+                        }
+                        if line.conn != conn {
+                            line = Line {
+                                conn: conn.to_string(),
+                                ..Line::default()
+                            };
+                        }
                         let frame: ClientFrame = match serde_json::from_str(&payload) {
                             Ok(f) => f,
                             Err(e) => {
@@ -192,17 +204,8 @@ async fn run_once(
                                 continue;
                             }
                         };
-                        if let Err(e) = handle_frame(
-                            mur_home,
-                            &mut write,
-                            frame,
-                            &mut audio_buf,
-                            &mut paired_pubkey,
-                            enroll_lock,
-                            &mut pending_resume,
-                            &mut pending_enroll,
-                        )
-                        .await
+                        if let Err(e) =
+                            handle_frame(mur_home, &mut write, &mut line, enroll_lock, frame).await
                         {
                             tracing::warn!(error = %e, "mobile relay: frame handling error");
                         }
@@ -220,295 +223,68 @@ type WsWrite = futures_util::stream::SplitSink<
     Message,
 >;
 
-/// Whether a relay frame may be dispatched given the connection's pairing state.
-/// `Hello` is the only frame allowed before pairing; every other frame (envelope,
-/// channel query, voice) is an authoritative read/write that must wait for a
-/// completed token handshake. Pure + unit-tested so a refactor cannot silently
-/// reopen the no-Hello voice/ChannelQuery bypass.
-fn frame_allowed_before_dispatch(frame: &ClientFrame, paired: &Option<String>) -> bool {
-    // The handshakes that make a connection paired — Hello (transitional resume),
-    // the HelloInit/HelloProof enrollment proof, and the Resume challenge-response
-    // — are allowed pre-pairing; every other frame waits until paired.
-    matches!(
-        frame,
-        ClientFrame::Hello { .. }
-            | ClientFrame::HelloInit { .. }
-            | ClientFrame::HelloProof { .. }
-            | ClientFrame::Resume { .. }
-            | ClientFrame::ResumeProof { .. }
-    ) || paired.is_some()
+/// The phone on the line. The relay carries one at a time and names each
+/// connection; another name is another phone, which starts from nothing.
+#[derive(Default)]
+struct Line {
+    conn: String,
+    session: Session,
+    /// Audio of the utterance being spoken.
+    audio: Vec<u8>,
 }
 
-/// Pending enrollment-proof challenge for one relay connection (proto≥2).
-struct PendingEnroll {
-    proto: u32,
-    agent: String,
-    did: String,
-    pubkey: String,
-    wid: String,
-    nonce: Vec<u8>,
-}
-
-/// Whether a relay envelope is authorized for THIS connection: its key must equal
-/// the device that paired the connection AND its signature must verify against a
-/// paired device. Mirrors the LAN server's `bridge_pubkey == pubkey && is_paired
-/// && verify`.
-fn relay_envelope_authorized(
-    home: &Path,
-    envelope: &mur_common::bridge::envelope::SignedEnvelope,
-    paired: &Option<String>,
-) -> bool {
-    paired.as_deref() == Some(envelope.bridge_pubkey_multibase.as_str())
-        && mur_core::mobile::paired_envelope_ok(home, envelope)
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn handle_frame(
     home: &Path,
     write: &mut WsWrite,
-    frame: ClientFrame,
-    audio_buf: &mut Vec<u8>,
-    paired: &mut Option<String>,
+    line: &mut Line,
     enroll_lock: &tokio::sync::Mutex<()>,
-    // Pending Resume challenge for THIS connection: (pubkey, agent, nonce). Set
-    // when a `Resume` arrives, consumed by the matching `ResumeProof`.
-    pending_resume: &mut Option<(String, String, String)>,
-    // Pending enrollment-proof challenge for THIS connection (proto≥2). Set on
-    // `HelloInit`, consumed by the matching `HelloProof`.
-    pending_enroll: &mut Option<PendingEnroll>,
+    frame: ClientFrame,
 ) -> Result<()> {
     use base64::Engine as _;
 
-    // Connection-level gate: the relay has no per-frame transport auth, so — like
-    // the LAN server, which runs the Hello handshake before its application loop —
-    // ONLY a `Hello` may be processed before this connection is paired. Every other
-    // frame (envelope, channel query, voice) is an authoritative read/write and
-    // must wait for a completed token handshake on THIS connection.
-    if !frame_allowed_before_dispatch(&frame, paired) {
-        relay_send(
-            write,
-            &ServerFrame::Rejected {
-                reason: "not paired".to_string(),
-            },
-        )
-        .await?;
-        return Ok(());
+    if is_sign_in(&frame) {
+        line.audio.clear();
+        let reply = line.session.sign_in(home, enroll_lock, frame).await;
+        return relay_send(write, &line.conn, &reply).await;
     }
+    let Some(phone) = line.session.phone(home).cloned() else {
+        return relay_send(write, &line.conn, &reject("not paired")).await;
+    };
 
     match frame {
-        ClientFrame::Hello {
-            pubkey,
-            token: _,
-            agent,
-        } => {
-            // Over relay, Hello is ONLY a transitional resume for an
-            // already-paired device (the shipped app re-sends Hello on reconnect).
-            // Relay NEVER does bearer-token enrollment — a new device must use the
-            // HelloInit/HelloProof proof handshake. (LAN has an opt-in legacy path;
-            // the relay does not, since the token would cross the relay hub.)
-            if mur_core::mobile::is_device_paired(home, &pubkey) {
-                *paired = Some(pubkey);
-                let canonical = canonicalize_agent_name(home, &agent);
-                relay_send(
-                    write,
-                    &ServerFrame::Paired {
-                        agent: canonical,
-                        confirm: Vec::new(),
-                    },
-                )
-                .await?;
-            } else {
-                relay_send(
-                    write,
-                    &ServerFrame::Rejected {
-                        reason: "pair this device with the QR (proof handshake required)"
-                            .to_string(),
-                    },
-                )
-                .await?;
-            }
-        }
+        ClientFrame::Hello { .. }
+        | ClientFrame::HelloInit { .. }
+        | ClientFrame::HelloProof { .. }
+        | ClientFrame::Resume { .. }
+        | ClientFrame::ResumeProof { .. } => {} // the sign-in, above
 
-        ClientFrame::HelloInit {
-            proto,
-            agent,
-            pubkey,
-            wid,
-        } => {
-            // Enrollment step 1 (proto≥2): issue the challenge UNCONDITIONALLY
-            // (don't leak whether the wid is live); verify at the proof step.
-            // In-flight guard (like Resume): ignore a duplicate HelloInit while a
-            // challenge is pending, so a peer can't amplify work by spamming it.
-            if proto < 2 || pending_enroll.is_some() {
-                if proto < 2 {
-                    relay_send(
-                        write,
-                        &ServerFrame::Rejected {
-                            reason: "unsupported pairing protocol".to_string(),
-                        },
-                    )
-                    .await?;
-                }
-                return Ok(());
-            }
-            let canonical = canonicalize_agent_name(home, &agent);
-            match mur_core::mobile::daemon_id(home, &canonical) {
-                Some(did) => {
-                    let nonce = mur_common::mobile::mint_nonce().to_vec();
-                    *pending_enroll = Some(PendingEnroll {
-                        proto,
-                        agent: canonical,
-                        did: did.clone(),
-                        pubkey,
-                        wid: wid.clone(),
-                        nonce: nonce.clone(),
-                    });
-                    relay_send(write, &ServerFrame::PairChallenge { wid, nonce, did }).await?;
-                }
-                None => {
-                    relay_send(
-                        write,
-                        &ServerFrame::Rejected {
-                            reason: "agent has no identity".to_string(),
-                        },
-                    )
-                    .await?;
-                }
-            }
-        }
-
-        ClientFrame::HelloProof { wid, proof } => {
-            // Enrollment step 3: verify against the pending challenge for THIS wid.
-            let done = match pending_enroll.take() {
-                Some(p) if p.wid == wid => {
-                    let _guard = enroll_lock.lock().await;
-                    mur_core::mobile::verify_hello_proof(
-                        home, &wid, p.proto, &p.agent, &p.did, &p.pubkey, &p.nonce, &proof,
-                    )
-                    .map(|confirm| {
-                        if let Err(e) = mur_core::mobile::add_paired_device(home, &p.pubkey) {
-                            tracing::warn!(error = %e, "mobile relay: persist paired failed");
-                        }
-                        tracing::info!(
-                            fingerprint = %mur_core::mobile::device_fingerprint(&p.pubkey),
-                            "mobile: paired new device (relay, proof)"
-                        );
-                        (p.pubkey, p.agent, confirm)
-                    })
-                }
-                _ => None,
-            };
-            match done {
-                Some((pubkey, agent, confirm)) => {
-                    *paired = Some(pubkey);
-                    relay_send(write, &ServerFrame::Paired { agent, confirm }).await?;
-                }
-                None => {
-                    relay_send(
-                        write,
-                        &ServerFrame::Rejected {
-                            reason: "bad pairing proof".to_string(),
-                        },
-                    )
-                    .await?;
-                }
-            }
-        }
-
-        ClientFrame::Resume { pubkey, agent } => {
-            // Steady-state reconnect by paired key. In-flight guard: ignore a
-            // duplicate Resume while one is already pending, so an unauthenticated
-            // peer can't amplify work (nonce mint + Challenge send) by spamming
-            // Resume. Issue the challenge UNCONDITIONALLY (no is_device_paired
-            // branch here) so we don't leak which pubkeys are enrolled —
-            // resume_proof_ok gates pairing + signature at the proof step.
-            if pending_resume.is_none() {
-                let nonce = mur_core::mobile::new_challenge_nonce();
-                *pending_resume = Some((pubkey, agent, nonce.clone()));
-                relay_send(write, &ServerFrame::Challenge { nonce }).await?;
-            }
-        }
-
-        ClientFrame::ResumeProof { envelope } => match pending_resume.take() {
-            Some((pubkey, agent, nonce))
-                if mur_core::mobile::resume_proof_ok(home, &pubkey, &nonce, &envelope) =>
-            {
-                *paired = Some(pubkey);
-                let canonical = canonicalize_agent_name(home, &agent);
-                relay_send(
-                    write,
-                    &ServerFrame::Paired {
-                        agent: canonical,
-                        confirm: Vec::new(),
-                    },
-                )
-                .await?;
-            }
-            _ => {
-                relay_send(
-                    write,
-                    &ServerFrame::Rejected {
-                        reason: "bad resume proof".to_string(),
-                    },
-                )
-                .await?;
-            }
-        },
-
-        ClientFrame::Envelope { envelope } => {
-            // Pinned to the device that paired THIS connection: the envelope's key
-            // must equal it AND its signature must verify against a paired device.
-            // (Mirrors the LAN server's bridge_pubkey == pubkey && is_paired && verify.)
-            if !relay_envelope_authorized(home, &envelope, paired) {
-                relay_send(
-                    write,
-                    &ServerFrame::Rejected {
-                        reason: "unauthorized".to_string(),
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-            let req: mur_common::a2a::JsonRpcRequest =
-                match serde_json::from_slice(&envelope.payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "mobile relay: bad payload");
-                        return Ok(());
-                    }
-                };
-            let method = req.method.clone();
-            let params = req.params.clone().unwrap_or(Value::Null);
-            // v4c: an authoritative HITL approval rides THIS signed envelope
-            // (verified just above), so the gate-releasing write only fires for a
-            // signature-checked frame — never an unsigned one.
-            if method == mur_common::mobile::HITL_RESPOND_METHOD {
+        ClientFrame::Envelope { envelope } => match read_call(&phone, &envelope) {
+            Err(why) => relay_send(write, &line.conn, &reject(why)).await?,
+            // v4c: an authoritative HITL approval rides a signed envelope, so the
+            // gate-releasing write only fires for a signature-checked frame.
+            Ok(PhoneRequest::AnswerHitl(params)) => {
                 if let Some((channel_id, hitl_id)) =
                     mur_core::mobile::respond_hitl_from_params(home, &params)
                 {
-                    relay_send(
-                        write,
-                        &ServerFrame::Event {
-                            name: "hitl.ack".to_string(),
-                            payload: serde_json::json!({ "hitl_id": hitl_id, "channel_id": channel_id }),
-                        },
-                    )
-                    .await?;
+                    let ack = ServerFrame::Event {
+                        name: "hitl.ack".to_string(),
+                        payload: json!({ "hitl_id": hitl_id, "channel_id": channel_id }),
+                    };
+                    deliver(home, write, line, &ack).await?;
                 }
-            } else {
-                let user_text = extract_user_text(req.params.as_ref());
-                let agent = extract_agent(req.params.as_ref(), home);
-                agent_turn(home, write, &agent, &user_text, method, params).await?;
             }
-        }
+            Ok(PhoneRequest::Say { text, channel_id }) => {
+                agent_turn(home, write, line, &phone.agent, &text, channel_id).await?;
+            }
+        },
 
         ClientFrame::AudioStreamStart { .. } => {
-            audio_buf.clear();
+            line.audio.clear();
         }
 
         ClientFrame::AudioChunk { data } => {
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) {
-                audio_buf.extend_from_slice(&bytes);
+                line.audio.extend_from_slice(&bytes);
             }
         }
 
@@ -522,18 +298,11 @@ async fn handle_frame(
                     tracing::warn!(error = %e, "mobile relay: channel_query failed");
                     serde_json::Value::Array(vec![])
                 });
-            relay_send(
-                write,
-                &ServerFrame::ChannelData {
-                    op: op.clone(),
-                    payload,
-                },
-            )
-            .await?;
+            deliver(home, write, line, &ServerFrame::ChannelData { op, payload }).await?;
         }
 
         ClientFrame::AudioStreamEnd => {
-            let pcm = std::mem::take(audio_buf);
+            let pcm = std::mem::take(&mut line.audio);
             let home_c = home.to_path_buf();
             let outcome =
                 tokio::task::spawn_blocking(move || crate::stt_sink::transcribe(&home_c, &pcm))
@@ -544,51 +313,26 @@ async fn handle_frame(
                 crate::stt_sink::SttOutcome::Text(t) => t,
                 crate::stt_sink::SttOutcome::Empty => return Ok(()),
                 crate::stt_sink::SttOutcome::ModelsMissing => {
-                    let agent = canonicalize_agent_name(home, "mur");
+                    let agent = &phone.agent;
                     let hint = format!(
                         "語音模型尚未安裝。請在 Mac 上執行 `mur agent voice {agent} download`（約 1.4 GB），完成後重啟 daemon 再用語音對話。"
                     );
-                    relay_send(
-                        write,
-                        &ServerFrame::Event {
-                            name: "mobile.reply".to_string(),
-                            payload: serde_json::json!({ "text": hint }),
-                        },
-                    )
-                    .await?;
+                    let reply = ServerFrame::Event {
+                        name: "mobile.reply".to_string(),
+                        payload: json!({ "text": hint }),
+                    };
+                    deliver(home, write, line, &reply).await?;
                     return Ok(());
                 }
             };
 
-            relay_send(
-                write,
-                &ServerFrame::Transcript {
-                    text: text.clone(),
-                    is_final: true,
-                },
-            )
-            .await?;
-
-            let msg = mur_common::a2a::Message {
-                role: "user".to_string(),
-                parts: vec![mur_common::a2a::MessagePart::Text { text: text.clone() }],
+            let transcript = ServerFrame::Transcript {
+                text: text.clone(),
+                is_final: true,
             };
-            let agent = canonicalize_agent_name(home, "mur");
-            let params = {
-                let mut m = serde_json::Map::new();
-                m.insert("agent".to_string(), Value::String(agent.clone()));
-                m.insert("message".to_string(), serde_json::to_value(&msg)?);
-                Value::Object(m)
-            };
-            agent_turn(
-                home,
-                write,
-                &agent,
-                &text,
-                "message/send".to_string(),
-                params,
-            )
-            .await?;
+            if deliver(home, write, line, &transcript).await? {
+                agent_turn(home, write, line, &phone.agent, &text, None).await?;
+            }
         }
     }
     Ok(())
@@ -597,25 +341,19 @@ async fn handle_frame(
 async fn agent_turn(
     home: &Path,
     write: &mut WsWrite,
+    line: &mut Line,
     agent: &str,
     user_text: &str,
-    method: String,
-    params: Value,
+    channel_id: Option<String>,
 ) -> Result<()> {
-    // v4c: capture the explicit target channel before `params` is moved.
-    let channel_id = params
-        .get("channel_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
     let home_c = home.to_path_buf();
     let agent_c = agent.to_string();
     let target = channel_id.clone();
+    let mut params = mur_core::mobile::message_params(agent, user_text);
     let dialed = tokio::task::spawn_blocking(move || {
         mur_core::mobile::check_turn_channel(&home_c, target.as_deref())?;
-        let mut params = params;
         mur_core::mobile::name_conversation(&home_c, &agent_c, target.as_deref(), &mut params);
-        dial_method(&home_c, &agent_c, &method, params, DialMode::Auto)
+        dial_method(&home_c, &agent_c, "message/send", params, DialMode::Auto)
     })
     .await;
 
@@ -636,14 +374,13 @@ async fn agent_turn(
             declined,
         );
     }
-    relay_send(
-        write,
-        &ServerFrame::Event {
-            name: "mobile.reply".to_string(),
-            payload: json!({ "text": reply_text }),
-        },
-    )
-    .await?;
+    let reply = ServerFrame::Event {
+        name: "mobile.reply".to_string(),
+        payload: json!({ "text": reply_text }),
+    };
+    if !deliver(home, write, line, &reply).await? {
+        return Ok(());
+    }
 
     if !reply_text.starts_with("[error]") {
         let home_c = home.to_path_buf();
@@ -653,26 +390,36 @@ async fn agent_turn(
                 .await
                 .unwrap_or(None)
         {
-            relay_send(
-                write,
-                &ServerFrame::AudioChunk {
-                    base64: b64,
-                    sample_rate,
-                    done: true,
-                },
-            )
-            .await?;
+            let audio = ServerFrame::AudioChunk {
+                base64: b64,
+                sample_rate,
+                done: true,
+            };
+            deliver(home, write, line, &audio).await?;
         }
     }
     Ok(())
 }
 
-async fn relay_send(write: &mut WsWrite, frame: &ServerFrame) -> Result<()> {
-    let payload_str = serde_json::to_string(frame)?;
-    let payload_val: Value = serde_json::from_str(&payload_str)?;
-    let wrapped =
-        serde_json::to_string(&json!({ "type": "mobile_frame", "payload": payload_val }))?;
-    write.send(Message::Text(wrapped.into())).await?;
+/// Send something only a paired phone may see. `false`: the phone has been
+/// removed meanwhile, and was told so.
+async fn deliver(
+    home: &Path,
+    write: &mut WsWrite,
+    line: &mut Line,
+    frame: &ServerFrame,
+) -> Result<bool> {
+    let paired = line.session.phone(home).is_some();
+    let refusal = reject("not paired");
+    relay_send(write, &line.conn, if paired { frame } else { &refusal }).await?;
+    Ok(paired)
+}
+
+async fn relay_send(write: &mut WsWrite, conn: &str, frame: &ServerFrame) -> Result<()> {
+    let wrapped = json!({ "type": "mobile_frame", "conn": conn, "payload": frame });
+    write
+        .send(Message::Text(wrapped.to_string().into()))
+        .await?;
     Ok(())
 }
 
@@ -741,29 +488,6 @@ async fn handle_relay_command(mur_home: &Path, write: &mut WsWrite, envelope: &V
 }
 
 // --- helpers ---
-
-fn extract_user_text(params: Option<&Value>) -> String {
-    params
-        .and_then(|p| p.get("message"))
-        .and_then(|m| m.get("parts"))
-        .and_then(|parts| parts.as_array())
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default()
-}
-
-fn extract_agent(params: Option<&Value>, home: &Path) -> String {
-    let name = params
-        .and_then(|p| p.get("agent"))
-        .and_then(|a| a.as_str())
-        .unwrap_or("mur");
-    canonicalize_agent_name(home, name)
-}
 
 fn extract_reply_text(value: &Value) -> String {
     if let Some(messages) = value.get("messages").and_then(|m| m.as_array()) {

@@ -43,13 +43,16 @@ Element.prototype.scrollIntoView = function (arg?: boolean | ScrollIntoViewOptio
   behavior = how.behavior;
 };
 const lastMove = () => moves[moves.length - 1];
-/** The log shows 0 to 100. Where cards are, by their text; the others are below that. */
+const log = () => host.querySelector(".chat__log")!;
+/** The log shows 100 pixels at a time. How far down in it cards are, by their text; the others are at 200. */
 let tops: Record<string, number> = {};
 Element.prototype.getBoundingClientRect = function () {
-  if (this.classList.contains("chat__log")) return { top: 0, bottom: 100 } as DOMRect;
-  const top = tops[this.querySelector(".hitl-args")?.textContent ?? ""] ?? 200;
+  if (this === log()) return { top: 0, bottom: 100 } as DOMRect;
+  const top = (tops[this.querySelector(".hitl-args")?.textContent ?? ""] ?? 200) - log().scrollTop;
   return { top, bottom: top + 30 } as DOMRect;
 };
+/** As when everything in it fits. */
+const keepLogFromScrolling = () => Object.defineProperty(log(), "scrollTop", { get: () => 0, set: () => {} });
 
 let root: Root;
 const host = document.body.appendChild(document.createElement("div"));
@@ -63,6 +66,8 @@ const show = (agent = "qa", channel: string | null = null) =>
   );
 const emit = (event: string, payload: unknown) => act(async () => handlers.get(event)!({ payload }));
 const say = (text: string, agent = "qa") => emit("chat-delta", { agent, text, thinking: false, task_id: "" });
+const thought = { agent: "qa", text: "hm", thinking: true, task_id: "" };
+const think = (text: string) => emit("chat-delta", { ...thought, text });
 const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 /** One batch: hitl id → the text to approve. */
 const ask = (calls: Record<string, string>, over: object = {}) => {
@@ -99,6 +104,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -214,24 +220,41 @@ it("does not move the log to a call that can be read where it is", async () => {
 });
 
 it("keeps a card where it is when the text above it grows, unless the reader scrolled away", async () => {
-  const log = host.querySelector(".chat__log")!;
-  log.scrollTop = 0;
+  const scrolled = () => act(async () => void log().dispatchEvent(new Event("scroll")));
   tops = { first: 10 };
   await ask({ h1: "first" });
   tops = { first: 60 };
   await say("a long reply");
-  expect(log.scrollTop).toBe(50);
+  expect(log().scrollTop).toBe(50);
   // What whole pixels leave over must not add up.
-  tops = { first: 10.4 };
-  await act(async () => void log.dispatchEvent(new Event("scroll")));
-  tops = { first: 60 };
+  tops = { first: 60.4 };
+  await scrolled();
+  tops = { first: 110 };
   await say("and more");
-  expect(log.scrollTop).toBe(100);
-  tops = { first: 300 };
-  await act(async () => void log.dispatchEvent(new Event("scroll")));
-  tops = { first: 400 };
+  expect(log().scrollTop).toBe(100);
+  log().scrollTop = 0;
+  await scrolled();
+  tops = { first: 210 };
   await say("and more");
-  expect(log.scrollTop).toBe(100);
+  expect(log().scrollTop).toBe(0);
+});
+
+it("stays at the card it went to when more text comes before the browser reports the scrolling", async () => {
+  tops = { first: 80 }; // only its start can be seen
+  vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => void (log().scrollTop = 80));
+  await ask({ h1: "first" });
+  await say("more");
+  expect(log().scrollTop).toBe(80);
+});
+
+it("keeps a card where it is when the thinking above it grows, but does not follow the thinking", async () => {
+  await think("hm");
+  expect(moves).toEqual([]); // whoever reads further up is left alone
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  tops = { first: 40 };
+  await think("so");
+  expect(log().scrollTop).toBe(30);
 });
 
 it("is still held by a new conversation's approval when a turn of the old one ends", async () => {
@@ -314,9 +337,56 @@ it("takes one answer from a double click, however slow", async () => {
   expect(allowed()).toEqual(["h1"]);
 });
 
+it.each([
+  ["a reply", say],
+  ["thinking", think],
+])("takes no click on a card right after %s pushed it down in a log that cannot scroll", async (_, grow) => {
+  keepLogFromScrolling();
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await settle();
+  tops = { first: 40 };
+  await grow("more");
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  // Text that pushes nothing holds nothing back.
+  await grow("and more");
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("takes no click on a card that a reply pushed down while the reader was past the one above", async () => {
+  tops = { first: 10, second: 90 };
+  await ask({ h1: "first", h2: "second" });
+  log().scrollTop = 60; // the first card, which holds the log, is out of sight now
+  await act(async () => void log().dispatchEvent(new Event("scroll")));
+  await settle();
+  tops = { first: 40, second: 120 };
+  await say("more");
+  expect(log().scrollTop).toBe(60);
+  await allow(1);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(1);
+  expect(allowed()).toEqual(["h2"]);
+});
+
+it("takes a click on a card left over from an earlier turn while the next reply pushes it down", async () => {
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await send("do it differently");
+  await settle();
+  tops = { first: 30 };
+  await say("a reply that runs for a long time");
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
 /** Answers the first of two cards with "don't ask again this session", which then
- *  fails: the card gets a line for the error, and `grow` moves what is below. */
-async function growFirstCard(grow: () => void) {
+ *  fails: the card gets a line for the error, which pushes the second one down.
+ *  `also` happens at the same moment. */
+async function growFirstCard(also: () => void = () => {}) {
   tops = { first: 10, second: 50 };
   const session_grant = { key: "k", label: "bash" };
   const calls = [["h1", "first"], ["h2", "second"]].map(([hitl_id, shown_text]) => ({
@@ -330,13 +400,20 @@ async function growFirstCard(grow: () => void) {
   );
   await press(cards()[0].querySelector(".hitl-card__btn--always"));
   await settle();
-  grow();
-  await act(async () => fail("not saved"));
+  tops = { first: 10, second: 70 };
+  await act(async () => {
+    fail("not saved");
+    also();
+  });
   expect(cards()[0].textContent).toContain("not saved");
 }
 
-it("takes no click on a card that was pushed down by a line on the card above", async () => {
-  await growFirstCard(() => (tops = { first: 10, second: 70 })); // the log cannot make up for it
+it.each([
+  ["", () => {}],
+  [", drawn together with the agent's thinking", () => handlers.get("chat-delta")!({ payload: thought })],
+])("takes no click on a card that was pushed down by a line on the card above%s", async (_, also) => {
+  keepLogFromScrolling();
+  await growFirstCard(also);
   await allow(1);
   expect(allowed()).toEqual(["h1"]);
   await settle();
@@ -345,19 +422,38 @@ it("takes no click on a card that was pushed down by a line on the card above", 
 });
 
 it("keeps the waiting card in place when the card above grows, and takes a click at once", async () => {
-  const log = host.querySelector(".chat__log")!;
-  log.scrollTop = 0;
-  await growFirstCard(() => {
-    tops = { first: 10, get second() { return 70 - log.scrollTop; } };
-  });
-  expect(log.scrollTop).toBe(20);
+  await growFirstCard();
+  expect(log().scrollTop).toBe(20);
   await allow(1);
   expect(allowed()).toEqual(["h1", "h2"]);
+});
+
+it("takes no click on a card that was pushed down when the agent's permissions came in late", async () => {
+  let arrive: (detail: unknown) => void = () => {};
+  invoke.mockImplementation((cmd, args) =>
+    cmd === "get_agent_detail" ? new Promise((resolve) => (arrive = resolve)) : defaultInvoke(cmd, args),
+  );
+  await show("other");
+  const read = { hitl_id: "h1", tool_name: "read_file", tool_input: { path: "/x/a.txt" }, shown_text: "read /x/a.txt" };
+  const run = { hitl_id: "h2", tool_name: "bash", tool_input: {}, shown_text: "second" };
+  tops = { "read /x/a.txt": 10, second: 50 };
+  await ask({ h1: "" }, { agent: "other", calls: [read, run] });
+  await settle();
+  // The first card now offers a grant for the path, in a line of its own.
+  tops = { "read /x/a.txt": 10, second: 70 };
+  await act(async () => arrive({ permissions: { filesystem: { read: [], write: [] } } }));
+  expect(cards()[0].querySelector(".hitl-card__grant")).not.toBeNull();
+  await allow(1);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(1);
+  expect(allowed()).toEqual(["h2"]);
 });
 
 it("takes no click on the next card right after the reason form opened above it", async () => {
   tops = { first: 10, second: 50 };
   await ask({ h1: "first", h2: "second" });
+  tops = { first: 10, second: 90 };
   await press(cards()[0].querySelector(".hitl-card__btn--deny-reason"));
   await allow(1);
   expect(allowed()).toEqual([]);

@@ -67,8 +67,11 @@ cut is named rather than silently dropped.
 - **Voice** — fully on-device TTS (Kokoro 82M) + STT (whisper.cpp); respects
   Do Not Disturb, Focus, and a busy microphone.
 - **iPhone** — the in-repo iOS companion (`mur-mobile-app`) pairs over LAN with
-  `mur agent pair` (QR); off-LAN traffic falls back to a relay that forwards only
-  end-to-end-signed envelopes. All AI stays on your Mac.
+  `mur agent pair` (QR); off-LAN traffic can go through a relay on mur-server.
+  All AI stays on your Mac. The link is not end-to-end encrypted yet: on the LAN
+  it is plain `ws://`, so use it on a network you trust, and through the relay it
+  is TLS that ends at mur-server, which can read it. `mur agent devices` lists
+  paired phones; `mur agent unpair` removes one and ends the session it has open.
 - **Two computers** — `mur sync fleet` (Pro) downloads and then uploads your
   agents, models and skills. A download never replaces a change you have not
   uploaded. If the server has a different version too, both stay where they are,

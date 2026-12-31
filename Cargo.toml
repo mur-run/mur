@@ -42,7 +42,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2.116.6"
+version = "2.116.7"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/mur-run/mur"

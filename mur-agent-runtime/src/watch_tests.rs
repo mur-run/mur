@@ -171,21 +171,52 @@ async fn a_model_that_does_not_load_is_reported_once_and_the_session_ends() {
 /// Its server answers, so it may only be overloaded.
 #[tokio::test]
 async fn an_error_reply_while_loading_is_tried_again_but_not_forever() {
-    let overloaded = || LocalMediaError::Unchecked {
-        model: "seer".into(),
-        why: "503".into(),
+    let (model, why) = ("seer".to_owned(), "503".to_owned());
+    let unchecked = LocalMediaError::Unchecked {
+        model: model.clone(),
+        why: why.clone(),
     };
-    for (errors, loads, said) in [(MAX_FAILURES - 1, MAX_FAILURES, 0), (9, MAX_FAILURES, 1)] {
+    let failed = LocalMediaError::Failed { model, why };
+    for (error, errors, said) in [
+        (&unchecked, MAX_FAILURES - 1, 0),
+        (&unchecked, 9, 1),
+        (&failed, MAX_FAILURES - 1, 0),
+        (&failed, 9, 1),
+    ] {
         let state = WatchState::default();
         state.start("chat".into(), DEFAULT_INTERVAL, "zh-TW".into());
         let world = Fake::new(&[]);
-        *world.loads.lock().unwrap() = vec![Err(overloaded()); errors as usize].into();
+        *world.loads.lock().unwrap() = vec![Err(error.clone()); errors as usize].into();
         for _ in 0..MAX_FAILURES + 2 {
             tick(&state, &world).await.unwrap();
         }
-        assert_eq!(*world.loaded.lock().unwrap(), loads as usize);
+        assert_eq!(*world.loaded.lock().unwrap(), MAX_FAILURES as usize);
         assert_eq!((state.status().active, world.said()), (said == 0, said));
     }
+}
+
+/// An overloaded server is not a model that cannot see, and every line says
+/// what to do next.
+#[test]
+fn the_chinese_ending_says_what_to_do() {
+    let (model, why) = ("seer".to_owned(), "503".to_owned());
+    let line = |e: LocalMediaError| ended_line("zh-TW", &e.into());
+    let failed = line(LocalMediaError::Failed {
+        model: model.clone(),
+        why: why.clone(),
+    });
+    assert!(
+        failed.contains("稍後再試") && !failed.contains("可能不支援"),
+        "{failed}"
+    );
+    assert!(line(server_gone()).contains("重新啟動 agent"));
+    let unchecked = line(LocalMediaError::Unchecked {
+        model: model.clone(),
+        why: why.clone(),
+    });
+    assert!(unchecked.contains("請檢查它的伺服器"), "{unchecked}");
+    let key = line(LocalMediaError::Key { model, why });
+    assert!(key.contains("models.yaml"), "{key}");
 }
 
 #[tokio::test]
