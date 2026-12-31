@@ -12,7 +12,7 @@ const ELSEWHERE_CHECK_MS = 1000;
  *  brief failure must not hide an answer, but an agent that is gone stays gone. */
 const LAST_LOOK_TRIES = 10;
 
-/** Fewer pixels than this are a remainder, not a move: the log scrolls in whole ones. */
+/** Fewer pixels than this are a remainder, not a move: scrolling may round to whole ones. */
 const MOVE_PX = 1;
 
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";

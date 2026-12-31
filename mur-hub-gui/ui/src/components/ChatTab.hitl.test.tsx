@@ -90,12 +90,14 @@ const allow = (card: number, detail?: number) => press(cards()[card].querySelect
 /** Long enough for a card that has just moved to take an answer. */
 const settle = () => wait(1000);
 const allowed = () => invoke.mock.calls.filter(([c]) => c === "agent_hitl_respond").map(([, a]) => (a as { hitlId: string }).hitlId);
-async function send(text: string) {
-  const input = host.querySelector("textarea")!;
-  await act(async () => {
+const type = (text: string) =>
+  act(async () => {
+    const input = host.querySelector("textarea")!;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
+async function send(text: string) {
+  await type(text);
   await press(host.querySelector(".chat__send"));
 }
 
@@ -495,6 +497,43 @@ it.each([
   await allow(0);
   expect(allowed()).toEqual([]);
   await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it("does not take back what the reader scrolls when less than a pixel was left over before", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  let top = 60;
+  Object.defineProperty(log(), "scrollTop", { get: () => top, set: (to: number) => (top = Math.round(to)) });
+  await act(async () => scrolled());
+  tops = { first: 80.4 };
+  await say("more");
+  expect(top).toBe(60);
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
+  top = 45;
+  await act(async () => reportSize());
+  expect(top).toBe(45);
+});
+
+it("keeps the waiting card in place, and takes a click at once, when a line is added to the input field", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  // Measuring the field makes the log taller for a moment, and WebKit scrolls it.
+  const field = host.querySelector("textarea")!;
+  Object.defineProperty(field, "scrollHeight", {
+    get: () => {
+      if (field.style.height === "auto") log().scrollTop = 10;
+      return 90;
+    },
+  });
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 82 });
+  await type("one more\n");
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(60);
   await allow(0);
   expect(allowed()).toEqual(["h1"]);
 });
