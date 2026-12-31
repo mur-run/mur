@@ -5,7 +5,8 @@
 
 use super::transport::run_git_in;
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Relative to `~/.mur`, which is the root of the repository.
 const DEVICE_ONLY: [&str; 4] = [
@@ -15,11 +16,16 @@ const DEVICE_ONLY: [&str; 4] = [
     "workflows/.sync.lock",
 ];
 
+/// Where git keeps `name`, which is not under `.git` in a linked worktree.
+pub(super) fn git_path(mur_dir: &Path, name: &str) -> Result<PathBuf> {
+    let path = run_git_in(mur_dir, &["rev-parse", "--git-path", name])?;
+    Ok(mur_dir.join(path.trim_end_matches(['\r', '\n'])))
+}
+
 /// Add the files to this repository's own exclude file. Not to `.gitignore`:
 /// that belongs to the user, and changing it before a pull can stop the pull.
 pub(super) fn ignore(mur_dir: &Path) -> Result<()> {
-    let path = run_git_in(mur_dir, &["rev-parse", "--git-path", "info/exclude"])?;
-    let path = mur_dir.join(path.trim_end_matches(['\r', '\n']));
+    let path = git_path(mur_dir, "info/exclude")?;
     let mut body = match std::fs::read_to_string(&path) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -40,10 +46,27 @@ pub(super) fn ignore(mur_dir: &Path) -> Result<()> {
     if body.len() == before {
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    replace(&path, &body).with_context(|| format!("write {}", path.display()))
+}
+
+/// Replace the file in one step, so an interrupted write cannot lose the
+/// user's own rules. A symlink stays, and its target is replaced.
+fn replace(path: &Path, body: &str) -> Result<()> {
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e.into()),
+    };
+    let dir = target.parent().context("no parent directory")?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(body.as_bytes())?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        tmp.as_file().set_permissions(meta.permissions())?;
     }
-    std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target)?;
+    Ok(())
 }
 
 /// Stage the removal of files that an earlier MUR committed; an ignore rule

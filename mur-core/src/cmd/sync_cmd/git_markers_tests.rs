@@ -114,3 +114,23 @@ fn two_devices_can_both_untrack() {
     assert_eq!(tracked(b.path()), "workflows/demo.yaml");
     assert_eq!(git(b.path(), &["status", "--porcelain"]), "");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_exclude_file_stays_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo();
+    let target = dir.path().join("my-excludes");
+    std::fs::write(&target, "mine\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let exclude = dir.path().join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&exclude);
+    std::os::unix::fs::symlink(&target, &exclude).unwrap();
+    ignore(dir.path()).unwrap();
+    assert!(exclude.is_symlink());
+    let body = std::fs::read_to_string(&target).unwrap();
+    assert!(body.starts_with("mine\n/workflows/"), "{body}");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+}

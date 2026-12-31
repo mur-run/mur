@@ -1,0 +1,204 @@
+//! Whole git syncs of devices that share one remote.
+
+use super::DeviceSyncDirection::{self, Both, Pull, Push};
+use super::git_sync::sync;
+use super::transport::run_git_in;
+use std::path::{Path, PathBuf};
+
+const MARKER: &str = "workflows/demo.synced";
+const WORKFLOW: &str = "workflows/demo.yaml";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    run_git_in(dir, args).unwrap().trim().to_string()
+}
+
+struct Devices {
+    root: tempfile::TempDir,
+}
+
+impl Devices {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        git(
+            root.path(),
+            &["init", "-q", "--bare", "-b", "main", "r.git"],
+        );
+        Self { root }
+    }
+
+    fn device(&self, name: &str) -> Device {
+        let dir = self.root.path().join(name);
+        let remote = self.root.path().join("r.git");
+        let remote = remote.to_string_lossy().into_owned();
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["remote", "add", "origin", &remote]);
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+            ("core.editor", "true"),
+        ] {
+            git(&dir, &["config", key, value]);
+        }
+        Device { dir, remote }
+    }
+
+    /// Two devices with a marker that an earlier MUR committed.
+    fn with_committed_marker() -> (Self, Device, Device) {
+        let devices = Self::new();
+        let a = devices.device("a");
+        for dir in ["skills", "workflows"] {
+            std::fs::create_dir(a.dir.join(dir)).unwrap();
+        }
+        a.write("skills/s.md", "s\n");
+        a.write("config.yaml", "{}\n");
+        a.write(mur_open_items::LOG_FILE, "");
+        super::transport::ensure_union_merge(&a.dir).unwrap();
+        a.write(WORKFLOW, "v1\n");
+        a.write(MARKER, "old\n");
+        a.commit_all();
+        git(&a.dir, &["push", "-q", "origin", "main"]);
+        let b = devices.device("b");
+        git(&b.dir, &["pull", "-q", "origin", "main"]);
+        (devices, a, b)
+    }
+}
+
+struct Device {
+    dir: PathBuf,
+    remote: String,
+}
+
+impl Device {
+    async fn sync(&self, direction: DeviceSyncDirection) -> anyhow::Result<()> {
+        sync(&self.dir, &self.remote, direction, true).await
+    }
+
+    fn write(&self, path: &str, body: &str) {
+        std::fs::write(self.dir.join(path), body).unwrap();
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.dir.join(path)).ok()
+    }
+
+    /// As an earlier MUR did.
+    fn commit_all(&self) {
+        git(&self.dir, &["add", "."]);
+        git(&self.dir, &["commit", "-qm", "earlier MUR"]);
+    }
+
+    fn head(&self) -> String {
+        git(&self.dir, &["rev-parse", "HEAD"])
+    }
+
+    fn remote_files(&self) -> String {
+        git(&self.dir, &["fetch", "-q", "origin", "main"]);
+        git(&self.dir, &["ls-tree", "-r", "--name-only", "FETCH_HEAD"])
+    }
+
+    fn remote_workflow(&self) -> String {
+        git(&self.dir, &["fetch", "-q", "origin", "main"]);
+        git(&self.dir, &["show", &format!("FETCH_HEAD:{WORKFLOW}")])
+    }
+}
+
+#[tokio::test]
+async fn a_pulled_removal_keeps_the_workflow_and_the_lock_file() {
+    let (_devices, a, b) = Devices::with_committed_marker();
+    a.sync(Both).await.unwrap();
+    assert_eq!(a.read(MARKER).as_deref(), Some("old\n"));
+    assert!(!a.remote_files().contains("synced"));
+
+    let lock = super::workflow_lock::lock_path(&b.dir.join("workflows"));
+    b.sync(Pull).await.unwrap();
+    assert_eq!(b.read(MARKER), None);
+    assert_eq!(b.read(WORKFLOW).as_deref(), Some("v1\n"));
+    assert!(lock.exists());
+    b.write(WORKFLOW, "v2\n");
+    b.sync(Push).await.unwrap();
+    assert_eq!(b.remote_workflow(), "v2");
+    assert!(!b.remote_files().contains("lock"));
+}
+
+/// The first pull does not start, because of the changes.
+#[tokio::test]
+async fn uncommitted_changes_reach_the_remote_after_a_removal() {
+    let (_devices, a, b) = Devices::with_committed_marker();
+    a.sync(Both).await.unwrap();
+    b.write(MARKER, "new\n");
+    b.write(WORKFLOW, "v2\n");
+    b.sync(Both).await.unwrap();
+    assert_eq!(b.read(MARKER).as_deref(), Some("new\n"));
+    b.sync(Pull).await.unwrap();
+    // A push needs something to commit.
+    b.write(WORKFLOW, "v3\n");
+    b.sync(Push).await.unwrap();
+    assert_eq!(b.remote_workflow(), "v3");
+    assert!(!b.remote_files().contains("synced"));
+}
+
+#[tokio::test]
+async fn a_conflict_stops_every_sync_until_the_user_resolves_it() {
+    let (_devices, a, b) = Devices::with_committed_marker();
+    a.sync(Both).await.unwrap();
+    b.write(MARKER, "new\n");
+    b.write(WORKFLOW, "v2\n");
+    b.commit_all();
+
+    let error = b.sync(Both).await.unwrap_err().to_string();
+    assert!(error.contains("is not finished"), "{error}");
+    let head = b.head();
+    let status = git(&b.dir, &["status", "--porcelain"]);
+    assert!(status.contains(MARKER), "{status}");
+    for direction in [Pull, Push, Both] {
+        b.sync(direction).await.unwrap_err();
+        assert_eq!(b.head(), head);
+        assert_eq!(git(&b.dir, &["status", "--porcelain"]), status);
+    }
+
+    // What the message says.
+    git(&b.dir, &["rm", "-q", "--cached", MARKER]);
+    git(&b.dir, &["rebase", "--continue"]);
+    assert_eq!(b.read(MARKER).as_deref(), Some("new\n"));
+    assert_eq!(b.read(WORKFLOW).as_deref(), Some("v2\n"));
+    b.write(WORKFLOW, "v3\n");
+    b.sync(Push).await.unwrap();
+    assert_eq!(b.remote_workflow(), "v3");
+    assert!(!b.remote_files().contains("synced"));
+}
+
+#[tokio::test]
+async fn nothing_is_committed_when_the_markers_cannot_be_removed() {
+    let (_devices, a, _b) = Devices::with_committed_marker();
+    a.write(WORKFLOW, "v2\n");
+    let head = a.head();
+    let index_lock = a.dir.join(".git/index.lock");
+    std::fs::write(&index_lock, "").unwrap();
+    let error = a.sync(Push).await.unwrap_err().to_string();
+    assert!(error.contains("nothing was committed"), "{error}");
+    assert_eq!(a.head(), head);
+
+    std::fs::remove_file(index_lock).unwrap();
+    a.sync(Push).await.unwrap();
+    assert_eq!(a.remote_workflow(), "v2");
+    assert!(!a.remote_files().contains("synced"));
+}
+
+/// An empty remote has no branch to pull yet.
+#[tokio::test]
+async fn the_first_sync_fills_an_empty_remote() {
+    let devices = Devices::new();
+    let a = devices.device("a");
+    for dir in ["skills", "workflows"] {
+        std::fs::create_dir(a.dir.join(dir)).unwrap();
+    }
+    a.write("skills/s.md", "s\n");
+    a.write("config.yaml", "{}\n");
+    a.write(mur_open_items::LOG_FILE, "");
+    a.write(WORKFLOW, "v1\n");
+    a.sync(Both).await.unwrap();
+    assert_eq!(a.remote_workflow(), "v1");
+}

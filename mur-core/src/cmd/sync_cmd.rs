@@ -5,6 +5,7 @@ use crate::inject;
 
 mod device;
 mod git_markers;
+mod git_sync;
 mod skill_bundle;
 mod skill_install;
 mod transport;
@@ -405,6 +406,9 @@ mod gitattributes_tests;
 
 #[cfg(test)]
 mod git_markers_tests;
+
+#[cfg(test)]
+mod git_sync_tests;
 
 #[cfg(test)]
 mod never_shadow_tests;
