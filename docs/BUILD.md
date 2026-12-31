@@ -174,8 +174,9 @@ not the cause — `--start-server` succeeds over it.
 
 **Fix** — the agent bash tool starts the server on the agent's socket before
 any command that names `cargo` or `sccache`, and keeps it up until the command
-ends. It looks only at the command line: a script or `make` that calls `cargo`
-inside is not covered. For those, outside an agent, or with an older runtime,
+ends. This is best effort: when the server does not start within 15 seconds, the
+command runs anyway. It looks only at the command line: a script or `make` that
+calls `cargo` inside is not covered. For those, outside an agent, or with an older runtime,
 start it once yourself with the same environment the build will use:
 
 ```bash
@@ -200,7 +201,8 @@ without a request, and a local `rustc` does not go through sccache.
 
 **Fix** — update to sccache 0.18 or newer. With an older version, the agent
 bash tool avoids the stall for commands that name `cargo` or `sccache`, because
-it keeps the server up while they run. For a script or `make` that calls
+it keeps the server up while they run. If that server could not be started, the
+stall can still happen. For a script or `make` that calls
 `cargo` inside, and outside an agent, start the server with a timeout longer
 than the build. In an agent, run both lines as one command. Do not stop the
 server in the same command as a build: the next check can be 3 minutes away.

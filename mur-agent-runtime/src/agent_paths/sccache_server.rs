@@ -18,16 +18,21 @@
 //! first one included, is tried again while the command runs. After the
 //! command the timeout applies again, so no server is kept alive after the
 //! agent stops.
+//!
+//! A server that a compile started during the command is left alone: it may be
+//! the kind `make` waits for, and requests would keep it from exiting. See
+//! [`KEPT`].
 
 use std::path::Path;
 #[cfg(unix)]
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 /// Words that mark a command as one that may compile through sccache.
 const BUILD_COMMAND_WORDS: &[&str] = &["cargo", "sccache"];
 
-/// Upper bound on starting a server. The command waits for it: one that runs
-/// before the server is up could start its own from inside `make`.
+/// Upper bound on starting a server, and on the whole time a command waits for
+/// its first check. The command waits because one that runs before the server
+/// is up could start its own from inside `make`.
 #[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -35,6 +40,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// that hangs would otherwise only delay the command.
 #[cfg(unix)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on one connect. A connect to a listening socket ends at once;
+/// this only makes sure that nothing can hold the command back.
+#[cfg(unix)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Longest time between two requests to the server. sccache's default idle
 /// timeout is 600 s, so a lost request does not end the server.
@@ -48,6 +58,11 @@ const REQUESTS_PER_IDLE_TIMEOUT: u32 = 3;
 /// Wait before the first retry of a failed check; doubles up to the interval.
 #[cfg(unix)]
 const FIRST_RETRY: Duration = Duration::from_secs(1);
+
+/// Time between two looks at a server that is not ours. Only a connect, and
+/// short, so that ours takes over soon after that server exits.
+#[cfg(unix)]
+const NOT_OURS_POLL: Duration = Duration::from_secs(1);
 
 const SOCKET_KEY: &str = "SCCACHE_SERVER_UDS";
 #[cfg(unix)]
@@ -87,6 +102,52 @@ fn keep_alive_interval(env: &[(String, String)]) -> Duration {
     }
 }
 
+/// Tells one server on a socket path from the next: each makes its own file.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerId {
+    inode: u64,
+    made_at: std::time::SystemTime,
+}
+
+#[cfg(unix)]
+impl ServerId {
+    fn at(socket: &str) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(socket).ok()?;
+        Some(Self {
+            inode: meta.ino(),
+            made_at: meta.modified().ok()?,
+        })
+    }
+}
+
+/// The last server seen on each socket path, and whether to keep it up: yes for
+/// one we started or that was there before a command began, no for one that
+/// appeared during a command. Shared by all commands, because those that run at
+/// the same time use the same server: a second command must not keep up a
+/// server that the `make` of the first one is waiting for.
+#[cfg(unix)]
+static KEPT: Mutex<Option<HashMap<String, (ServerId, bool)>>> = Mutex::new(None);
+
+/// Whether to keep up the server on `socket`. The first answer for a server
+/// stands; `if_new` is the answer for one not seen before.
+#[cfg(unix)]
+fn keeps(socket: &str, if_new: bool) -> bool {
+    let Some(id) = ServerId::at(socket) else {
+        return false;
+    };
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = kept.get_or_insert_default();
+    match kept.get(socket) {
+        Some((seen, keep)) if *seen == id => *keep,
+        _ => {
+            kept.insert(socket.to_owned(), (id, if_new));
+            if_new
+        }
+    }
+}
+
 /// Keeps the server up until it is dropped.
 pub struct ServerHold(tokio::task::JoinHandle<()>);
 
@@ -119,9 +180,9 @@ pub async fn hold_for(command: &str, env: &[(String, String)]) -> Option<ServerH
     let socket = socket_from_env(env)?.to_owned();
     let (checked, first_check) = tokio::sync::oneshot::channel();
     let hold = ServerHold(tokio::spawn(keep_up(socket, env.to_vec(), checked)));
-    // Bounded by the timeouts of the calls. An error means there is no
-    // sccache to wait for.
-    let _ = first_check.await;
+    // The check goes on in the background when this gives up. An error from
+    // the channel means there is no sccache to wait for.
+    let _ = tokio::time::timeout(START_TIMEOUT, first_check).await;
     Some(hold)
 }
 
@@ -142,7 +203,9 @@ async fn keep_up(
     let mut checked = Some(checked);
     let mut retry = FIRST_RETRY;
     loop {
-        let wait = match start_or_touch(&socket, &env).await {
+        // The receiver is gone once `hold_for` has stopped waiting.
+        let before_command = || checked.as_ref().is_some_and(|tx| !tx.is_closed());
+        let wait = match start_or_touch(&socket, &env, before_command).await {
             Check::Up => {
                 retry = FIRST_RETRY;
                 interval
@@ -152,6 +215,7 @@ async fn keep_up(
                 retry = wait * 2;
                 wait
             }
+            Check::NotOurs => NOT_OURS_POLL,
             Check::NoSccache => return,
         };
         if let Some(tx) = checked.take() {
@@ -167,24 +231,53 @@ enum Check {
     /// The server answered, or was started, and is listening.
     Up,
     Failed,
+    /// Something in the command started this server; see [`KEPT`].
+    NotOurs,
     NoSccache,
+}
+
+/// Whether a server listens on `socket`. Never blocks: with a full backlog a
+/// blocking connect waits without limit on Linux, a non-blocking one returns
+/// `WouldBlock`. There is a server then, only a busy or stuck one.
+#[cfg(unix)]
+async fn is_listening(socket: &str) -> bool {
+    let connect = tokio::net::UnixStream::connect(socket);
+    match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(Ok(_)) | Err(_) => true,
+        Ok(Err(e)) => e.kind() == std::io::ErrorKind::WouldBlock,
+    }
 }
 
 /// Send a running server a request, or start one. Only a request restarts the
 /// idle timer; a connect does not.
 #[cfg(unix)]
-async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
-    let is_up = || std::os::unix::net::UnixStream::connect(socket).is_ok();
+async fn start_or_touch(
+    socket: &str,
+    env: &[(String, String)],
+    before_command: impl Fn() -> bool,
+) -> Check {
     let mut check = Check::Failed;
-    if is_up() {
+    if is_listening(socket).await {
+        if !keeps(socket, before_command()) {
+            return Check::NotOurs;
+        }
         check = call_sccache("--show-stats", REQUEST_TIMEOUT, socket, env).await;
     }
     // Also after the request: a server that exits at that moment is not
     // started again by `--show-stats`, which still exits 0.
-    if check != Check::NoSccache && !is_up() {
+    if check != Check::NoSccache && !is_listening(socket).await {
         check = call_sccache("--start-server", START_TIMEOUT, socket, env).await;
+        if check == Check::Up {
+            keeps(socket, true);
+        } else if check == Check::Failed
+            && is_listening(socket).await
+            && keeps(socket, before_command())
+        {
+            // Another command started one at the same moment.
+            check = call_sccache("--show-stats", REQUEST_TIMEOUT, socket, env).await;
+        }
     }
-    if check == Check::Up && !is_up() {
+    if check == Check::Up && !is_listening(socket).await {
         return Check::Failed;
     }
     check
