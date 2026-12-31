@@ -1,6 +1,8 @@
 use super::*;
 use crate::run_status::StepAttempt;
 use mur_common::hitl::asked::{Asked, STEP_COMMAND_TOOL, STEP_INTENT_TOOL};
+#[cfg(feature = "cli")]
+use mur_common::hitl::shown::inline;
 
 // ── Step execution ──────────────────────────────────────────────────────────
 
@@ -314,7 +316,7 @@ pub(super) async fn execute_step(
             {
                 asked.action.is_some()
                     && dialoguer::Confirm::new()
-                        .with_prompt(format!("Step {sid}: run this?"))
+                        .with_prompt(format!("Step {}: run this?", inline(&sid)))
                         .default(true)
                         .interact()
                         .unwrap_or(false)
