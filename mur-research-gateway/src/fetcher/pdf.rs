@@ -39,9 +39,16 @@ const MAX_ANSWER_BYTES: u64 = MAX_TEXT_BYTES as u64 * 6 + 4096;
 /// Memory the reader may hold. Long real papers need under 50 MB.
 const MAX_MEMORY_BYTES: usize = 512 * 1024 * 1024;
 
-/// The caller's timeout normally ends the reader. This ends one whose gateway
-/// was killed and can no longer do so.
-const ORPHAN_DEADLINE: Duration = Duration::from_secs(120);
+/// The caller's timeout normally ends the reader. A reader whose gateway was
+/// killed ends itself after this many seconds, passed in this variable.
+const DEADLINE_ENV: &str = "MUR_PDF_READER_DEADLINE_SECS";
+
+/// How much later than the caller's timeout that is, so the caller is always
+/// first and can say that it was a timeout.
+const DEADLINE_MARGIN_SECS: u64 = 30;
+
+/// The deadline of a reader that was not given one.
+const DEFAULT_DEADLINE_SECS: u64 = 120;
 
 /// Nested objects recurse; the default stack is only 1 MB on Windows.
 const STACK_BYTES: usize = 32 * 1024 * 1024;
@@ -68,11 +75,12 @@ fn is_cut_short(body: &[u8]) -> bool {
 }
 
 /// The text of `body`, read in a separate process that is killed if this
-/// future is dropped.
-pub(super) async fn read(body: &[u8]) -> Result<String, FetchError> {
+/// future is dropped, as the caller does after `timeout`.
+pub(super) async fn read(body: &[u8], timeout: Duration) -> Result<String, FetchError> {
     let fail = |m: String| FetchError::Http(format!("could not read this PDF: {m}"));
     let mut child = reader()
         .map_err(|e| fail(e.to_string()))?
+        .env(DEADLINE_ENV, deadline_secs(timeout).to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -100,6 +108,10 @@ pub(super) async fn read(body: &[u8]) -> Result<String, FetchError> {
     }
 }
 
+fn deadline_secs(timeout: Duration) -> u64 {
+    timeout.as_secs().saturating_add(DEADLINE_MARGIN_SECS)
+}
+
 /// This binary again, as the reader. It gets no environment: search keys can
 /// be in there, and a parser has no use for them.
 fn reader() -> std::io::Result<tokio::process::Command> {
@@ -120,8 +132,12 @@ fn reader() -> std::io::Result<tokio::process::Command> {
 /// The reader process: a PDF on stdin, one [`Answer`] on stdout.
 pub fn reader_main() -> ! {
     crate::mem_cap::limit(MAX_MEMORY_BYTES);
-    std::thread::spawn(|| {
-        std::thread::sleep(ORPHAN_DEADLINE);
+    let deadline = std::env::var(DEADLINE_ENV)
+        .ok()
+        .and_then(|secs| secs.parse().ok())
+        .unwrap_or(DEFAULT_DEADLINE_SECS);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(deadline));
         std::process::exit(1);
     });
     let work = std::thread::Builder::new()
@@ -131,7 +147,10 @@ pub fn reader_main() -> ! {
             let read = std::io::stdin()
                 .take(MAX_PDF_BYTES as u64)
                 .read_to_end(&mut body);
-            let answer = match read.map_err(|e| e.to_string()).and_then(|_| extract(body)) {
+            let answer = match read
+                .map_err(|e| e.to_string())
+                .and_then(|_| extract(body, MAX_TEXT_BYTES))
+            {
                 Ok(text) => Answer::Text(text),
                 Err(why) => Answer::Refused(why),
             };
@@ -143,7 +162,7 @@ pub fn reader_main() -> ! {
     std::process::exit(i32::from(!answered))
 }
 
-fn extract(body: Vec<u8>) -> Result<String, String> {
+fn extract(body: Vec<u8>, max_text: usize) -> Result<String, String> {
     use pdf_oxide::error::Error;
     let explain = |e: Error| match e {
         Error::EncryptedPdf => "it is password-protected".to_string(),
@@ -152,12 +171,16 @@ fn extract(body: Vec<u8>) -> Result<String, String> {
             format!("the file is damaged or not supported ({reason})")
         }
     };
+    // Otherwise the parser drops them silently, and "a ≲ b" reads "a b".
+    pdf_oxide::extractors::text::set_preserve_unmapped_glyphs(true);
     let cut_short = is_cut_short(&body);
     let doc = pdf_oxide::PdfDocument::from_bytes(body).map_err(explain)?;
     let pages = doc.page_count().map_err(explain)?;
     let mut text = String::new();
     let mut read = 0;
     let mut without_text = 0;
+    let mut unreadable = false;
+    let mut full = false;
     let mut first_error = None;
     for page in 0..pages.min(MAX_PAGES) {
         let part = match doc.extract_text(page) {
@@ -169,22 +192,32 @@ fn extract(body: Vec<u8>) -> Result<String, String> {
             }
         };
         let part = part.trim();
-        if text.len() + part.len() > MAX_TEXT_BYTES {
-            break;
-        }
         read += 1;
-        if part.is_empty() {
+        if part
+            .chars()
+            .all(|c| c.is_whitespace() || c == char::REPLACEMENT_CHARACTER)
+        {
+            unreadable |= !part.is_empty();
             without_text += 1;
             continue;
         }
-        if !text.is_empty() {
-            text.push_str("\n\n");
+        let gap = if text.is_empty() { "" } else { "\n\n" };
+        let kept = start_of(part, max_text.saturating_sub(text.len() + gap.len()));
+        if !kept.is_empty() {
+            text.push_str(gap);
+            text.push_str(kept.trim_end());
         }
-        text.push_str(part);
+        full = kept.len() < part.len();
+        if full {
+            break;
+        }
     }
     if text.is_empty() {
         return Err(match first_error {
             Some(e) => explain(e),
+            None if unreadable => "its fonts do not say which characters they show; look for \
+                                   another version of it"
+                .to_string(),
             None => "it has no text, so it is probably a scan; look for another version of it"
                 .to_string(),
         });
@@ -194,7 +227,11 @@ fn extract(body: Vec<u8>) -> Result<String, String> {
     if cut_short {
         notes += "[This PDF is incomplete: its end is missing, so text may be missing or wrong.]\n";
     }
-    if read < pages {
+    if full {
+        notes += &format!(
+            "[The text stops on page {read} of {pages}: this PDF has more text than is read.]\n"
+        );
+    } else if read < pages {
         notes += &format!("[Only the first {read} of this PDF's {pages} pages were read.]\n");
     }
     if without_text > 0 {
@@ -202,10 +239,26 @@ fn extract(body: Vec<u8>) -> Result<String, String> {
             "[{without_text} of the {read} pages read gave no text: blank, scanned or unreadable.]\n"
         );
     }
+    let lost = text.matches(char::REPLACEMENT_CHARACTER).count();
+    if lost > 0 {
+        notes += &format!(
+            "[Characters that could not be read: {lost}. Each is shown as {}; do not guess it.]\n",
+            char::REPLACEMENT_CHARACTER
+        );
+    }
     if !notes.is_empty() {
         notes.push('\n');
     }
     Ok(notes + &text)
+}
+
+/// The longest start of `text` that fits in `max` bytes.
+fn start_of(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 #[cfg(test)]

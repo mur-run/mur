@@ -94,7 +94,7 @@ async fn fetch_screened(
             url: current.to_string(),
             status: status.as_u16(),
             title: None,
-            text: pdf::read(&body).await?,
+            text: pdf::read(&body, timeout).await?,
             tier: 1,
         });
     }

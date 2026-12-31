@@ -1,5 +1,7 @@
 use super::*;
 
+const TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Runs [`stand_in_reader`] in a copy of this test binary.
 pub(super) const READER_ARGS: [&str; 5] = [
     "fetcher::pdf::tests::stand_in_reader",
@@ -44,6 +46,11 @@ pub(crate) fn pdf(pages: &[&str]) -> Vec<u8> {
             content.len()
         ));
     }
+    file(&objects)
+}
+
+/// A PDF of these objects, numbered from 1; the first is its catalog.
+fn file(objects: &[String]) -> Vec<u8> {
     let mut out = "%PDF-1.4\n".to_string();
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
@@ -61,7 +68,7 @@ pub(crate) fn pdf(pages: &[&str]) -> Vec<u8> {
 }
 
 async fn refused(body: &[u8]) -> String {
-    match read(body).await {
+    match read(body, TIMEOUT).await {
         Err(FetchError::Http(m)) => m,
         other => panic!("expected a refusal, got {other:?}"),
     }
@@ -69,7 +76,9 @@ async fn refused(body: &[u8]) -> String {
 
 #[tokio::test]
 async fn every_page_is_read_in_order() {
-    let text = read(&pdf(&["First page.", "Second page."])).await.unwrap();
+    let text = read(&pdf(&["First page.", "Second page."]), TIMEOUT)
+        .await
+        .unwrap();
     assert_eq!(text, "First page.\n\nSecond page.");
 }
 
@@ -81,7 +90,7 @@ async fn a_scan_is_a_failure_that_says_so() {
 
 #[tokio::test]
 async fn pages_without_text_are_reported() {
-    let text = read(&pdf(&["Cover page.", "", ""])).await.unwrap();
+    let text = read(&pdf(&["Cover page.", "", ""]), TIMEOUT).await.unwrap();
     assert!(text.starts_with("[2 of the 3 pages"), "{text}");
     assert!(text.ends_with("Cover page."), "{text}");
 }
@@ -89,12 +98,83 @@ async fn pages_without_text_are_reported() {
 #[tokio::test]
 async fn pages_past_the_limit_are_reported() {
     let pages = vec!["Same."; MAX_PAGES + 1];
-    let text = read(&pdf(&pages)).await.unwrap();
+    let text = read(&pdf(&pages), TIMEOUT).await.unwrap();
     let note = format!(
         "[Only the first {MAX_PAGES} of this PDF's {}",
         MAX_PAGES + 1
     );
     assert!(text.starts_with(&note), "{}", &text[..100]);
+}
+
+/// One page in a font whose map has `a`, `b` and the space, but not code 1, as
+/// papers have for some symbols. Such a font shows two-byte codes, in hex.
+fn pdf_with_an_unmapped_code(codes: &str) -> Vec<u8> {
+    let map = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+               /CMapName /Test def /CMapType 2 def \
+               1 begincodespacerange <0000> <FFFF> endcodespacerange \
+               3 beginbfchar <0020> <0020> <0061> <0061> <0062> <0062> endbfchar \
+               endcmap end end";
+    let font = "/Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H \
+                /ToUnicode 7 0 R /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 \
+                /BaseFont /Test /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) \
+                /Supplement 0 >> /DW 600 >>]";
+    let content = format!("BT /F1 12 Tf 72 720 Td <{codes}> Tj ET");
+    let stream = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+    file(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+        format!("<< {font} >>"),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>"
+            .into(),
+        stream(&content),
+        "null".into(),
+        stream(map),
+    ])
+}
+
+#[tokio::test]
+async fn characters_that_cannot_be_read_are_shown_and_reported() {
+    let text = read(&pdf_with_an_unmapped_code("00610020000100200062"), TIMEOUT)
+        .await
+        .unwrap();
+    assert!(
+        text.starts_with("[Characters that could not be read: 1."),
+        "{text}"
+    );
+    assert!(text.ends_with("a \u{FFFD} b"), "{text}");
+}
+
+#[tokio::test]
+async fn a_pdf_with_no_readable_character_is_a_failure_that_says_so() {
+    let m = refused(&pdf_with_an_unmapped_code("000100010001")).await;
+    assert!(m.contains("character"), "{m}");
+}
+
+#[test]
+fn a_page_past_the_text_limit_is_cut_and_reported() {
+    let text = extract(pdf(&["Large page.", "Next."]), 5).unwrap();
+    assert!(text.starts_with("[The text stops on page 1 of 2"), "{text}");
+    assert!(text.ends_with("]\n\nLarge"), "{text}");
+    let text = extract(pdf(&["Short.", "Second page."]), 14).unwrap();
+    assert!(text.starts_with("[The text stops on page 2 of 2"), "{text}");
+    assert!(text.ends_with("]\n\nShort.\n\nSecond"), "{text}");
+}
+
+/// Else a slow PDF is reported as a crash and not as a timeout.
+#[test]
+fn the_reader_outlives_the_callers_timeout() {
+    for secs in [1, 120, 600] {
+        assert!(deadline_secs(Duration::from_secs(secs)) > secs);
+    }
+    assert_eq!(deadline_secs(Duration::MAX), u64::MAX);
+}
+
+#[test]
+fn a_cut_never_splits_a_character() {
+    assert_eq!(start_of("a\u{e9}b", 2), "a");
+    assert_eq!(start_of("a\u{e9}b", 3), "a\u{e9}");
+    assert_eq!(start_of("ab", 9), "ab");
 }
 
 #[tokio::test]
@@ -108,7 +188,7 @@ async fn a_pdf_without_its_end_is_reported() {
     let mut body = pdf(&["Kept."]);
     let end = body.windows(9).rposition(|w| w == b"startxref").unwrap();
     body.truncate(end);
-    let text = read(&body).await.unwrap();
+    let text = read(&body, TIMEOUT).await.unwrap();
     assert!(text.starts_with("[This PDF is incomplete"), "{text}");
     assert!(text.ends_with("Kept."), "{text}");
 }
@@ -203,6 +283,6 @@ fn a_sealed_worker_can_read_a_pdf() {
     // Built after the seal, so its threads are confined too.
     let text = tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(read(&pdf(&["Sealed."])));
+        .block_on(read(&pdf(&["Sealed."]), TIMEOUT));
     assert_eq!(text.unwrap(), "Sealed.");
 }
