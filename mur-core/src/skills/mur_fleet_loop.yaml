@@ -55,9 +55,10 @@ content:
     check itself: `marker:<TEXT>`, or `queue-empty` for a fleet that only
     runs queued jobs. `set-loop` refuses a schedule without one, and
     `mur fleet status <name>` says why a schedule does not start a fleet.
-    With a marker, a final report under 200 characters does not end the
-    run, which then repeats until a limit stops it: add
-    `--min-synthesis-chars 0` for a fleet whose reports are that short.
+    With a marker, a final report under 200 characters (the default
+    minimum) does not end the run, which can then repeat until a limit
+    stops it: add `--min-synthesis-chars 0` for a fleet whose reports are
+    that short.
 
     A `.last_run` stamp tracks intervals; cron fleets are baseline-stamped
     on first sight so they never fire spuriously the moment autorun is

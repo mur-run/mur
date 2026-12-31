@@ -93,14 +93,14 @@ pub fn autorun_refusal(fleet: &Fleet) -> Option<String> {
 
 /// The catch in choosing a marker, worded to follow that choice: a final report
 /// under the fleet's minimum length does not end the run, so a fleet that
-/// reports briefly pays for the same work until a limit stops it. Empty when
+/// reports briefly can pay for the same work until a limit stops it. Empty when
 /// the fleet has that check turned off.
 pub(super) fn short_report_note(fleet: &Fleet) -> String {
     match super::loop_run::synth::min_synthesis_chars(fleet) {
         0 => String::new(),
         min => format!(
             ". With a marker, a final report under {min} characters does not end the run, which \
-             then repeats until a limit stops it: add `--min-synthesis-chars 0` if its reports \
+             can then repeat until a limit stops it: add `--min-synthesis-chars 0` if its reports \
              are that short"
         ),
     }
