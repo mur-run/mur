@@ -4,6 +4,7 @@ use crate::capture;
 use crate::inject;
 
 mod device;
+mod git_markers;
 mod skill_bundle;
 mod skill_install;
 mod transport;
@@ -401,6 +402,9 @@ mod deep_research_skill_tests;
 
 #[cfg(test)]
 mod gitattributes_tests;
+
+#[cfg(test)]
+mod git_markers_tests;
 
 #[cfg(test)]
 mod never_shadow_tests;

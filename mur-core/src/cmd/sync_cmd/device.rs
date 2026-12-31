@@ -553,6 +553,11 @@ async fn device_sync_inner(
             {
                 eprintln!("  ⚠ could not write .gitattributes: {e}");
             }
+            if let Err(e) = super::git_markers::ignore(&mur_dir)
+                && !quiet
+            {
+                eprintln!("  ⚠ could not exclude sync markers from git: {e:#}");
+            }
 
             match direction {
                 DeviceSyncDirection::Pull => {
@@ -589,6 +594,11 @@ async fn device_sync_inner(
                             mur_open_items::LOG_FILE,
                         ],
                     );
+                    if let Err(e) = super::git_markers::untrack(&mur_dir)
+                        && !quiet
+                    {
+                        eprintln!("  ⚠ could not remove sync markers from git: {e:#}");
+                    }
                     let commit_result =
                         run_git_in(&mur_dir, &["commit", "-m", "mur: auto-sync patterns"]);
                     // Commit may fail if nothing changed — that's fine
