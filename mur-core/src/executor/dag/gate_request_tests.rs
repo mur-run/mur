@@ -77,3 +77,37 @@ async fn an_approved_step_without_a_command_is_not_refused_as_drift() {
         assert_eq!(out.exit_code, 0, "{intent:?}: {:?}", out.output_text);
     }
 }
+
+/// A step with no command and no intent is approved by its description, so an
+/// approval must not outlive a rewording. Beside a command it is only a note.
+#[tokio::test]
+async fn a_description_is_pinned_only_when_it_is_what_is_approved() {
+    for (command, intent, pinned) in [
+        (None, None, true),
+        (None, Some(" "), true),
+        (None, Some("tidy the changelog"), false),
+        (Some("true"), None, false),
+    ] {
+        let mut pins = Vec::new();
+        for description in ["Release 1.0", "Release 2.0"] {
+            let mut proc = gated(command, intent);
+            proc.steps[0].description = description.into();
+            let opts = DagExecOptions {
+                hitl_unanswered: Some(Unanswered::Defer),
+                ..Default::default()
+            };
+            let (_, asked) = run(&proc, opts).await;
+            assert_eq!(asked.len(), 1);
+            let r = &asked[0];
+            // Each run has its own channel; pin both under one to compare them.
+            pins.push(crate::hitl::pin::action_hash(
+                &r.tool_name,
+                &r.tool_input,
+                "c",
+                "s0",
+                "mur",
+            ));
+        }
+        assert_eq!(pins[0] != pins[1], pinned, "{command:?} {intent:?}");
+    }
+}

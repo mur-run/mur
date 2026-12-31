@@ -190,9 +190,16 @@ pub(super) async fn execute_step(
     } else {
         STEP_INTENT_TOOL
     };
+    // A step with neither only has its description, so that is what a person
+    // approves. The pin skips `description`; as the intent it is pinned.
+    let intent = match step.intent.as_deref() {
+        Some(i) if !i.trim().is_empty() => Some(i),
+        given if command.is_some() => given,
+        _ => Some(step.description.as_str()),
+    };
     let input = serde_json::json!({
         "command": command,
-        "intent": step.intent,
+        "intent": intent,
         "description": step.description,
     });
     let asked = Asked::new(tool, &input, &step.description);
