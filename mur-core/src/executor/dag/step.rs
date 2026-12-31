@@ -162,7 +162,7 @@ pub(super) async fn execute_step(
         eprintln!("  Step {shown_sid}: already completed (resume) — skipping");
         // #2954: hand the recorded output on, or dependents run blind.
         if let Some(warning) = warning {
-            eprintln!("  warning: {warning}");
+            eprintln!("  warning: {}", inline(&warning));
         }
         let generation = latest.map_or(0, recorded_rerun);
         set_attempt(&current, StepAttempt::new(generation, 0, true));
