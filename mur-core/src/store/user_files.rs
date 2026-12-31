@@ -40,8 +40,11 @@ pub fn lock(path: &Path, on_wait: impl FnOnce()) -> Result<std::fs::File> {
 /// Returns whether the file was written.
 ///
 /// What someone else saves in the meantime is not replaced: `edit` runs again,
-/// on that version. Two callers must not do this to the same file at once, so
-/// they hold a [`lock`]. Without it, each could put back what the other replaced.
+/// on that version. One case is not covered: a program that opens the file just
+/// before it is replaced, and writes just after, writes to the old one.
+///
+/// Two callers must not do this to the same file at once, so they hold a
+/// [`lock`]. Without it, each could put back what the other replaced.
 pub fn edit_text(
     path: &Path,
     mut edit: impl FnMut(Option<&str>) -> Result<Option<String>>,
@@ -220,16 +223,18 @@ fn rename_unless_changed(tmp: TempPath, path: &Path, seen: &[u8]) -> Result<bool
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(swap_error)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn swap_error(e: rustix::io::Errno) -> io::Error {
     use rustix::io::Errno;
     // A Linux filesystem that does not know the flag says `INVAL`.
     let unsupported = [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
-    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(|e| {
-        if unsupported.contains(&e) {
-            io::Error::new(io::ErrorKind::Unsupported, e)
-        } else {
-            e.into()
-        }
-    })
+    if unsupported.contains(&e) {
+        return io::Error::new(io::ErrorKind::Unsupported, e);
+    }
+    e.into()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -352,6 +357,18 @@ mod tests {
             (dir.text(), dir.names()),
             ("new".into(), vec!["rules".into()])
         );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn only_some_errors_mean_that_a_swap_is_missing() {
+        use rustix::io::Errno;
+        for e in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP] {
+            assert_eq!(swap_error(e).kind(), io::ErrorKind::Unsupported, "{e}");
+        }
+        for e in [Errno::ACCESS, Errno::PERM, Errno::NOENT, Errno::IO] {
+            assert_ne!(swap_error(e).kind(), io::ErrorKind::Unsupported, "{e}");
+        }
     }
 
     /// Somebody saves before each swap. MUR stops, and the last save is kept.
