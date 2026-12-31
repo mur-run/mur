@@ -31,6 +31,11 @@ pub enum Prefer {
     Server,
 }
 
+/// Whether the user can settle what was left for `reason` by choosing a version.
+pub(super) fn is_clash(reason: &str) -> bool {
+    [TWO_VERSIONS, LOGIN_LOST].contains(&reason)
+}
+
 /// Tell the user which of the `pulled` entities replaced an edit, and which were
 /// not applied and why.
 pub(super) fn print_report(
@@ -39,7 +44,6 @@ pub(super) fn print_report(
     report: &ApplyReport,
     prefer: Prefer,
 ) {
-    let is_clash = |reason: &str| [TWO_VERSIONS, LOGIN_LOST].contains(&reason);
     let label = |id: &str| {
         let entity = pulled.iter().find(|e| e.logical_id == id);
         label(etype, id, entity.and_then(|e| e.payload.as_deref()))
@@ -137,6 +141,26 @@ pub(super) struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
+    /// What both sides last agreed on. Empty after `forget_refused`.
+    fn base(&self, e: &FleetEntity) -> Option<&str> {
+        let base = self.manifest.get(&e.logical_id);
+        let base = base.map(|m| m.content_hash.as_str());
+        base.filter(|hash| !hash.is_empty())
+    }
+
+    /// For an agent that is called `there` on the server and `here` on this
+    /// device. Writing it would make a second agent with the same id, and each
+    /// sync would then upload the other one.
+    pub(super) fn decide_renamed(&self, e: &FleetEntity, here: &str, there: &str) -> Decision {
+        if self.base(e) == Some(e.content_hash.as_str()) {
+            return Decision::Keep;
+        }
+        Decision::Leave(format!(
+            "it is called `{here}` on this device. Run `mur agent rename {here} {there}`, then \
+             sync again"
+        ))
+    }
+
     /// `loses_login` says that applying `e` would remove a login from `local`
     /// which is not uploaded, so that no other device has it.
     pub(super) fn decide(
@@ -145,10 +169,7 @@ impl Resolver<'_> {
         local: &Local,
         loses_login: bool,
     ) -> Result<Decision> {
-        // What both sides last agreed on. Empty after `forget_refused`.
-        let base = self.manifest.get(&e.logical_id);
-        let base = base.map(|m| m.content_hash.as_str());
-        let base = base.filter(|hash| !hash.is_empty());
+        let base = self.base(e);
         let known = local.has(&e.content_hash) || base == Some(e.content_hash.as_str());
         // A deletion is new, whatever hash it comes with.
         if known && !e.deleted {

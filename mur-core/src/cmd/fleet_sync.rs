@@ -34,6 +34,10 @@ pub struct FleetManifestEntry {
     /// Until one does, pushing the local copy would overwrite it unseen.
     #[serde(default)]
     pub held: bool,
+    /// It is held because the pull could not apply it, not because the user has to
+    /// choose. An unedited one is then an old version, which nobody wants to keep.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 pub(crate) fn load_manifest(path: &Path) -> FleetManifest {
@@ -283,34 +287,36 @@ fn manifest_path(mur_dir: &Path, etype: FleetEntityType) -> PathBuf {
 
 /// The manifest, and the version up to which this device has pulled.
 ///
-/// A damaged manifest no longer says what is held, and a push would overwrite
-/// that unseen. So this device then starts over from version 0, where the server
-/// refuses a push until a pull has compared everything again. `force_local` skips
-/// that check, so it is an error until then.
+/// A lost or damaged manifest no longer says what is held, and a push would
+/// overwrite that unseen. So this device then starts over from version 0, where
+/// the server refuses a push until a pull has compared everything again.
+/// `force_local` skips that check, so it is an error until then.
 fn load_state(
     mur_dir: &Path,
     etype: FleetEntityType,
     force_local: bool,
 ) -> Result<(FleetManifest, i64)> {
     let path = manifest_path(mur_dir, etype);
+    let version = read_version(mur_dir, etype);
     let manifest = match read_if_exists(&path) {
-        // Builds before 2.116.2 did not write one on a pull.
-        Ok(None) => Some(FleetManifest::new()),
+        Ok(None) if version == 0 => Some(FleetManifest::new()),
         Ok(Some(text)) => serde_json::from_str(&text).ok(),
-        Err(_) => None,
+        // Builds before 2.116.2 did not write one on a pull either.
+        Ok(None) | Err(_) => None,
     };
     if let Some(manifest) = manifest {
-        return Ok((manifest, read_version(mur_dir, etype)));
+        return Ok((manifest, version));
     }
     if force_local {
         bail!(
-            "{} cannot be read, so nothing shows which versions on this device are old ones. \
-             Run `mur sync fleet` first, which lists what differs. --force-local works after that",
+            "{} is missing or damaged, so nothing shows which versions on this device are old \
+             ones. Run `mur sync fleet` first, which lists what differs. --force-local works \
+             after that",
             path.display()
         );
     }
     eprintln!(
-        "  ⚠ {} cannot be read, so everything is compared with the server again",
+        "  ⚠ {} is missing or damaged, so everything is compared with the server again",
         path.display()
     );
     std::fs::write(version_path(mur_dir, etype), "0")?;
@@ -383,9 +389,13 @@ fn retain_unapplied(ents: &mut Vec<FleetEntity>, manifest: &FleetManifest, store
 /// Hold the entities a pull skipped and release the ones it applied.
 fn update_held(manifest: &mut FleetManifest, ents: &[FleetEntity], skipped: &[(String, String)]) {
     for e in ents {
-        let held = skipped.iter().any(|(id, _)| *id == e.logical_id);
-        if held != manifest.get(&e.logical_id).is_some_and(|m| m.held) {
-            manifest.entry(e.logical_id.clone()).or_default().held = held;
+        let reason = skipped.iter().find(|(id, _)| *id == e.logical_id);
+        let failed = reason.is_some_and(|(_, reason)| !conflict::is_clash(reason));
+        let new = (reason.is_some(), failed);
+        let old = manifest.get(&e.logical_id).map(|m| (m.held, m.failed));
+        if new != old.unwrap_or_default() {
+            let entry = manifest.entry(e.logical_id.clone()).or_default();
+            (entry.held, entry.failed) = new;
         }
     }
 }
@@ -413,10 +423,28 @@ fn drop_held(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &
     });
 }
 
+/// Leave out what was not edited here and whose newer version could not be
+/// downloaded. --force-local is there to keep edits, not old versions.
+fn drop_outdated(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
+    changes.retain(|c| {
+        let body = c.payload.as_deref().unwrap_or_default();
+        let outdated = manifest.get(&c.logical_id).is_some_and(|m| {
+            m.failed && device_local::is_hash_of(&m.content_hash, &c.content_hash, body)
+        });
+        if outdated {
+            eprintln!(
+                "  ⚠ {}: not uploaded, it was not edited here and the server has a newer version",
+                conflict::label(etype, &c.logical_id, c.payload.as_deref())
+            );
+        }
+        !outdated
+    });
+}
+
 /// A sync holds a lock, so one that waits forever for the server would block all
-/// later ones.
+/// later ones. Long enough for a first upload on a slow line.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 
 fn http_client() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
@@ -464,7 +492,6 @@ pub async fn fleet_pull(
         (stored, since) = (0, 0);
         resp = fetch_since(base, token, etype, since).await?;
     }
-    let any_pulled = !resp.entities.is_empty();
     if etype == FleetEntityType::AgentProfile {
         device_local::use_shared_hashes(&mut resp.entities, &mut manifest);
         device_local::adopt_local_ids(mur_dir, &mut resp.entities, &mut manifest);
@@ -489,9 +516,7 @@ pub async fn fleet_pull(
     // Before the version: once that advances, only the hold brings these back.
     update_held(&mut manifest, &resp.entities, &report.skipped);
     conflict::record_pulled(&mut manifest, &resp.entities, &report.skipped);
-    if any_pulled || mp.exists() {
-        write_atomic(&mp, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-    }
+    write_atomic(&mp, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
     std::fs::write(version_path(mur_dir, etype), resp.version.to_string())?;
     Ok(report)
 }
@@ -533,7 +558,9 @@ pub async fn fleet_push(
         let (mut manifest, base_version) = load_state(mur_dir, etype, force_local)?;
         conflict::forget_refused(&mut manifest);
         let mut changes = build_changes(mur_dir, etype, &manifest)?;
-        if !force_local {
+        if force_local {
+            drop_outdated(etype, &mut changes, &manifest);
+        } else {
             drop_held(etype, &mut changes, &manifest);
         }
         // The server answers an empty push with a version it does not store.

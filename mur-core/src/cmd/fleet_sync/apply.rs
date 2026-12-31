@@ -88,7 +88,11 @@ fn apply_profile(
     resolver: &Resolver,
     report: &mut ApplyReport,
 ) -> Result<Decision> {
-    let dir = resolver.mur_dir.join("agents").join(profile_slug(body));
+    let name = profile_slug(body);
+    if let Some(here) = device_local::other_name(resolver.mur_dir, &e.logical_id, &name) {
+        return Ok(resolver.decide_renamed(e, &here, &name));
+    }
+    let dir = resolver.mur_dir.join("agents").join(name);
     let path = dir.join("profile.yaml");
     let _lock = entitlements_pin::lock_for_profile(&path)?;
     let mut decision = Decision::Apply(None);
@@ -144,7 +148,9 @@ fn apply_models(ents: &[FleetEntity], resolver: &Resolver) -> Result<ApplyReport
         // A missing or empty file has no models. Any other that does not parse is
         // an error, or the pull would be saved over every local model.
         let mut reg = match text.filter(|text| !text.trim().is_empty()) {
-            Some(text) => serde_yaml_ng::from_str(text)?,
+            Some(text) => {
+                serde_yaml_ng::from_str(text).with_context(|| format!("read {}", path.display()))?
+            }
             None => ModelRegistry::default(),
         };
         for e in ents {

@@ -78,7 +78,8 @@ cut is named rather than silently dropped.
   the command says so and fails, so a script notices. `mur sync fleet
   --force-local` then keeps yours, and `mur sync fleet --force-remote` takes the
   server's and saves a copy of yours in `~/.mur/sync-conflicts/`. Both apply to
-  every conflict at once. The skills MUR installs itself are the exception: a
+  every conflict at once. If you rename an agent on one computer, the other asks
+  you to rename it there too. The skills MUR installs itself are the exception: a
   sync replaces them, so keep your own changes in a skill with another name.
 - **Watch together** — agents open videos in VLC, explain the current scene,
   analyze whole videos with timestamps, and (opt-in) comment on scene changes —

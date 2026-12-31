@@ -150,16 +150,36 @@ fn drop_absolute_grants(entitlements: &mut Value) {
     }
 }
 
+/// The name of the agent that has `id` on this device, unless that is `name`.
+/// It was renamed, here or on the device that uploaded it.
+pub(super) fn other_name(mur_dir: &Path, id: &str, name: &str) -> Option<String> {
+    let dirs = std::fs::read_dir(mur_dir.join("agents")).ok()?;
+    let has_id = |dir: &std::fs::DirEntry| {
+        let body = std::fs::read_to_string(dir.path().join("profile.yaml"));
+        body.is_ok_and(|body| profile_logical_id(&body).as_deref() == Some(id))
+    };
+    let names = dirs.flatten().filter(has_id).map(|dir| dir.file_name());
+    let names: Vec<_> = names.map(|n| n.to_string_lossy().into_owned()).collect();
+    if names.iter().any(|n| n == name) {
+        return None;
+    }
+    names.into_iter().next()
+}
+
 /// Give each pulled profile the id its agent has on this device, and keep only
 /// the newest one per agent.
 ///
 /// Devices that each created an agent of the same name upload it under
 /// different ids, but it is one agent to the user and one directory here.
+///
+/// If the replaced id belongs to an agent that was renamed here, the profile is
+/// also kept under that id. Uploading that agent would replace it on the server.
 pub(super) fn adopt_local_ids(
     mur_dir: &Path,
     pulled: &mut Vec<FleetEntity>,
     manifest: &mut FleetManifest,
 ) {
+    let mut renamed = Vec::new();
     let mut newest: BTreeMap<String, i64> = BTreeMap::new();
     for e in pulled.iter_mut() {
         let Some(body) = &e.payload else { continue };
@@ -170,8 +190,14 @@ pub(super) fn adopt_local_ids(
             .and_then(|body| profile_logical_id(&body))
             && own != e.logical_id
         {
+            let known = if other_name(mur_dir, &e.logical_id, &name).is_some() {
+                renamed.push(e.clone());
+                manifest.get(&e.logical_id).cloned()
+            } else {
+                manifest.remove(&e.logical_id)
+            };
             // A hold has to follow the id, or nothing would ever release it.
-            if manifest.remove(&e.logical_id).is_some_and(|m| m.held) {
+            if known.is_some_and(|m| m.held) {
                 manifest.entry(own.clone()).or_default().held = true;
             }
             e.logical_id = own;
@@ -179,6 +205,7 @@ pub(super) fn adopt_local_ids(
         let version = newest.entry(name).or_insert(e.version);
         *version = e.version.max(*version);
     }
+    pulled.extend(renamed);
     pulled.retain(|e| {
         e.payload
             .as_deref()

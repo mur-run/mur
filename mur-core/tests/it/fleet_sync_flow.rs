@@ -140,6 +140,23 @@ impl Device {
         };
         std::fs::read_to_string(self.home().join(file)).unwrap()
     }
+    /// As `mur agent rename` does it: the id stays.
+    fn rename(&self, from: &str, to: &str) {
+        let agents = self.home().join("agents");
+        let path = agents.join(from).join("profile.yaml");
+        let body = std::fs::read_to_string(&path).unwrap();
+        let body = body.replace(&format!("name: {from}\n"), &format!("name: {to}\n"));
+        std::fs::write(path, body).unwrap();
+        std::fs::rename(agents.join(from), agents.join(to)).unwrap();
+    }
+    /// Leave only `left` of what this device recorded, or not even the file.
+    fn lose_manifest(&self, left: Option<&str>) {
+        let path = self.home().join(MANIFEST);
+        match left {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
     /// The ids of the agents that are in conflict.
     fn held(&self) -> Vec<String> {
         let text = std::fs::read_to_string(self.home().join(MANIFEST)).unwrap();
@@ -322,7 +339,8 @@ async fn a_second_conflict_is_an_error_and_records_nothing() {
 
     assert!(b.try_push(false).await.is_err());
 
-    assert!(!b.home().join(".fleet_manifest_agent_profile.json").exists());
+    let recorded = std::fs::read_to_string(b.home().join(MANIFEST)).unwrap();
+    assert_eq!(recorded, "{}");
     assert_eq!(b.read("x"), profile("x", "from b"));
 }
 
