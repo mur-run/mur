@@ -44,7 +44,8 @@ pub enum FleetAction {
         #[arg(long = "loop")]
         loop_flag: bool,
         /// This run's goal in place of fleet.yaml's standing one (loop mode
-        /// only). fleet.yaml is left untouched.
+        /// only). fleet.yaml is left untouched. With `done_when: queue-empty`
+        /// it runs once, after the queued jobs.
         #[arg(long, value_name = "TEXT", requires = "loop_flag")]
         goal: Option<String>,
         /// Ignored since 2.79 (kept for old scripts); bounds are `mur fleet limits`

@@ -22,7 +22,8 @@ pub enum DonePolicy<'a> {
     /// criterion, or any legacy free-text one.
     Router,
     /// Stop as soon as an iteration finds no queued job. Deterministic and
-    /// needs no cooperation from any agent.
+    /// needs no cooperation from any agent. A run given its own goal does that
+    /// once first, after the queued jobs.
     QueueEmpty,
     /// Converge when an agent emits this text as a whole line.
     Marker(&'a str),

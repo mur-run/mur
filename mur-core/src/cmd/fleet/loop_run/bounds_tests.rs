@@ -212,6 +212,8 @@ async fn the_loop_records_itself_under_the_callers_run_id() {
 /// progress record carries it, and the fleet's standing goal is unchanged
 /// on disk. `mur deep-research "<q>"` rewrote fleet.yaml here, which an
 /// agent-triggered run cannot do (its sandbox leaves `fleets/` read-only).
+/// `pm` is not running, so the goal is sent and fails; an empty queue must not
+/// report it done.
 #[tokio::test]
 async fn a_goal_override_is_this_runs_goal_and_leaves_fleet_yaml_alone() {
     let tmp = tempfile::tempdir().unwrap();
@@ -249,7 +251,7 @@ async fn a_goal_override_is_this_runs_goal_and_leaves_fleet_yaml_alone() {
     )
     .await
     .unwrap();
-    assert_eq!(stop, LoopStop::QueueDrained);
+    assert_eq!(stop, LoopStop::IterationFailed);
     let (progress, _) = super::super::progress::load(home, "dev").expect("progress");
     assert_eq!(progress.question, "what changed in 2.91?");
     let after = std::fs::read(crate::cmd::fleet::store::fleet_path(home, "dev")).unwrap();

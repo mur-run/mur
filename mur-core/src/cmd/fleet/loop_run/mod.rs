@@ -352,6 +352,18 @@ pub(super) fn fleet_price_per_1k(mur_home: &Path) -> (f64, GuardRate) {
     (DEFAULT_PRICE_PER_1K, GuardRate::Default)
 }
 
+/// Is nothing queued for this fleet?
+///
+/// First, ahead of `next_queued` (whose reconcile could relabel the job from
+/// channel state) and whether or not anything is queued: finish any job a
+/// cancel touched whose outcome never reached its job file, from the recorded
+/// outcome, never from the request alone (PR #2823 review). An outcome that
+/// cannot be saved ends the run here: no claim past it.
+fn queue_is_empty(mur_home: &Path, fleet_name: &str) -> Result<bool> {
+    cancel_recovery::recover(mur_home, fleet_name)?;
+    Ok(super::jobs::next_queued(mur_home, fleet_name)?.is_none())
+}
+
 /// Resolve this iteration's goal: oldest queued job (marking it Running) beats
 /// the standing fleet goal. Returns `(goal_text, Some(job))` when a queued job
 /// is claimed, or `(standing_goal, None)` when the queue is empty.
@@ -360,13 +372,7 @@ fn iteration_goal(
     fleet_name: &str,
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
-    // First, ahead of `next_queued` (whose reconcile could relabel the job
-    // from channel state) and whether or not anything is queued: finish any
-    // job a cancel touched whose outcome never reached its job file, from
-    // the recorded outcome, never from the request alone (PR #2823 review).
-    // An outcome that cannot be saved ends the run here: no claim past it.
-    cancel_recovery::recover(mur_home, fleet_name)?;
-    if super::jobs::next_queued(mur_home, fleet_name)?.is_none() {
+    if queue_is_empty(mur_home, fleet_name)? {
         return Ok((standing_goal.to_string(), None));
     }
     // Before the claim: drop only requests whose job can no longer run.
@@ -690,6 +696,9 @@ mod report_sources_tests;
 mod settle_tests;
 #[cfg(test)]
 mod stop_tests;
+// Fake member on a unix socket; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod queue_goal_tests;
 // Fake member on a unix socket; the whole module is unix-only.
 #[cfg(all(test, unix))]
 mod step_refs_loop_tests;
