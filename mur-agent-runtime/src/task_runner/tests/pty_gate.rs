@@ -190,7 +190,7 @@ impl Gate {
                 self.why = why.as_str().unwrap_or_default().to_owned();
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 let tx = self.approvals.lock().await.remove(&id).unwrap();
-                let _ = tx.send(HitlDecision {
+                let sent = tx.send(HitlDecision {
                     release: None,
                     allow,
                     reason: None,
@@ -198,6 +198,7 @@ impl Gate {
                     awaiting_human: false,
                     refusal_code: None,
                 });
+                assert!(sent.is_ok(), "{cmd}: asked without waiting for the answer");
                 Some(n["params"]["risk"].as_str().unwrap_or("none").to_string())
             }
             done = &mut gate => {
@@ -479,7 +480,8 @@ async fn a_hook_refusal_does_not_hide_a_remembered_no() {
         assert!(!g.runs_unasked("rm -rf /srv/x").await);
         g.call(&ls, true).await;
         assert!(g.why.contains(says), "{}", g.why);
-        let limit = "Even then, MUR does not ask about that request for up to 7 days";
+        assert!(g.why.contains("for 7 days"), "{}", g.why);
+        let limit = "does not get past a safety rule or a failed check";
         assert!(g.why.contains(limit), "{}", g.why);
 
         g.forget_as_told();

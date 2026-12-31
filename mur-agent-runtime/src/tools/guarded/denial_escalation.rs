@@ -245,8 +245,9 @@ impl GuardedToolCall {
                     ),
                     // Forgetting the no does not get past the rule or the check.
                     RefusedBy::Rule | RefusedBy::FailedCheck => format!(
-                        " Even then, MUR does not ask about that request for up to {days} days \
-                         after your no to it, unless you run `{forget}`."
+                        " MUR also remembers your no to that request for {days} days and does \
+                         not ask about it in that time. Running `{forget}` removes that no, but \
+                         does not get past a safety rule or a failed check."
                     ),
                 }
             }
