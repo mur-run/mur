@@ -3,7 +3,8 @@
 
 use crate::llm::{LlmError, LlmResponse, StopReason, StreamDelta, ToolCallResult};
 
-/// The reply filled the context window before `max_tokens`. Cut off all the same.
+/// The wire `stop_reason` of a reply that filled the context window before it
+/// reached `max_tokens`.
 const CONTEXT_FULL: &str = "model_context_window_exceeded";
 
 /// The wire `stop_reason` of a reply the model declined to give.
@@ -203,7 +204,8 @@ pub(super) fn apply_sse_event(acc: &mut StreamAccum, v: &serde_json::Value) -> O
                 acc.diag.raw_stop_reason = Some(sr.to_string());
                 acc.stop_reason = match sr {
                     "tool_use" => StopReason::ToolUse,
-                    "max_tokens" | CONTEXT_FULL => StopReason::MaxTokens,
+                    "max_tokens" => StopReason::MaxTokens,
+                    CONTEXT_FULL => StopReason::ContextFull,
                     _ => StopReason::EndTurn,
                 };
             }
@@ -329,8 +331,7 @@ pub(super) fn finish_stream(
             error => Err(error),
         };
     }
-    if acc.text.is_empty() && acc.tool_calls.is_empty() && acc.stop_reason != StopReason::MaxTokens
-    {
+    if acc.text.is_empty() && acc.tool_calls.is_empty() && !acc.stop_reason.hit_limit() {
         // An interruption with nothing assembled is a timeout, not a malformed
         // response: `classify` makes `Timeout` RetryThenAdvance and
         // `InvalidResponse` Stop, and nothing reached the sink to duplicate.
@@ -423,7 +424,8 @@ pub(super) fn parse_response_body(
 
     let stop_reason = match v["stop_reason"].as_str() {
         Some("tool_use") => StopReason::ToolUse,
-        Some("max_tokens" | CONTEXT_FULL) => StopReason::MaxTokens,
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some(CONTEXT_FULL) => StopReason::ContextFull,
         _ => StopReason::EndTurn,
     };
 

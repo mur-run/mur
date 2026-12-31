@@ -253,7 +253,7 @@ Providers rename and retire model ids constantly. The registry key is the stable
 2. The model's maximum in the cached models.dev catalog, up to 128,000.
 3. 32,768 for a model the catalog does not list, raised to 128,000 once a reply hits it.
 
-Steps 2 and 3 apply to Claude and DeepSeek. Other providers are sent no ceiling unless you set `max_tokens:`, so their own default applies. If a provider refuses a value, MUR uses the maximum it names. `mur model show <key>` prints the ceiling and where it comes from.
+Step 2 applies to Claude and DeepSeek, step 3 only to the Anthropic API, which requires a value. Everything else, such as a DeepSeek model the catalog does not list, is sent no ceiling unless you set `max_tokens:`, so the provider's own default applies. If a provider refuses a value, MUR uses the maximum it names. `mur model show <key>` prints the ceiling and where it comes from.
 
 Set it yourself to limit what one response can cost, or to go past 128,000 on a model that allows it:
 

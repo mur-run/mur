@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 const CATALOG_JSON: &str = r#"{
   "anthropic": {"models": {
     "big": {"limit": {"context": 1000000, "output": 128000}},
-    "small": {"limit": {"context": 200000, "output": 64000}}
+    "small": {"limit": {"context": 200000, "output": 64000}},
+    "tiny": {"limit": {"context": 200000, "output": 8192}}
   }},
   "openai": {"models": {"gpt": {"limit": {"context": 1050000, "output": 128000}}}},
   "deepseek": {"models": {"ds": {"limit": {"context": 1048576, "output": 393216}}}}
@@ -81,6 +82,12 @@ fn an_unlisted_model_starts_low_and_is_raised() {
         ..raise
     };
     assert_eq!(tokens(&unlisted, named), Some(64_000));
+    // DeepSeek takes a request without a value, so there is nothing to guess.
+    let deepseek = ModelEntry {
+        vendor: Some("deepseek".into()),
+        ..entry("openai", "unlisted")
+    };
+    assert_eq!(tokens(&deepseek, Learned::default()), None);
 }
 
 #[test]
@@ -143,9 +150,26 @@ impl LlmClient for Script {
     }
 }
 
+fn home_with_catalog() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let path = mur_model_catalog::cache_path(home.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, CATALOG_JSON).unwrap();
+    home
+}
+
+/// `model` at an address only `test` uses. What a model teaches is kept for
+/// the whole process, per address.
+fn entry_for(test: &str, provider: &str, model: &str) -> ModelEntry {
+    ModelEntry {
+        base_url: Some(format!("http://{test}.invalid")),
+        ..entry(provider, model)
+    }
+}
+
 /// Send `requests` through the wrapper; return what the provider saw and
-/// whether the last call succeeded. `entry.model` must be unique per test:
-/// what a model teaches is kept for the whole process.
+/// whether the last call succeeded. `entry` must be unique per test, see
+/// [`entry_for`].
 async fn run(
     entry: ModelEntry,
     replies: Vec<Result<StopReason, &'static str>>,
@@ -155,7 +179,7 @@ async fn run(
         seen: Default::default(),
         replies: Mutex::new(replies.into()),
     });
-    let home = tempfile::tempdir().unwrap();
+    let home = home_with_catalog();
     let client = with_output_ceiling(script.clone(), &entry, home.path());
     let mut ok = true;
     for max_tokens in requests {
@@ -206,4 +230,114 @@ async fn an_unrelated_refusal_is_not_retried() {
     let (seen, ok) = run(e, vec![Err("image too large")], &[None]).await;
     assert_eq!(seen, [Some(GUESSED_CEILING)]);
     assert!(!ok);
+}
+
+const UNEXPLAINED: &str = r#"{"error":{"message":"max_tokens is not accepted"}}"#;
+
+/// As Anthropic sends it: prompt and ceiling together exceed the window.
+const OVER_WINDOW: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 150000 + 64000 > 200000, decrease input length or `max_tokens` and try again"}}"#;
+
+/// The same or a larger ceiling would only be refused again.
+#[tokio::test]
+async fn a_retry_asks_for_less_or_not_at_all() {
+    let deepseek = ModelEntry {
+        vendor: Some("deepseek".into()),
+        ..entry_for("less", "openai", "ds")
+    };
+    let guess = Some(GUESSED_CEILING);
+    for (entry, seen_by_provider) in [
+        // Nothing smaller to try: one request per call, and no change.
+        (entry_for("less", "claude", "tiny"), vec![Some(8_192); 2]),
+        (entry_for("less", "claude", "unlisted"), vec![guess; 2]),
+        // Something smaller: tried at once, and kept.
+        (
+            entry_for("less", "claude", "small"),
+            vec![Some(64_000), guess, guess],
+        ),
+        (deepseek, vec![Some(AUTO_CEILING), None, None]),
+    ] {
+        let model = entry.model.clone();
+        let (seen, _) = run(entry, vec![Err(UNEXPLAINED)], &[None, None]).await;
+        assert_eq!(seen, seen_by_provider, "{model}");
+    }
+}
+
+/// Only this prompt was too long, so the next request asks for the full
+/// ceiling again.
+#[tokio::test]
+async fn a_long_prompt_lowers_the_ceiling_once() {
+    let e = entry_for("long-prompt", "claude", "small");
+    let (seen, ok) = run(e, vec![Err(OVER_WINDOW)], &[None, None]).await;
+    assert_eq!(seen, [Some(64_000), Some(GUESSED_CEILING), Some(64_000)]);
+    assert!(ok);
+}
+
+/// Refuses every ceiling above the guess, two requests at a time.
+struct RefusesPairs(tokio::sync::Barrier);
+
+#[async_trait]
+impl LlmClient for RefusesPairs {
+    async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        if req.max_tokens > Some(GUESSED_CEILING) {
+            self.0.wait().await;
+            return Err(LlmError::Rejected(400, UNEXPLAINED.into()));
+        }
+        crate::llm::stub::StubLlm::with_default_scenarios()
+            .generate(req)
+            .await
+    }
+
+    fn model_name(&self) -> &str {
+        "refuses-pairs"
+    }
+}
+
+/// The first call to learn from a refusal must not leave the other without
+/// its retry.
+#[tokio::test]
+async fn calls_refused_together_are_both_retried() {
+    let e = entry_for("together", "claude", "small");
+    let home = home_with_catalog();
+    let refuses = Arc::new(RefusesPairs(tokio::sync::Barrier::new(2)));
+    let client = with_output_ceiling(refuses, &e, home.path());
+    let (a, b) = tokio::join!(
+        client.generate(LlmRequest::default()),
+        client.generate(LlmRequest::default())
+    );
+    assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+}
+
+/// Through the real client. A larger ceiling cannot help when it was the
+/// window that ran out.
+#[tokio::test]
+async fn a_full_context_window_does_not_raise_the_guess() {
+    let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+    let server = httpmock::MockServer::start_async().await;
+    let asked_for_the_guess = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/v1/messages")
+                .json_body_partial(format!(r#"{{"max_tokens": {GUESSED_CEILING}}}"#));
+            then.status(200).json_body(serde_json::json!({
+                "content": [{"type": "text", "text": "half"}],
+                "stop_reason": "model_context_window_exceeded",
+                "usage": {"input_tokens": 190_000, "output_tokens": 2_000}
+            }));
+        })
+        .await;
+    let e = ModelEntry {
+        base_url: Some(server.base_url()),
+        ..entry("claude", "fills-the-window")
+    };
+    let inner = crate::llm::anthropic::AnthropicClient::new(
+        server.base_url(),
+        "test-key".into(),
+        e.model.clone(),
+    );
+    let home = home_with_catalog();
+    let client = with_output_ceiling(Arc::new(inner), &e, home.path());
+    for _ in 0..2 {
+        let _ = client.generate(LlmRequest::default()).await;
+    }
+    asked_for_the_guess.assert_hits_async(2).await;
 }
