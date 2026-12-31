@@ -512,6 +512,10 @@ mod tests {
         assert_eq!(c.memory.capture, super::CaptureMode::AutoAnnounce);
         let c: super::Config = serde_yaml_ng::from_str("memory:\n  capture: off\n").unwrap();
         assert_eq!(c.memory.capture, super::CaptureMode::Off);
+        // A file saved before `summary_chars` existed spells out the others.
+        let c: super::Config =
+            serde_yaml_ng::from_str("memory:\n  max_in_prompt: 20\n  max_chars: 1500\n").unwrap();
+        assert_eq!(c.memory, super::MemoryConfig::default());
     }
 
     use super::*;
