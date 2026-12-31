@@ -202,7 +202,8 @@ without a request, and a local `rustc` does not go through sccache.
 bash tool avoids the stall for commands that name `cargo` or `sccache`, because
 it keeps the server up while they run. For a script or `make` that calls
 `cargo` inside, and outside an agent, start the server with a timeout longer
-than the build:
+than the build. In an agent, run both lines as one command. Do not stop the
+server in the same command as a build: the next check can be 3 minutes away.
 
 ```bash
 sccache --stop-server   # an error here means none was running

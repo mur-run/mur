@@ -26,14 +26,15 @@ use std::time::Duration;
 /// Words that mark a command as one that may compile through sccache.
 const BUILD_COMMAND_WORDS: &[&str] = &["cargo", "sccache"];
 
-/// Upper bound on one `sccache` call.
+/// Upper bound on starting a server. The command waits for it: one that runs
+/// before the server is up could start its own from inside `make`.
 #[cfg(unix)]
-const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const START_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long the command waits for the first check. A server that hangs must
-/// not delay it more; the check goes on in the background.
+/// Upper bound on a request to a running server. Shorter, because a server
+/// that hangs would otherwise only delay the command.
 #[cfg(unix)]
-const FIRST_CHECK_WAIT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Longest time between two requests to the server. sccache's default idle
 /// timeout is 600 s, so a lost request does not end the server.
@@ -118,8 +119,9 @@ pub async fn hold_for(command: &str, env: &[(String, String)]) -> Option<ServerH
     let socket = socket_from_env(env)?.to_owned();
     let (checked, first_check) = tokio::sync::oneshot::channel();
     let hold = ServerHold(tokio::spawn(keep_up(socket, env.to_vec(), checked)));
-    // An error means there is no sccache to wait for.
-    let _ = tokio::time::timeout(FIRST_CHECK_WAIT, first_check).await;
+    // Bounded by the timeouts of the calls. An error means there is no
+    // sccache to wait for.
+    let _ = first_check.await;
     Some(hold)
 }
 
@@ -175,12 +177,12 @@ async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
     let is_up = || std::os::unix::net::UnixStream::connect(socket).is_ok();
     let mut check = Check::Failed;
     if is_up() {
-        check = call_sccache("--show-stats", socket, env).await;
+        check = call_sccache("--show-stats", REQUEST_TIMEOUT, socket, env).await;
     }
     // Also after the request: a server that exits at that moment is not
     // started again by `--show-stats`, which still exits 0.
     if check != Check::NoSccache && !is_up() {
-        check = call_sccache("--start-server", socket, env).await;
+        check = call_sccache("--start-server", START_TIMEOUT, socket, env).await;
     }
     if check == Check::Up && !is_up() {
         return Check::Failed;
@@ -190,7 +192,7 @@ async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
 
 /// One `sccache` call; [`Check::Up`] when it succeeded.
 #[cfg(unix)]
-async fn call_sccache(arg: &str, socket: &str, env: &[(String, String)]) -> Check {
+async fn call_sccache(arg: &str, limit: Duration, socket: &str, env: &[(String, String)]) -> Check {
     let call = tokio::process::Command::new("sccache")
         .arg(arg)
         .env_clear()
@@ -200,7 +202,7 @@ async fn call_sccache(arg: &str, socket: &str, env: &[(String, String)]) -> Chec
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .output();
-    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+    match tokio::time::timeout(limit, call).await {
         Ok(Ok(out)) if out.status.success() => return Check::Up,
         Ok(Ok(out)) => tracing::warn!(
             socket,

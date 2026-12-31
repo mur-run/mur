@@ -39,7 +39,6 @@ async fn a_bash_child_gets_the_cache_defaults_from_the_scratch_dir() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_build_command_runs_with_one_server_up_all_the_time() {
-    use std::os::unix::fs::MetadataExt;
     let path = super::bash_env::child_path(None);
     if !std::env::split_paths(&path).any(|d| d.join("sccache").is_file()) {
         eprintln!("sccache not on PATH; skipping");
@@ -59,22 +58,27 @@ async fn a_build_command_runs_with_one_server_up_all_the_time() {
     let tool = BashTool::new(base.clone(), crate::tools::fs_policy::SessionCwd::new(base))
         .with_scratch_dir(Some(d.path().to_path_buf()))
         .with_secrets(vault);
-    // `: cargo` counts as a build but compiles nothing. `ls -i` runs first, so
-    // it fails unless the server was up before the command.
+    // `: cargo` counts as a build but compiles nothing. The mark is made only
+    // if the server was up before the command, and a server that replaced it
+    // later has a socket newer than the mark.
+    let mark = d.path().join("mark");
+    let command = format!(
+        ": cargo; [ -S \"$SCCACHE_SERVER_UDS\" ] && touch '{}'; sleep 8",
+        mark.display()
+    );
     let out = tool
-        .execute(serde_json::json!({
-            "command": ": cargo; ls -i \"$SCCACHE_SERVER_UDS\"; sleep 8"
-        }))
+        .execute(serde_json::json!({ "command": command }))
         .await
         .unwrap();
     let up = std::os::unix::net::UnixStream::connect(&socket).is_ok();
-    let inode = std::fs::metadata(&socket).map(|m| m.ino());
+    let made_at = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified());
+    let (socket_at, mark_at) = (made_at(&socket), made_at(&mark));
     let _ = std::process::Command::new("sccache")
         .arg("--stop-server")
         .env("PATH", &path)
         .env("SCCACHE_SERVER_UDS", &socket)
         .output();
     assert!(up, "the server exited during the command: {}", out.text);
-    let at_start = out.text.split_whitespace().next().unwrap_or_default();
-    assert_eq!(at_start, inode.unwrap().to_string(), "{}", out.text);
+    let mark_at = mark_at.expect("no server before the command");
+    assert!(socket_at.unwrap() <= mark_at, "the server was replaced");
 }

@@ -81,9 +81,12 @@ impl RealSccache {
     }
 
     /// Changes when another server takes over: each one makes its own socket.
-    fn server_id(&self) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(self.socket()).unwrap().ino()
+    /// Not the inode, which Linux can use again.
+    fn socket_made_at(&self) -> std::time::SystemTime {
+        std::fs::metadata(self.socket())
+            .unwrap()
+            .modified()
+            .unwrap()
     }
 }
 
@@ -140,10 +143,14 @@ async fn a_held_server_outlives_its_idle_timeout() {
         return;
     };
     let hold = hold_for("cargo build", &s.env).await;
-    let first = s.server_id();
+    let first = s.socket_made_at();
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(s.is_up(), "the server exited during the build");
-    assert_eq!(s.server_id(), first, "the server was replaced mid-build");
+    assert_eq!(
+        s.socket_made_at(),
+        first,
+        "the server was replaced mid-build"
+    );
     drop(hold);
     let dropped = std::time::Instant::now();
     while s.is_up() && dropped.elapsed() < Duration::from_secs(30) {
@@ -190,10 +197,46 @@ async fn a_server_that_exits_during_the_check_is_replaced() {
     // Takes the connect that finds it, then exits.
     let exits = std::thread::spawn(move || drop(old.accept()));
     let _hold = hold_for("cargo build", &s.env).await;
+    // At once: a later retry would be too late for the command.
+    assert!(s.is_up(), "no server after the old one exited");
     exits.join().unwrap();
+}
+
+/// The command must not run before a server that starts slowly is up, or its
+/// compiles could start one from inside `make`.
+#[tokio::test]
+async fn the_command_waits_for_a_slow_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mut s) = RealSccache::new(&[]) else {
+        return;
+    };
+    let path = last_value(&s.env, "PATH").unwrap().to_owned();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("sccache"))
+        .find(|p| p.is_file())
+        .unwrap();
+    // Next to the test binary: an agent's sandbox may refuse to run a script
+    // from the temp dir.
+    let exe = std::env::current_exe().unwrap();
+    let bin = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let slow = bin.path().join("sccache");
+    let delay = (REQUEST_TIMEOUT + Duration::from_secs(1)).as_secs();
+    let script = format!(
+        "#!/usr/bin/env bash\n[ \"$1\" = --start-server ] && sleep {delay}\nexec '{}' \"$@\"\n",
+        real.display()
+    );
+    std::fs::write(&slow, script).unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    s.env.push((
+        "PATH".to_string(),
+        format!("{}:{path}", bin.path().display()),
+    ));
+    let t0 = std::time::Instant::now();
+    let _hold = hold_for("cargo build", &s.env).await;
+    assert!(s.is_up(), "the command ran before the server was up");
     assert!(
-        comes_up(&s.socket(), Duration::from_secs(20)).await,
-        "no server after the old one exited"
+        t0.elapsed() >= REQUEST_TIMEOUT,
+        "the slow start was not used"
     );
 }
 
@@ -208,7 +251,7 @@ async fn a_hung_server_delays_the_command_only_briefly() {
     let t0 = std::time::Instant::now();
     let hold = hold_for("grep -rn cargo docs", &s.env).await;
     assert!(hold.is_some());
-    assert!(t0.elapsed() < CALL_TIMEOUT, "waited {:?}", t0.elapsed());
+    assert!(t0.elapsed() < START_TIMEOUT, "waited {:?}", t0.elapsed());
 }
 
 #[test]
