@@ -12,6 +12,7 @@
 //! further, and a file the turn reverted to clean is still reported, so
 //! `promote` carries that reversal into the project.
 
+use crate::tree_path::{blocking_parent, files_below, is_real_dir};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -254,7 +255,7 @@ impl TurnTrack {
             if !now.contains_key(rel) {
                 // Clean in the track now. Changed by the turn unless it is
                 // byte-identical to what the base recorded.
-                let current = fingerprint_path(&self.path.join(rel))?;
+                let current = fingerprint_at(&self.path, rel)?;
                 if &current != base_hash {
                     out.push(rel.clone());
                 }
@@ -281,10 +282,18 @@ impl TurnTrack {
         // Before the first write: a copy that fails later has already removed
         // the project's file.
         for rel in &files {
-            check_copyable(&self.path.join(rel))?;
+            if blocking_parent(&self.path, rel).is_none() {
+                check_copyable(&self.path.join(rel))?;
+            }
         }
         let project_dirty = fingerprint_dirty(&self.project)?;
         let mut out = PromoteOutcome::default();
+        // Clean at create: changed iff it is dirty now.
+        let moved = |rel: &Path, now: &Option<String>| match self.base.get(rel) {
+            Some(base) => now != base,
+            None => project_dirty.contains_key(rel),
+        };
+        let turn_files: HashSet<PathBuf> = files.iter().cloned().collect();
         for rel in files {
             let src = self.path.join(&rel);
             let dst = self.project.join(&rel);
@@ -294,22 +303,45 @@ impl TurnTrack {
                 out.conflicts.push(rel);
                 continue;
             }
-            let project_now = fingerprint_path(&dst)?;
-            let project_moved = match self.base.get(&rel) {
-                Some(base) => &project_now != base,
-                // Clean at create: changed iff it is dirty now.
-                None => project_dirty.contains_key(&rel),
-            };
-            if project_moved {
-                if project_now == fingerprint_path(&src)? {
+            let wanted = fingerprint_at(&self.path, &rel)?;
+            // Never through a symlink: that can write or delete outside the
+            // project.
+            if blocking_parent(&self.project, &rel).is_some() {
+                if wanted.is_none() {
                     out.promoted.push(rel);
                 } else {
                     out.conflicts.push(rel);
                 }
                 continue;
             }
-            match std::fs::symlink_metadata(&src) {
-                Ok(_) => {
+            let project_now = fingerprint_at(&self.project, &rel)?;
+            if moved(&rel, &project_now) {
+                if project_now == wanted {
+                    out.promoted.push(rel);
+                } else {
+                    out.conflicts.push(rel);
+                }
+                continue;
+            }
+            // Replacing a directory removes all of it, so all of it has to be
+            // what the turn saw: not an ignored file, not a newer edit.
+            if is_real_dir(&dst) {
+                let mut keep = false;
+                for file in files_below(&self.project, &rel)? {
+                    if !turn_files.contains(&file)
+                        || moved(&file, &fingerprint_at(&self.project, &file)?)
+                    {
+                        keep = true;
+                        break;
+                    }
+                }
+                if keep {
+                    out.conflicts.push(rel);
+                    continue;
+                }
+            }
+            match wanted {
+                Some(_) => {
                     if let Some(parent) = dst.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -320,7 +352,7 @@ impl TurnTrack {
                     }
                     copy_entry(&src, &dst)?;
                 }
-                Err(_) => {
+                None => {
                     if std::fs::symlink_metadata(&dst).is_ok() {
                         remove_any(&dst)?;
                     }
@@ -657,10 +689,19 @@ fn fingerprint_dirty(root: &Path) -> Result<BaseState> {
         {
             continue;
         }
-        let hash = fingerprint_path(&root.join(&rel))?;
+        let hash = fingerprint_at(root, &rel)?;
         state.insert(rel, hash);
     }
     Ok(state)
+}
+
+/// [`fingerprint_path`] of `rel` in the tree at `root`; `None` below a parent
+/// that is not a directory.
+fn fingerprint_at(root: &Path, rel: &Path) -> Result<Option<String>> {
+    if blocking_parent(root, rel).is_some() {
+        return Ok(None);
+    }
+    fingerprint_path(&root.join(rel))
 }
 
 /// SHA-256 of a file's bytes (or a symlink's target); `None` when absent.
