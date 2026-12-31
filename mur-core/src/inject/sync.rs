@@ -185,20 +185,22 @@ fn find_block(text: &str) -> Option<(Range<usize>, bool)> {
 
 /// `text` without the list that an older build wrote. Nothing marks where that
 /// list ends, so a section only goes if it is exactly what one of the `known`
-/// skills says. Anything else may be the user's.
+/// skills says, and nothing is written directly below it. Anything else may be
+/// the user's.
 fn without_old_list(text: &str, known: &[InjectedItem]) -> String {
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    if !OLD_FILE_HEADERS.contains(&first) {
+    if !OLD_FILE_HEADERS.contains(&first.trim_end_matches('\r')) {
         return text.to_string();
     }
+    let newline = newline_of(text);
     let mut rest = rest.to_string();
     for item in known {
         let section = format!("## {}\n{}", item.description, item.content_text);
-        let section = section.trim_end();
-        let found = rest.match_indices(section).map(|(at, _)| at).find(|at| {
+        let section = section.trim_end().replace("\r\n", "\n");
+        let section = section.replace('\n', newline);
+        let found = rest.match_indices(&section).map(|(at, _)| at).find(|at| {
             let (before, after) = (&rest[..*at], &rest[at + section.len()..]);
-            matches!(before.chars().last(), None | Some('\n'))
-                && matches!(after.chars().next(), None | Some('\n'))
+            matches!(before.chars().last(), None | Some('\n')) && section_ends_before(after)
         });
         if let Some(at) = found {
             rest.replace_range(at..at + section.len(), "");
@@ -207,12 +209,27 @@ fn without_old_list(text: &str, known: &[InjectedItem]) -> String {
     if rest.trim().is_empty() {
         return String::new();
     }
-    rest.trim_start_matches('\n').to_string()
+    rest.trim_start_matches(['\r', '\n']).to_string()
+}
+
+/// Whether a section of the old list is over where `after` starts. A line right
+/// below it, or a smaller heading, continues it, so somebody added that.
+fn section_ends_before(after: &str) -> bool {
+    let mut lines = after.split('\n');
+    let same_line = lines.next().unwrap_or_default();
+    let below = lines.next().unwrap_or_default();
+    matches!(same_line, "" | "\r")
+        && (below.trim().is_empty() || below.starts_with("# ") || below.starts_with("## "))
+}
+
+/// The line ending that `text` uses.
+fn newline_of(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
 /// `text` with `block` in it, and whether that only replaces what MUR wrote.
 fn with_block(text: &str, block: &str, known: &[InjectedItem]) -> (String, bool) {
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = newline_of(text);
     let block = block.replace('\n', newline);
     if let Some((at, unedited)) = find_block(text) {
         let (before, after) = (&text[..at.start], &text[at.end..]);
@@ -551,6 +568,13 @@ mod tests {
                 assert_eq!(text, format!("{own}{gap}{}", block("New")));
             }
         }
+        // The same list as git leaves it on Windows.
+        let list = format!("{}\n\n## Old\nDo the thing\n\n", OLD_FILE_HEADERS[0]);
+        let own = "## Mine\r\nNever deploy on a Friday.\r\n";
+        let rules = Rules::with(&(list.replace('\n', "\r\n") + own));
+        rules.sync("New");
+        let new = block("New").replace('\n', "\r\n");
+        assert_eq!(rules.text(), format!("{own}\r\n{new}"));
         // The user's own text that only begins the same way.
         let own = format!(
             "{} - my notes\n\n## Old\nDo the thing\n",
@@ -559,6 +583,22 @@ mod tests {
         let rules = Rules::with(&own);
         rules.sync("New");
         assert!(rules.text().starts_with(&own), "{}", rules.text());
+    }
+
+    /// Without the section above it, such a line would lose its meaning.
+    #[test]
+    fn a_listed_skill_with_a_line_added_below_it_stays() {
+        for newline in ["\n", "\r\n"] {
+            for added in ["But never on a Friday.\n", "### Except\nOn a Friday.\n"] {
+                let own = format!("## Old\nDo the thing\n{added}").replace('\n', newline);
+                let list = format!("{}\n\n## Older\nDo the thing\n\n", OLD_FILE_HEADERS[0]);
+                let rules = Rules::with(&(list.replace('\n', newline) + &own));
+                rules.sync("New");
+                let text = rules.text();
+                assert!(text.starts_with(&own), "{text:?}");
+                assert!(!text.contains("## Older"), "{text:?}");
+            }
+        }
     }
 
     /// The text after a start marker without its end is the user's.

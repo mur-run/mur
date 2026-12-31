@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 
-/// How often [`edit_text`] tries before it leaves a file alone that keeps changing.
+/// How often MUR tries before it gives up on a file that keeps changing.
 const MAX_ATTEMPTS: usize = 5;
 
 /// Digits of the content hash in the name of a copy.
@@ -126,10 +126,26 @@ fn replace_unless_changed(path: &Path, seen: Option<&[u8]>, new: &[u8]) -> Resul
             Err(e) => Err(e.error).with_context(|| format!("write {}", path.display())),
         };
     };
-    match exchange(&tmp, path) {
+    swap_unless_changed(tmp, path, seen, new, exchange)
+}
+
+/// Let `tmp`, which holds `new`, trade places with `path`, unless that is no
+/// longer what was read as `seen`. `swap` is [`exchange`], except in tests.
+fn swap_unless_changed(
+    tmp: TempPath,
+    path: &Path,
+    seen: &[u8],
+    new: &[u8],
+    swap: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<bool> {
+    match swap(&tmp, path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return rename_unless_changed(tmp, path, seen),
+        // Only here, because a rename can lose a save that a swap would not.
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            return rename_unless_changed(tmp, path, seen);
+        }
+        Err(e) => return Err(e).with_context(|| format!("replace {}", path.display())),
     }
     // `tmp` is now whatever was at `path`, which can be a save made after the
     // last look. In that case it goes back.
@@ -138,15 +154,16 @@ fn replace_unless_changed(path: &Path, seen: Option<&[u8]>, new: &[u8]) -> Resul
             return Ok(true);
         }
         let mut put = new.to_vec();
-        loop {
+        for _ in 0..MAX_ATTEMPTS {
             let newest = std::fs::read(&tmp)?;
-            exchange(&tmp, path)?;
+            swap(&tmp, path)?;
             if std::fs::read(&tmp)? == put {
                 return Ok(false);
             }
             // Saved once more between the two swaps.
             put = newest;
         }
+        Err(io::Error::other("it keeps changing"))
     })();
     kept.or_else(|e| {
         // It may be the only copy of that save, so it is not removed.
@@ -198,11 +215,21 @@ fn rename_unless_changed(tmp: TempPath, path: &Path, seen: &[u8]) -> Result<bool
         .with_context(|| format!("replace {}", path.display()))
 }
 
-/// Let two files trade places in one step.
+/// Let two files trade places in one step. The error is `Unsupported` where the
+/// system or the filesystem cannot do that.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+    use rustix::io::Errno;
+    // A Linux filesystem that does not know the flag says `INVAL`.
+    let unsupported = [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
+    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(|e| {
+        if unsupported.contains(&e) {
+            io::Error::new(io::ErrorKind::Unsupported, e)
+        } else {
+            e.into()
+        }
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -304,6 +331,47 @@ mod tests {
         drop(file);
         assert!(!edit_text(&dir.file(), |_| Ok(Some("same".into()))).unwrap());
         assert_eq!(fs::metadata(dir.file()).unwrap().modified().unwrap(), old);
+    }
+
+    #[test]
+    fn only_a_missing_swap_leads_to_a_rename() {
+        let dir = Dir::with("old");
+        let replace = |kind: io::ErrorKind| {
+            let tmp = write_beside(&dir.file(), None, b"new").unwrap();
+            swap_unless_changed(tmp, &dir.file(), b"old", b"new", |_, _| Err(kind.into()))
+        };
+        assert!(replace(io::ErrorKind::PermissionDenied).is_err());
+        assert_eq!(
+            (dir.text(), dir.names()),
+            ("old".into(), vec!["rules".into()])
+        );
+        assert!(!replace(io::ErrorKind::NotFound).unwrap());
+        assert_eq!(dir.text(), "old");
+        assert!(replace(io::ErrorKind::Unsupported).unwrap());
+        assert_eq!(
+            (dir.text(), dir.names()),
+            ("new".into(), vec!["rules".into()])
+        );
+    }
+
+    /// Somebody saves before each swap. MUR stops, and the last save is kept.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn putting_a_save_back_ends_and_keeps_the_last_one() {
+        let dir = Dir::with("old");
+        let tmp = write_beside(&dir.file(), None, b"new").unwrap();
+        let left = tmp.to_path_buf();
+        let saves = std::cell::Cell::new(0);
+        let result = swap_unless_changed(tmp, &dir.file(), b"old", b"new", |a, b| {
+            saves.set(saves.get() + 1);
+            fs::write(dir.file(), format!("save {}", saves.get())).unwrap();
+            exchange(a, b)
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&left.display().to_string()), "{error}");
+        assert_eq!(saves.get(), MAX_ATTEMPTS + 1);
+        let last = format!("save {}", saves.get());
+        assert_eq!(fs::read_to_string(left).unwrap(), last);
     }
 
     /// The way a file is replaced where two cannot trade places.
