@@ -15,7 +15,7 @@ pub(super) const DEFAULT_MIN_SYNTHESIS_CHARS: usize = 200;
 
 /// The threshold for `fleet`: its `loop.min_synthesis_chars`, else the default.
 /// `0` disables the check.
-pub(super) fn min_synthesis_chars(fleet: &mur_common::fleet::Fleet) -> usize {
+pub(crate) fn min_synthesis_chars(fleet: &mur_common::fleet::Fleet) -> usize {
     fleet
         .loop_cfg
         .as_ref()

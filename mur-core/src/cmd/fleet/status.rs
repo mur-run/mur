@@ -84,9 +84,12 @@ fn status_scoped(
 }
 
 /// `mur fleet status <name>` — the fleet's most recent run via the shared
-/// `job::print_status` renderer.
+/// `job::print_status` renderer. Also says when the fleet's schedule will not
+/// start it, because nothing else would: the daemon just skips it (#3312).
 pub fn cmd_fleet_status(mur_home: &Path, name: &str, out: &mut dyn std::io::Write) -> Result<()> {
     let fleet = super::store::load_fleet(mur_home, name)?;
+    let autorun_off =
+        super::done_policy::autorun_refusal(&fleet).map(|why| format!("autorun   off — {why}"));
     let pause_target = super::control::paused_run_id(mur_home, name);
     let targeted = pause_target
         .as_deref()
@@ -96,6 +99,9 @@ pub fn cmd_fleet_status(mur_home: &Path, name: &str, out: &mut dyn std::io::Writ
         None => find_latest_run_for_channel(mur_home, &fleet.channel_id)?,
     };
     let Some(status) = latest else {
+        if let Some(note) = &autorun_off {
+            let _ = writeln!(out, "{note}");
+        }
         anyhow::bail!(
             "no run recorded for fleet `{name}` (channel `{}`) — try `mur fleet run {name}`",
             fleet.channel_id
@@ -108,6 +114,9 @@ pub fn cmd_fleet_status(mur_home: &Path, name: &str, out: &mut dyn std::io::Writ
         super::control::is_stopped(mur_home, name),
         &status,
     ) {
+        let _ = writeln!(out, "{note}");
+    }
+    if let Some(note) = autorun_off {
         let _ = writeln!(out, "{note}");
     }
     Ok(())
@@ -495,6 +504,42 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         pid
+    }
+
+    /// #3312: a schedule the daemon will not start is said here, whether or
+    /// not the fleet has ever run. A fleet that may auto-run gets no line.
+    #[test]
+    fn fleet_status_says_why_a_schedule_will_not_start_the_fleet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mur_home = tmp.path();
+        let save = |done_when: &str| {
+            let mut fleet = sample_fleet("dev", "fleet-dev");
+            let mut lc = mur_common::fleet::FleetLoop::manual_default();
+            lc.trigger = "interval:30m".into();
+            lc.done_when = done_when.into();
+            fleet.loop_cfg = Some(lc);
+            super::super::store::save_fleet(mur_home, &fleet).unwrap();
+        };
+        let fix = "`mur fleet set-loop dev --done-when marker:DONE`";
+
+        save("");
+        let mut out = Vec::new();
+        assert!(cmd_fleet_status(mur_home, "dev", &mut out).is_err());
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("autorun   off") && text.contains(fix),
+            "{text}"
+        );
+
+        save_run(mur_home, "run-1", "fleet-dev", chrono::Utc::now());
+        let text = status_text(mur_home);
+        assert!(
+            text.contains("state     done\n") && text.contains(fix),
+            "{text}"
+        );
+
+        save("marker:DONE");
+        assert!(!status_text(mur_home).contains("autorun"));
     }
 
     #[test]

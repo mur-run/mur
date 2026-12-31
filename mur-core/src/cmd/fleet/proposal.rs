@@ -500,6 +500,9 @@ fn render_review(found: &Found, r: &Review, out: &mut dyn Write) -> std::io::Res
         )?;
     }
     if let Ok(new) = &r.proposed {
+        if let Some(warning) = super::done_policy::schedule_warning(new) {
+            writeln!(out, "\n{warning}")?;
+        }
         let mut lint = Vec::new();
         super::step_refs_warn::write_undeclared_step_refs(new, &mut lint);
         if !lint.is_empty() {
@@ -552,6 +555,10 @@ pub fn cmd_accept(mur_home: &Path, agent: &str, id: &str, allow_sensitive: bool)
         "accepted — fleet '{fleet}' updated; previous version kept at {}",
         kept.display()
     );
+    let new = r.proposed.as_ref().ok();
+    if let Some(warning) = new.and_then(super::done_policy::schedule_warning) {
+        println!("{}", terminal_safe(&warning));
+    }
     // The fleet is already replaced: failing to tidy up must not read as a
     // failed accept, or the user would retry something that happened.
     // Through the handle the proposal was read from: the agent may have
