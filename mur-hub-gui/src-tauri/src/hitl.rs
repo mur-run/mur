@@ -96,16 +96,23 @@ fn answers(reply: &Value) -> Vec<AnsweredView> {
 /// Activity panel — appends a signed HitlResponse to the channel, the same
 /// thing `mur channel approve` does on the CLI. Distinct from
 /// `agent_hitl_respond`, which answers an agent's in-chat tool gate.
+///
+/// Off the main thread: a sync command runs on it, and reading and signing a
+/// large channel log there freezes the window under the button just pressed.
 #[tauri::command]
-pub fn channel_hitl_respond(
+pub async fn channel_hitl_respond(
     channel_id: String,
     hitl_id: String,
     allow: bool,
     reason: Option<String>,
 ) -> Result<(), String> {
-    // `approve` takes `deny`, so invert.
-    mur_core::cmd::channel::approve_as(HUB_SURFACE, &channel_id, &hitl_id, !allow, reason)
-        .map_err(|e| format!("{e:#}"))
+    tokio::task::spawn_blocking(move || {
+        // `approve` takes `deny`, so invert.
+        mur_core::cmd::channel::approve_as(HUB_SURFACE, &channel_id, &hitl_id, !allow, reason)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("respond task panicked: {e}"))?
 }
 
 /// One unresolved HITL gate for the Home unified inbox.
@@ -152,10 +159,12 @@ pub fn pending_views() -> Vec<HitlRequestView> {
 }
 
 /// List every unresolved HITL gate across all channels, for the Home unified
-/// inbox.
+/// inbox. Off the main thread: it reads every channel log, and Home polls it.
 #[tauri::command]
-pub fn hitl_pending_list() -> Result<Vec<HitlRequestView>, String> {
-    Ok(pending_views())
+pub async fn hitl_pending_list() -> Result<Vec<HitlRequestView>, String> {
+    tokio::task::spawn_blocking(pending_views)
+        .await
+        .map_err(|e| format!("pending task panicked: {e}"))
 }
 
 #[cfg(test)]

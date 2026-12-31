@@ -9,7 +9,7 @@ import { pendingToItem } from "../ssh/sshModel";
 import { BROWSER_REQUEST_EVENT, type PendingView as BrowserPending, browserApi } from "../browser/browserApi";
 import { pendingToItem as browserPendingToItem } from "../browser/browserModel";
 
-const POLL_INTERVAL_MS = 30_000;
+export const POLL_INTERVAL_MS = 30_000;
 
 /** Raw shape of `hitl_pending_list()` items (`HitlRequestView`, hitl.rs). */
 export interface RawHitl {
@@ -247,6 +247,8 @@ export function useInbox(): { items: InboxItem[]; refresh: () => void } {
     const unlistenSsh = listen(SSH_REQUEST_EVENT, () => refreshSsh());
     const unlistenBrowser = listen(BROWSER_REQUEST_EVENT, () => refreshBrowser());
     const interval = setInterval(() => {
+      // A gate parked by another process (a CLI workflow run) emits no Hub event.
+      refreshHitl();
       refreshInstall();
       refreshBlocked();
       refreshSsh();
