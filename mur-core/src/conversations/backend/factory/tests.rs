@@ -327,6 +327,21 @@ async fn api_key_ref_takes_precedence_over_env() {
 }
 
 #[test]
+fn a_key_pasted_into_api_key_env_is_not_quoted() {
+    let cfg = BackendConfig {
+        provider: "anthropic".into(),
+        model: "claude-haiku-4-5".into(),
+        endpoint: None,
+        api_key_env: Some("sk-hunter2".into()),
+        api_key_ref: None,
+        timeout_secs: None,
+    };
+    let err = format!("{:#}", resolve_api_key(&cfg).unwrap_err());
+    assert!(!err.contains("hunter2"), "err was: {err}");
+    assert!(err.contains("claude-haiku-4-5"), "err was: {err}");
+}
+
+#[test]
 fn unsupported_provider_errors() {
     let mut envg = mur_common::test_env::EnvGuard::hold();
     envg.unset_var("MUR_LLM_MOCK");

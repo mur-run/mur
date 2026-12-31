@@ -17,13 +17,28 @@ fn a_bare_command_reference_is_shown_whole() {
     assert_eq!(SecretRef::Cmd("get-key".into()).label(), "cmd:get-key");
 }
 
-/// The other forms name a location, not a payload, so they are unchanged —
-/// `mur agent doctor` has printed them for a long time.
+/// A key pasted after a prefix parses as a reference, and must not be shown.
+#[test]
+fn a_key_pasted_after_a_prefix_is_hidden() {
+    for key in ["sk-proj-hunter2", "hunter2", "AKIAIOSFODNN7EXAMPLE", ""] {
+        assert!(env_name_label(key).contains("hidden"), "{key}");
+        for prefix in ["env", "file"] {
+            let r: SecretRef = format!("{prefix}:{key}").parse().unwrap();
+            let label = r.label();
+            assert!(label.starts_with(&format!("{prefix}:(hidden")), "{label}");
+            assert!(key.is_empty() || !label.contains(key), "{label}");
+        }
+    }
+}
+
+/// What reads as a name or a path identifies the entry, so it stays.
 #[test]
 fn the_other_forms_are_unchanged() {
     for r in [
         SecretRef::Env("ANTHROPIC_API_KEY".into()),
+        SecretRef::Env("TOKEN".into()),
         SecretRef::File("/home/d/.mur/secrets/k".into()),
+        SecretRef::File("~/.mur/secrets/k".into()),
         SecretRef::Keychain {
             service: "mur".into(),
             account: "anthropic".into(),
