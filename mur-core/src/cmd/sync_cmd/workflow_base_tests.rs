@@ -23,6 +23,8 @@ struct State {
     after_list: Option<(String, String)>,
     /// Store the next upload, but answer with an error.
     lose_reply: bool,
+    /// Answer the next upload with an error and do not store it yet.
+    delay_upload: bool,
     /// The `base_sha256` of every upload.
     bases: Vec<String>,
 }
@@ -59,6 +61,9 @@ impl Respond for Rule {
             && sha256_hex(stored.as_bytes()) != base
         {
             return ResponseTemplate::new(409);
+        }
+        if std::mem::take(&mut state.delay_upload) {
+            return ResponseTemplate::new(500);
         }
         state.stored.insert(name, yaml);
         ResponseTemplate::new(if std::mem::take(&mut state.lose_reply) {
@@ -406,17 +411,65 @@ async fn a_fix_follows_a_broken_upload_whose_reply_was_lost() {
     assert_eq!(server.demo(), wf("fixed"));
 }
 
+/// An upload that was certainly not stored leaves the record as it was.
 #[tokio::test]
-async fn an_upload_that_never_left_is_not_recorded() {
+async fn an_upload_that_was_not_stored_is_not_recorded() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    let record = || std::fs::read_to_string(b.dir().join("demo.synced-sent")).unwrap();
+    b.edit(&wf("b"));
+    server.state().lose_reply = true;
+    b.push().await;
+    let before = record();
+    assert!(before.contains(&sha256_hex(wf("b").as_bytes())));
+
+    b.edit(&wf("b2"));
+    {
+        let _env = b.env();
+        // Port 1 refuses the connection.
+        push_unsynced_workflows("http://127.0.0.1:1", "t", true, &HeldBack::Nothing)
+            .await
+            .unwrap();
+    }
+    assert_eq!(record(), before);
+
+    server.state().stored.insert("demo".into(), wf("a"));
+    assert_eq!(b.push().await, ["demo"]);
+    assert_eq!(record(), before);
+}
+
+/// The upload is still under way when its edit is undone and synced.
+#[tokio::test]
+async fn an_upload_that_arrives_after_its_edit_was_undone_is_not_a_conflict() {
     let server = Server::start().await;
     let (_a, b) = two_devices(&server).await;
     b.edit(&wf("b"));
-    let _env = b.env();
-    // Port 1 refuses the connection.
-    push_unsynced_workflows("http://127.0.0.1:1", "t", true, &HeldBack::Nothing)
-        .await
-        .unwrap();
-    assert!(crate::cmd::sync_cmd::workflow_sent::sent(&b.dir(), "demo").is_empty());
+    server.state().delay_upload = true;
+    b.push().await;
+    assert_eq!(server.demo(), wf("v1"));
+    b.edit(&wf("v1"));
+    b.sync().await;
+    server.state().stored.insert("demo".into(), wf("b"));
+    b.edit(&wf("v2"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("v2"), wf("v2")));
+    assert!(b.saved().is_empty());
+}
+
+/// A file that a pull wrote is not an edit of an earlier upload.
+#[tokio::test]
+async fn a_pulled_file_does_not_replace_an_earlier_upload() {
+    let server = Server::start().await;
+    let (_a, b) = two_devices(&server).await;
+    b.edit(&wf("b"));
+    server.state().delay_upload = true;
+    b.push().await;
+    std::fs::remove_file(b.dir().join("demo.yaml")).unwrap();
+    b.sync().await;
+    assert_eq!(b.local(), wf("v1"));
+    server.state().stored.insert("demo".into(), wf("b"));
+    b.sync().await;
+    assert_eq!((server.demo(), b.local()), (wf("b"), wf("b")));
 }
 
 #[tokio::test]

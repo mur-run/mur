@@ -5,7 +5,7 @@
 //! one made elsewhere, so a pull never discards an edit that was not uploaded.
 
 use super::transport::md5_simple;
-use super::workflow_base::{ensure_base, mark_synced};
+use super::workflow_base::{ensure_base, mark_base, mark_synced};
 use super::workflow_sent;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -223,11 +223,12 @@ pub(super) fn apply_pulled(
         // warns forever from the store, naming a file the user cannot fix and
         // did not create (#803).
         if let Err(e) = serde_yaml_ng::from_str::<mur_common::workflow::Workflow>(content) {
-            // Last synced from here and edited since, so the edit is the fix.
+            // Uploaded from here and edited since, so the edit is the fix.
             if edited_since_sent(&workflows_dir, &name, content) {
                 report.kept.push(name);
                 continue;
             }
+            // The same if it was last synced here.
             if edited_since_synced(&workflows_dir, &name, content) {
                 ensure_base(&workflows_dir, &name, content);
                 report.kept.push(name);
@@ -307,6 +308,9 @@ fn apply_one(
                 backup = Some(save_conflict(mur_dir, name, local.as_bytes())?);
             }
         }
+        // First, because the new file is not edited from any of them. If this
+        // stops before the marker is written, they must not count.
+        workflow_sent::clear(workflows_dir, name);
         let replaced = replace(mur_dir, name, &path, content, local.as_deref());
         // A conflict says the server's version is in use, so it is reported
         // only once that is true. A failure still names the saved copy.
@@ -322,8 +326,11 @@ fn apply_one(
     }
     // Identical content is not rewritten: a new mtime makes the index look
     // stale and every sync would reindex (#2326).
-    if synced != server_hash || touched {
+    if synced != server_hash {
         mark_synced(workflows_dir, name, content)?;
+    } else if touched {
+        // An edit was undone. If it was uploaded, it can still arrive.
+        mark_base(workflows_dir, name, content)?;
     } else {
         ensure_base(workflows_dir, name, content);
     }

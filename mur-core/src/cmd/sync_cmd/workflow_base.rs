@@ -34,11 +34,12 @@ pub(super) fn is_sha256(s: &str) -> bool {
     s.len() == SHA256_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Record that this device and the server agree on `content`. Earlier uploads
-/// no longer matter: the server refuses one that arrives after this.
+/// Record that this device and the server now agree on `content`. The server
+/// refuses an earlier upload that arrives after this, unless the version that
+/// one was based on is stored again.
 pub(super) fn mark_synced(workflows_dir: &Path, name: &str, content: &str) -> Result<()> {
     mark_base(workflows_dir, name, content)?;
-    super::workflow_sent::set(workflows_dir, name, &[]);
+    super::workflow_sent::clear(workflows_dir, name);
     Ok(())
 }
 

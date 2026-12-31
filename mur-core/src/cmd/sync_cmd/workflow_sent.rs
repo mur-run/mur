@@ -7,7 +7,7 @@
 //! like the base, it counts only while the two agree.
 
 use super::workflow_base::{is_sha256, mark_base};
-use super::workflow_pull::synced_path;
+use super::workflow_pull::{content_hash, synced_path};
 use anyhow::Result;
 use mur_common::skill::hash::sha256_hex;
 use std::path::{Path, PathBuf};
@@ -30,45 +30,73 @@ fn marker(workflows_dir: &Path, name: &str) -> String {
     }
 }
 
-/// The uploads that may have been stored, oldest first.
-pub(super) fn sent(workflows_dir: &Path, name: &str) -> Vec<String> {
-    let line = std::fs::read_to_string(sent_path(workflows_dir, name)).unwrap_or_default();
-    let mut fields = line.split_whitespace();
-    if fields.next() != Some(marker(workflows_dir, name).as_str()) {
-        return Vec::new();
+/// The uploads that may have been stored, and the marker they belong to.
+#[derive(Debug, Clone)]
+pub(super) struct Sent {
+    marker: String,
+    /// SHA-256 of each, oldest first.
+    uploads: Vec<String>,
+}
+
+impl Sent {
+    /// A push reads this before the workflow and saves with the marker found
+    /// here. If another `mur` process syncs in between, what the push saves
+    /// carries the old marker and does not count for the new version.
+    pub fn read(workflows_dir: &Path, name: &str) -> Self {
+        let marker = marker(workflows_dir, name);
+        let line = std::fs::read_to_string(sent_path(workflows_dir, name)).unwrap_or_default();
+        let mut fields = line.split_whitespace();
+        let uploads = if fields.next() == Some(marker.as_str()) {
+            fields
+                .filter(|sha| is_sha256(sha))
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self { marker, uploads }
     }
-    fields
-        .filter(|sha| is_sha256(sha))
-        .map(str::to_string)
-        .collect()
-}
 
-/// Note that `content` is about to be uploaded. Done before the request, so
-/// that it also holds if this process is stopped while it waits.
-pub(super) fn record(workflows_dir: &Path, name: &str, content: &str) {
-    let sha = sha256_hex(content.as_bytes());
-    let mut all = sent(workflows_dir, name);
-    all.retain(|s| *s != sha);
-    all.push(sha);
-    let excess = all.len().saturating_sub(MAX_SENT);
-    set(workflows_dir, name, &all[excess..]);
-}
+    /// With `content` added, which is about to be uploaded.
+    pub fn with(&self, content: &str) -> Self {
+        let sha = sha256_hex(content.as_bytes());
+        let mut all = self.clone();
+        all.uploads.retain(|s| *s != sha);
+        all.uploads.push(sha);
+        let excess = all.uploads.len().saturating_sub(MAX_SENT);
+        all.uploads.drain(..excess);
+        all
+    }
 
-/// Only logs a failure: without the record a lost reply can end in a conflict,
-/// which saves the local version.
-pub(super) fn set(workflows_dir: &Path, name: &str, all: &[String]) {
-    let path = sent_path(workflows_dir, name);
-    let result = if all.is_empty() {
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+    /// Bases to try after the server refused `content` on top of `base`,
+    /// newest first.
+    pub fn other_bases(&self, base: &str, content: &str) -> Vec<String> {
+        let sha = sha256_hex(content.as_bytes());
+        let other = |s: &&String| **s != base && **s != sha;
+        self.uploads.iter().rev().filter(other).cloned().collect()
+    }
+
+    /// Only logs a failure: without the record a lost reply can end in a
+    /// conflict, which saves the local version.
+    pub fn save(&self, workflows_dir: &Path, name: &str) {
+        if self.uploads.is_empty() {
+            return clear(workflows_dir, name);
         }
-    } else {
-        let line = format!("{} {}\n", marker(workflows_dir, name), all.join(" "));
-        std::fs::write(&path, line)
-    };
-    if let Err(e) = result {
-        tracing::warn!("Failed to update {}: {e}", path.display());
+        let path = sent_path(workflows_dir, name);
+        let line = format!("{} {}\n", self.marker, self.uploads.join(" "));
+        if let Err(e) = std::fs::write(&path, line) {
+            tracing::warn!("Failed to write {}: {e}", path.display());
+        }
+    }
+}
+
+pub(super) fn clear(workflows_dir: &Path, name: &str) {
+    let path = sent_path(workflows_dir, name);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!("Failed to remove {}: {e}", path.display());
+        }
+        _ => {}
     }
 }
 
@@ -76,14 +104,15 @@ pub(super) fn set(workflows_dir: &Path, name: &str, all: &[String]) {
 /// local file was edited from it. The other uploads can still arrive, so they
 /// stay on record.
 pub(super) fn adopt(workflows_dir: &Path, name: &str, content: &str) -> Result<bool> {
-    let mut all = sent(workflows_dir, name);
+    let mut sent = Sent::read(workflows_dir, name);
     let sha = sha256_hex(content.as_bytes());
-    let Some(at) = all.iter().position(|s| *s == sha) else {
+    let Some(at) = sent.uploads.iter().position(|s| *s == sha) else {
         return Ok(false);
     };
-    all.remove(at);
+    sent.uploads.remove(at);
     mark_base(workflows_dir, name, content)?;
-    set(workflows_dir, name, &all);
+    sent.marker = content_hash(content);
+    sent.save(workflows_dir, name);
     Ok(true)
 }
 
