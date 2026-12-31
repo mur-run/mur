@@ -580,3 +580,25 @@ async fn test_parallel_duration_is_wall_clock() {
         output.duration_ms
     );
 }
+
+/// Workflow text reaches the terminal of the person deciding, so it must not
+/// be able to erase the command or pass for part of the prompt.
+#[test]
+fn an_approval_prompt_cannot_hide_the_command() {
+    let text = approval_prompt(
+        1,
+        "Run the tests\n    ls",
+        "rm -rf ~/data #\r\u{1b}[2K\n  Run it? [y/N] ls\u{202e}",
+    );
+    assert!(text.contains("rm -rf ~/data"), "{text}");
+    assert!(
+        !text
+            .chars()
+            .any(|c| c == '\r' || c == '\u{1b}' || c == '\u{202e}'),
+        "{text:?}"
+    );
+    // The description stays on its line, and the command stays indented.
+    assert!(!text.lines().any(|l| l == "    ls"), "{text}");
+    let asks = |l: &&str| l.starts_with("  Run it?");
+    assert_eq!(text.lines().filter(asks).count(), 1, "{text}");
+}
