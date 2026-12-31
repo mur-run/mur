@@ -82,6 +82,10 @@ async fn every_page_is_read_in_order() {
     assert_eq!(text, "First page.\n\nSecond page.");
 }
 
+/// Names the one binary `gateway_whose_binary_is_gone` may delete.
+#[cfg(target_os = "linux")]
+const STAND_IN: &str = "MUR_TEST_STAND_IN_GATEWAY";
+
 /// `mur update` replaces the binary of a gateway that keeps running.
 #[cfg(target_os = "linux")]
 #[test]
@@ -92,6 +96,7 @@ fn a_pdf_is_still_read_after_the_binary_is_replaced() {
     let running = dir.path().join("gateway");
     std::fs::hard_link(&exe, &running).unwrap();
     let out = std::process::Command::new(&running)
+        .env(STAND_IN, &running)
         .args([
             "fetcher::pdf::tests::gateway_whose_binary_is_gone",
             "--exact",
@@ -113,7 +118,13 @@ fn a_pdf_is_still_read_after_the_binary_is_replaced() {
 #[tokio::test]
 #[ignore = "deletes its own binary; started by the test above"]
 async fn gateway_whose_binary_is_gone() {
-    std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    // Run any other way, such as with `--include-ignored`, this is the real
+    // test binary.
+    if std::env::var_os(STAND_IN).as_deref() != Some(exe.as_os_str()) {
+        return;
+    }
+    std::fs::remove_file(&exe).unwrap();
     let text = read(&pdf(&["Still here."]), TIMEOUT).await.unwrap();
     assert_eq!(text, "Still here.");
 }
