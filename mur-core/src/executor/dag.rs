@@ -662,12 +662,12 @@ mod cancel_refused_retry_tests;
 #[cfg(test)]
 #[path = "dag/dep_spill_tests.rs"]
 mod dep_spill_tests;
-#[cfg(all(test, unix))]
-#[path = "dag/job_stop_tests.rs"]
-mod job_stop_tests;
 #[cfg(test)]
 #[path = "dag/gate_request_tests.rs"]
 mod gate_request_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/job_stop_tests.rs"]
+mod job_stop_tests;
 #[cfg(test)]
 #[path = "dag/late_usage_tests.rs"]
 mod late_usage_tests;
