@@ -320,6 +320,8 @@ The per-agent supervisor lives in `mur-agent-runtime/`. Each agent has a directo
 - **Crate README:** `mur-agent-runtime/README.md`
 - **E2E runner:** `scripts/e2e/run-all.sh`
 
+`telemetry/<date>.jsonl` holds one JSON object per line. A turn writes one `telemetry/llm_call` line per model call (`gen_ai.usage.*` including the prompt-cache split, `latency_ms`) and a `TelemetryHook` span per prompt and per tool call. Both carry the turn's id in `mur.task.id`, so a turn's tool spans and model calls join on it. A span fired outside a turn (`Startup`, `Shutdown`) carries the process id (`supervisor-<uuid>`) there instead. `mur.routing` lines are written only by the routing client (a fallback chain, difficulty routing or Smart); `mur agent stats` and the Hub panel count the `telemetry/llm_call` lines.
+
 `entitlements.llm.mode` is `allowed` by default; bridges set it to `off` so the supervisor refuses to construct an LLM client. See `docs/cookbook/c1-a2a-bridge.md`.
 
 ### P0a.5 additions (identity + TCP Noise + commander integration)
