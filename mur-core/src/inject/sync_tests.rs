@@ -250,6 +250,7 @@ fn only_the_known_skills_of_an_unmarked_list_are_removed() {
         for own in [
             "",
             "## Mine\nNever deploy on a Friday.\n",
+            "# Mine\nNever deploy on a Friday.\n",
             "## Old\nDo the thing, but my way.\n",
         ] {
             let old = format!("{list}{own}");
@@ -314,6 +315,24 @@ fn a_skill_that_begins_like_another_one_is_removed_as_a_whole() {
     let mur = rules.0.path().join("mur");
     write_sync_file(&rules.path(), &block("New"), &known, &mur).unwrap();
     assert_eq!(rules.text(), block("New"));
+}
+
+/// Without its beginning, the rest of the longer one would lose its meaning.
+#[test]
+fn an_edited_skill_that_begins_like_another_one_stays_whole() {
+    let mut long = make_item("Old");
+    long.content_text += "\n\n## Then\nCheck it.";
+    let own = format!("## Old\n{} Twice.\n", long.content_text);
+    let known = [make_item("Old"), long];
+    // A later copy of the shorter one can be the user's, so it stays too.
+    for copy in ["", "\n## Mine\nThe original:\n\n## Old\nDo the thing\n"] {
+        let own = format!("{own}{copy}");
+        let rules = Rules::with(&format!("{}\n\n{own}", OLD_FILE_HEADERS[0]));
+        let mur = rules.0.path().join("mur");
+        write_sync_file(&rules.path(), &block("New"), &known, &mur).unwrap();
+        let text = rules.text();
+        assert!(text.starts_with(&own), "{text}");
+    }
 }
 
 /// The text after a start marker without its end is the user's.
