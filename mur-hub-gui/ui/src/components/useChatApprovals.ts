@@ -139,8 +139,13 @@ export function useChatApprovals(
     return () => watch.disconnect();
   }, [drawn]);
   // Cards left over from an earlier turn hold nothing. The next reply pushes them
-  // on for as long as it runs, and they must not be out of reach all that time.
-  useLayoutEffect(() => (shownRef.current === null ? rest() : drawn()));
+  // on for as long as it runs, and they must not be out of reach all that time. A
+  // new size of the log is over soon, so that guards them too.
+  useLayoutEffect(() => {
+    const log = logRef.current;
+    if (log && shownRef.current === null && sizeOf(log) === seenSize.current) rest();
+    else drawn();
+  });
   // An approval has a countdown, so it must not land off-screen. Show it from its
   // top, since a long command must be read from the start. Once nothing holds the
   // log, follow the latest content again.

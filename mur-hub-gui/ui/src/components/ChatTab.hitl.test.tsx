@@ -450,6 +450,25 @@ it("takes no click on a card right after a new size moved it in a log that canno
   expect(allowed()).toEqual(["h1"]);
 });
 
+it.each([
+  ["reported by the browser", () => act(async () => reportSize())],
+  ["found when the chat is drawn", () => say("more")],
+])("takes no click on a card left over from an earlier turn right after a new size moved it (%s)", async (_, notice) => {
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await send("do it differently");
+  await settle();
+  Object.defineProperty(log(), "clientHeight", { configurable: true, value: 120 });
+  tops = { first: 40 };
+  await notice();
+  expect(log().scrollTop).toBe(0); // it does not hold the log
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
 it("keeps the waiting card in place when a new width wraps the text above it", async () => {
   tops = { first: 10 };
   await ask({ h1: "first" });
