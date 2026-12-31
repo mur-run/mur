@@ -10,9 +10,10 @@ const gate = {
   summary: "echo", action: "echo", note: null,
 };
 let pending: object[] = [];
+let list: () => Promise<unknown> = () => Promise.resolve(pending);
 let answer: () => Promise<unknown> = () => Promise.resolve(null);
 const invoke = vi.fn((cmd: string, _args?: unknown): Promise<unknown> => {
-  if (cmd === "hitl_pending_list") return Promise.resolve(pending);
+  if (cmd === "hitl_pending_list") return list();
   if (cmd === "channel_hitl_respond") return answer();
   return Promise.resolve([]);
 });
@@ -50,6 +51,7 @@ let root: Root;
 beforeEach(async () => {
   vi.useFakeTimers();
   pending = [];
+  list = () => Promise.resolve(pending);
   answer = () => Promise.resolve(null);
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () => root.render(<LanguageProvider><Home /></LanguageProvider>));
@@ -86,4 +88,23 @@ it("keeps the card when the answer was not recorded", async () => {
   await deny();
   expect(cards()).toBe(1);
   expect(document.body.textContent).toContain("no such request");
+});
+
+it("ignores a slow scan that finishes after a newer one", async () => {
+  const finish: ((rows: object[]) => void)[] = [];
+  list = () => new Promise((resolve) => finish.push(resolve));
+  await poll();
+  await poll();
+  await act(async () => finish[1]([gate]));
+  expect(cards()).toBe(1);
+  await act(async () => finish[0]([])); // read before the gate was parked
+  expect(cards()).toBe(1);
+});
+
+it("keeps the cards when a scan fails", async () => {
+  pending = [gate];
+  await poll();
+  list = () => Promise.reject("unreadable");
+  await poll();
+  expect(cards()).toBe(1);
 });

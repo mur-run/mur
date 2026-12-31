@@ -181,9 +181,18 @@ export function useInbox(): { items: InboxItem[]; refresh: () => void } {
   const agentNamesRef = useRef<string[]>([]);
   agentNamesRef.current = agents.map((a) => a.name);
 
+  const hitlScan = useRef({ started: 0, shown: 0 });
   const refreshHitl = useCallback(() => {
+    // Scans overlap and can finish out of order. One that started before the
+    // scan on screen is older news: it would hide a new gate or bring back an
+    // answered one.
+    const scan = ++hitlScan.current.started;
     invoke<RawHitl[]>("hitl_pending_list")
-      .then((raw) => setHitlItems(filterNulls(raw.map((r) => hitlToItem(r, lang)))))
+      .then((raw) => {
+        if (scan < hitlScan.current.shown) return;
+        hitlScan.current.shown = scan;
+        setHitlItems(filterNulls(raw.map((r) => hitlToItem(r, lang))));
+      })
       .catch(() => {});
   }, [lang]);
 
