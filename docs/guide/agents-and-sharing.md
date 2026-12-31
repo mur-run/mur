@@ -84,7 +84,8 @@ cut is named rather than silently dropped.
   one can take a minute or more, while the model loads. They are in the language you
   chat in. Say "shh" (or 「噓」) to mute. The session ends when the
   agent restarts, after an hour with nothing playing, or when the model does not
-  load or fails three times in a row; it then says so in the conversation.
+  load or fails three times without an answer in between; it then says so in the
+  conversation.
 - **Bridges** — Slack, Telegram, Jira (`@mur implement PROJ-123`), and webhooks.
 
 ## 🎁 Be given away

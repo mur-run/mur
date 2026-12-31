@@ -131,7 +131,7 @@ models:
 fn a_malformed_secret_is_located_but_not_quoted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("models.yaml");
-    for secret in ["sk-hunter2", "hunter2:tail", "keychain:hunter2"] {
+    for secret in ["sk-hunter2", "hunter2:tail", ":hunter2", "keychain:hunter2"] {
         let yaml = format!(
             "schema_version: 1\nmodels:\n  bad:\n    provider: x\n    model: y\n    secret: \"{secret}\"\n"
         );
@@ -146,6 +146,9 @@ fn a_malformed_secret_is_located_but_not_quoted() {
             "{text}"
         );
         assert!(text.contains("invalid SecretRef syntax"), "{text}");
+        for prefix in ["`env:`", "`keychain:`", "`file:`", "`cmd:`"] {
+            assert!(text.contains(prefix), "{text}");
+        }
     }
 }
 
