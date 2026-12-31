@@ -49,21 +49,26 @@ fn resolve_api_key(cfg: &mur_common::config::Config) -> (String, Option<String>)
         match raw.parse::<mur_common::secret::SecretRef>() {
             Ok(sref) => match sref.resolve_to_string_blocking() {
                 Some(key) if !key.is_empty() => return (key, None),
-                Some(_) => misses.push(format!("api_key_ref `{raw}` resolved to an empty secret")),
+                Some(_) => misses.push(format!(
+                    "api_key_ref `{}` resolved to an empty secret",
+                    sref.label()
+                )),
                 // Re-resolve purely to recover the error text for the hint;
                 // only ever runs on the path that already failed.
                 None => {
                     let why = sref
                         .resolve_blocking()
                         .err()
-                        .map(|e| e.to_string())
+                        .map(|e| e.log_reason())
                         .unwrap_or_else(|| "not found".into());
-                    misses.push(format!("api_key_ref `{raw}` did not resolve ({why})"));
+                    misses.push(format!(
+                        "api_key_ref `{}` did not resolve ({why})",
+                        sref.label()
+                    ));
                 }
             },
-            Err(e) => misses.push(format!(
-                "api_key_ref `{raw}` is not a valid secret ref ({e})"
-            )),
+            // Not `raw`: what is not a ref is most likely the key itself.
+            Err(e) => misses.push(format!("api_key_ref is not valid ({})", e.log_reason())),
         }
     }
 
@@ -79,7 +84,10 @@ fn resolve_api_key(cfg: &mur_common::config::Config) -> (String, Option<String>)
                 }
                 return (v, None);
             }
-            _ => misses.push(format!("api_key_env `{name}` is unset in this process")),
+            _ => misses.push(format!(
+                "api_key_env `{}` is unset in this process",
+                mur_common::secret::env_name_label(name)
+            )),
         }
     }
 
@@ -513,6 +521,23 @@ mod tests {
                 );
             }
             _ => panic!("expected OpenAI provider"),
+        }
+    }
+
+    /// The hint ends up in the HTTP error, so a key pasted into either field
+    /// must not be in it.
+    #[test]
+    fn a_key_pasted_into_a_key_field_is_not_in_the_hint() {
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("OPENAI_API_KEY", "");
+        for pasted in ["env:sk-hunter2", "file:sk-hunter2", "sk-hunter2"] {
+            let mut cfg = mur_common::config::Config::default();
+            cfg.embedding.api_key_ref = Some(pasted.into());
+            cfg.embedding.api_key_env = Some("sk-hunter2".into());
+            let hint = resolve_api_key(&cfg).1.expect("a hint");
+            assert!(!hint.contains("hunter2"), "{hint}");
+            assert!(hint.contains("api_key_ref"), "{hint}");
+            assert!(hint.contains("api_key_env"), "{hint}");
         }
     }
 

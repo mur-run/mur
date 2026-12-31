@@ -203,7 +203,7 @@ impl LocalMediaModel {
             .await
             .unwrap_or_else(|_| {
                 Err(LocalMediaError::Key {
-                    model: self.model.clone(),
+                    model: self.id.clone(),
                     why: format!("no answer within {} seconds", KEY_TIMEOUT.as_secs()),
                 })
             })?;
@@ -317,7 +317,7 @@ impl LocalMediaModel {
     /// the reference, where a token can be.
     fn key_unreadable(&self, e: &mur_common::secret::SecretError) -> LocalMediaError {
         LocalMediaError::Key {
-            model: self.model.clone(),
+            model: self.id.clone(),
             why: e.log_reason(),
         }
     }
