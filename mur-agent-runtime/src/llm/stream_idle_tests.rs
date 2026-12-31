@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// One instruction for the fake model server.
-enum Step {
+pub(super) enum Step {
     /// Write these bytes now.
     Send(&'static str),
     /// Go quiet for this many milliseconds of REAL time. See the module note:
@@ -40,7 +40,7 @@ enum Step {
 }
 
 /// Serve one request from a script, then hold or close per the script.
-async fn serve(script: Vec<Step>) -> SocketAddr {
+pub(super) async fn serve(script: Vec<Step>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -79,7 +79,7 @@ async fn serve(script: Vec<Step>) -> SocketAddr {
 /// stay in force for the caller's whole test, and be restored when it ends —
 /// including when it ends by panicking.
 #[must_use]
-fn set_bounds(first: u64, idle: u64) -> mur_common::test_env::EnvGuard {
+pub(super) fn set_bounds(first: u64, idle: u64) -> mur_common::test_env::EnvGuard {
     mur_common::test_env::EnvGuard::set([
         ("MUR_LLM_FIRST_DELTA_TIMEOUT_SECS", first.to_string()),
         ("MUR_LLM_IDLE_TIMEOUT_SECS", idle.to_string()),
@@ -94,7 +94,7 @@ fn http() -> crate::sandbox::reqwest_guard::GuardedHttpClient {
         .unwrap()
 }
 
-fn req() -> LlmRequest {
+pub(super) fn req() -> LlmRequest {
     LlmRequest {
         messages: vec![RichMessage::Text {
             role: "user".into(),
@@ -104,14 +104,14 @@ fn req() -> LlmRequest {
     }
 }
 
-fn sink() -> (
+pub(super) fn sink() -> (
     tokio::sync::mpsc::Sender<StreamDelta>,
     tokio::sync::mpsc::Receiver<StreamDelta>,
 ) {
     tokio::sync::mpsc::channel(256)
 }
 
-fn drain(rx: &mut tokio::sync::mpsc::Receiver<StreamDelta>) -> Vec<StreamDelta> {
+pub(super) fn drain(rx: &mut tokio::sync::mpsc::Receiver<StreamDelta>) -> Vec<StreamDelta> {
     let mut out = Vec::new();
     while let Ok(d) = rx.try_recv() {
         out.push(d);
@@ -121,7 +121,7 @@ fn drain(rx: &mut tokio::sync::mpsc::Receiver<StreamDelta>) -> Vec<StreamDelta> 
 
 // ── Ollama ──────────────────────────────────────────────────────────────────
 
-fn ollama(addr: SocketAddr) -> super::ollama::OllamaClient {
+pub(super) fn ollama(addr: SocketAddr) -> super::ollama::OllamaClient {
     super::ollama::OllamaClient::with_http_client(
         format!("http://{addr}"),
         "llama3.2:3b".into(),
@@ -235,7 +235,7 @@ async fn ollama_thinking_keeps_the_stream_alive_and_stays_out_of_the_answer() {
 
 // ── OpenAI ──────────────────────────────────────────────────────────────────
 
-fn openai(addr: SocketAddr) -> super::openai::OpenAiClient {
+pub(super) fn openai(addr: SocketAddr) -> super::openai::OpenAiClient {
     super::openai::OpenAiClient::from_secret_string_with_http(
         &secrecy::SecretString::from("k".to_string()),
         "gpt-test".into(),
@@ -410,7 +410,7 @@ async fn openai_the_fragment_test_is_measuring_real_gaps() {
 
 // ── Anthropic ───────────────────────────────────────────────────────────────
 
-fn anthropic(addr: SocketAddr) -> super::anthropic::AnthropicClient {
+pub(super) fn anthropic(addr: SocketAddr) -> super::anthropic::AnthropicClient {
     super::anthropic::AnthropicClient::from_secret_string_with_http(
         &secrecy::SecretString::from("k".to_string()),
         "claude-opus-5".into(),
