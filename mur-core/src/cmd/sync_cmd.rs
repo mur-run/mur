@@ -8,6 +8,7 @@ mod skill_bundle;
 mod skill_install;
 mod transport;
 mod workflow_base;
+mod workflow_lock;
 mod workflow_pull;
 mod workflow_sent;
 

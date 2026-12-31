@@ -6,7 +6,10 @@ fn sha(content: &str) -> String {
 }
 
 fn record(dir: &Path, content: &str) {
-    Sent::read(dir, "demo").with(content).save(dir, "demo");
+    Sent::read(dir, "demo")
+        .with(content)
+        .save(dir, "demo")
+        .unwrap();
 }
 
 fn uploads(dir: &Path) -> Vec<String> {
@@ -38,7 +41,7 @@ fn a_record_from_before_an_older_mur_synced_does_not_count() {
     assert!(!adopt(dir, "demo", "b").unwrap());
 }
 
-/// Another `mur` process pulls a version while a push is under way.
+/// An older MUR, which takes no lock, pulls a version during a push.
 #[test]
 fn what_a_push_saves_after_a_sync_by_another_process_does_not_count() {
     let tmp = tempfile::tempdir().unwrap();
@@ -48,11 +51,22 @@ fn what_a_push_saves_after_a_sync_by_another_process_does_not_count() {
     let push = Sent::read(dir, "demo");
     mark_synced(dir, "demo", "a").unwrap();
     for late in [push.with("c"), push] {
-        late.save(dir, "demo");
+        late.save(dir, "demo").unwrap();
         assert!(uploads(dir).is_empty());
         assert!(!adopt(dir, "demo", "b").unwrap());
         assert!(!adopt(dir, "demo", "c").unwrap());
     }
+}
+
+/// Otherwise the record would count again once `.synced` is back at `v1`.
+#[test]
+fn the_markers_stay_if_the_record_cannot_be_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    mark_synced(dir, "demo", "v1").unwrap();
+    std::fs::create_dir(sent_path(dir, "demo")).unwrap();
+    assert!(mark_synced(dir, "demo", "v2").is_err());
+    assert_eq!(base_sha256(dir, "demo"), sha("v1"));
 }
 
 #[test]

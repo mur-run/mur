@@ -6,6 +6,7 @@
 
 use super::transport::md5_simple;
 use super::workflow_base::{ensure_base, mark_base, mark_synced};
+use super::workflow_lock::WorkflowLock;
 use super::workflow_sent;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -168,6 +169,22 @@ pub(super) fn can_be_pulled(name: &str) -> bool {
     local_name(name).as_deref() == Some(name)
 }
 
+/// Read the server's workflows and apply them. The list is read under the lock:
+/// one read before it could be older than what another process just pulled.
+pub(super) async fn pull_workflows(
+    mur_dir: &Path,
+    client: &reqwest::Client,
+    server_url: &str,
+    token: &str,
+    user_id: Option<&str>,
+) -> Result<PullReport> {
+    let workflows_dir = mur_dir.join("workflows");
+    std::fs::create_dir_all(&workflows_dir)?;
+    let _lock = WorkflowLock::acquire(&workflows_dir).await?;
+    let data = crate::cmd::remote_workflows::fetch_all(client, server_url, token).await?;
+    apply_pulled(mur_dir, &data, user_id)
+}
+
 /// Apply every entry of `GET /api/v1/workflows`.
 ///
 /// The list also holds workflows that teammates shared, so a name can occur
@@ -309,8 +326,9 @@ fn apply_one(
             }
         }
         // First, because the new file is not edited from any of them. If this
-        // stops before the marker is written, they must not count.
-        workflow_sent::clear(workflows_dir, name);
+        // stops before the marker is written, they must not count. For the
+        // same reason the file stays as it is if they cannot be removed.
+        workflow_sent::clear(workflows_dir, name)?;
         let replaced = replace(mur_dir, name, &path, content, local.as_deref());
         // A conflict says the server's version is in use, so it is reported
         // only once that is true. A failure still names the saved copy.

@@ -37,10 +37,13 @@ pub(super) fn is_sha256(s: &str) -> bool {
 /// Record that this device and the server now agree on `content`. The server
 /// refuses an earlier upload that arrives after this, unless the version that
 /// one was based on is stored again.
+///
+/// The recorded uploads go first. Left behind, they would count again once
+/// `.synced` returns to the hash they belong to; so if they cannot be removed,
+/// the markers stay as they are.
 pub(super) fn mark_synced(workflows_dir: &Path, name: &str, content: &str) -> Result<()> {
-    mark_base(workflows_dir, name, content)?;
-    super::workflow_sent::clear(workflows_dir, name);
-    Ok(())
+    super::workflow_sent::clear(workflows_dir, name)?;
+    mark_base(workflows_dir, name, content)
 }
 
 /// Record that the local file is based on `content`. `.synced` is written

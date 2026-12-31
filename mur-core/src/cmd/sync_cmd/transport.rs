@@ -1,4 +1,5 @@
 use super::workflow_base::{NotPushed, base_sha256, mark_synced};
+use super::workflow_lock::WorkflowLock;
 use super::workflow_sent::Sent;
 use super::*;
 
@@ -303,6 +304,8 @@ pub(super) async fn push_unsynced_workflows(
         return Ok(NotPushed::default());
     }
 
+    let _lock = WorkflowLock::acquire(&workflows_dir).await?;
+
     let device_id = crate::auth::get_device_id();
     let device_name = crate::auth::get_device_name();
     let device_os = crate::auth::get_device_os();
@@ -328,9 +331,10 @@ pub(super) async fn push_unsynced_workflows(
 
         // Check .synced marker — skip if content hasn't changed
         let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
-        // Read before the content. A pull by another `mur` process writes the
-        // base last, so this order can pair new content with an old base,
-        // which is at worst refused, but never old content with a new base,
+        // Read before the content. The lock keeps other pulls out, except
+        // those of an older MUR. They write the marker last, so this order can
+        // pair new content with an old base, which the server refuses unless
+        // it stores that base again, but not old content with a new base,
         // which would replace the version just pulled.
         let base = base_sha256(&workflows_dir, &name);
         let sent = Sent::read(&workflows_dir, &name);
@@ -357,7 +361,7 @@ pub(super) async fn push_unsynced_workflows(
 
         // Before the request, so that it also holds if this process is stopped
         // while it waits.
-        sent.with(&content).save(&workflows_dir, &name);
+        sent.with(&content).save_or_warn(&workflows_dir, &name);
         let post = |base: String| {
             let payload = serde_json::json!({
                 "name": name,
@@ -387,7 +391,7 @@ pub(super) async fn push_unsynced_workflows(
         }
         // Certainly not stored, so it must not push out an upload that may be.
         if refused(&resp) || matches!(&resp, Err(e) if e.is_connect()) {
-            sent.save(&workflows_dir, &name);
+            sent.save_or_warn(&workflows_dir, &name);
         }
 
         match resp {

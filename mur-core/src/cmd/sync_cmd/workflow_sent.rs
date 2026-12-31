@@ -8,7 +8,7 @@
 
 use super::workflow_base::{is_sha256, mark_base};
 use super::workflow_pull::{content_hash, synced_path};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mur_common::skill::hash::sha256_hex;
 use std::path::{Path, PathBuf};
 
@@ -40,8 +40,8 @@ pub(super) struct Sent {
 
 impl Sent {
     /// A push reads this before the workflow and saves with the marker found
-    /// here. If another `mur` process syncs in between, what the push saves
-    /// carries the old marker and does not count for the new version.
+    /// here. If an older MUR, which takes no lock, syncs in between, what the
+    /// push saves carries the old marker and does not count for the new version.
     pub fn read(workflows_dir: &Path, name: &str) -> Self {
         let marker = marker(workflows_dir, name);
         let line = std::fs::read_to_string(sent_path(workflows_dir, name)).unwrap_or_default();
@@ -76,33 +76,40 @@ impl Sent {
         self.uploads.iter().rev().filter(other).cloned().collect()
     }
 
-    /// Only logs a failure: without the record a lost reply can end in a
-    /// conflict, which saves the local version.
-    pub fn save(&self, workflows_dir: &Path, name: &str) {
+    /// A push only logs a failure: without the record a lost reply can end in
+    /// a conflict, which saves the local version.
+    pub fn save_or_warn(&self, workflows_dir: &Path, name: &str) {
+        if let Err(e) = self.save(workflows_dir, name) {
+            tracing::warn!("Failed to record an upload: {e:#}");
+        }
+    }
+
+    pub fn save(&self, workflows_dir: &Path, name: &str) -> Result<()> {
         if self.uploads.is_empty() {
             return clear(workflows_dir, name);
         }
         let path = sent_path(workflows_dir, name);
         let line = format!("{} {}\n", self.marker, self.uploads.join(" "));
-        if let Err(e) = std::fs::write(&path, line) {
-            tracing::warn!("Failed to write {}: {e}", path.display());
-        }
+        std::fs::write(&path, line).with_context(|| format!("write {}", path.display()))
     }
 }
 
-pub(super) fn clear(workflows_dir: &Path, name: &str) {
+pub(super) fn clear(workflows_dir: &Path, name: &str) -> Result<()> {
     let path = sent_path(workflows_dir, name);
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            tracing::warn!("Failed to remove {}: {e}", path.display());
+            Err(e).with_context(|| format!("remove {}", path.display()))
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
 /// If the server's `content` is an upload from here, record it as synced: the
 /// local file was edited from it. The other uploads can still arrive, so they
 /// stay on record.
+///
+/// The record goes first. If this stops before the marker is written, the
+/// record does not count, which is at worst a conflict.
 pub(super) fn adopt(workflows_dir: &Path, name: &str, content: &str) -> Result<bool> {
     let mut sent = Sent::read(workflows_dir, name);
     let sha = sha256_hex(content.as_bytes());
@@ -110,9 +117,9 @@ pub(super) fn adopt(workflows_dir: &Path, name: &str, content: &str) -> Result<b
         return Ok(false);
     };
     sent.uploads.remove(at);
-    mark_base(workflows_dir, name, content)?;
     sent.marker = content_hash(content);
-    sent.save(workflows_dir, name);
+    sent.save(workflows_dir, name)?;
+    mark_base(workflows_dir, name, content)?;
     Ok(true)
 }
 
