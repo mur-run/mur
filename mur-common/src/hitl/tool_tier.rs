@@ -147,6 +147,9 @@ const DESTRUCTIVE_HEADS: &[&str] = &[
     variables::UNREADABLE,
 ];
 
+/// `find`, and the name GNU find has on macOS and the BSDs.
+const FIND_HEADS: &[&str] = &["find", "gfind"];
+
 /// `service <name> <verb>` is `systemctl <verb> <name>` by an older name.
 /// Matched as a shape because `service` alone is an ordinary word.
 const SERVICE_HEADS: &[&str] = &["service", "rc-service"];
@@ -380,7 +383,8 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
                     .map(|a| (*a).to_string())
             })
             .or_else(|| dotted::destructive_call(&lower).map(str::to_string))
-            .or_else(|| git_discard::discarding_command(scanned).map(str::to_string)),
+            .or_else(|| git_discard::discarding_command(scanned).map(str::to_string))
+            .or_else(|| find_delete(&lower).map(str::to_string)),
     );
     // #1832: a body that cannot be read (`eval $X`, `sh -c "$X"`, `… | sh`) is
     // arbitrary code execution. A policy choice, narrow by design — see
@@ -522,6 +526,15 @@ fn tokens(cmd: &str) -> impl Iterator<Item = &str> {
     .filter(|t| !t.is_empty())
 }
 
+/// `find … -delete` removes files like `rm` does. The two words may be far
+/// apart (`find . -exec cp {} b \; -delete`), so where one command ends is not
+/// asked. `text` is already lowercase.
+fn find_delete(text: &str) -> Option<&'static str> {
+    let mut words = tokens(text);
+    words.find(|w| FIND_HEADS.contains(w))?;
+    words.any(|w| w == "-delete").then_some("find -delete")
+}
+
 /// One of `subs` right after `git`. [`git_sub`] finds the ones behind options.
 fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
     let toks: Vec<&str> = tokens(cmd).collect();
@@ -546,6 +559,9 @@ mod pr0_raises;
 
 #[cfg(test)]
 mod discard_tests;
+
+#[cfg(test)]
+mod find_tests;
 
 #[cfg(test)]
 mod spelling_tests;

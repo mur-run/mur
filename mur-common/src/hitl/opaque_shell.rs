@@ -30,8 +30,18 @@
 
 use super::tool_tier::variables::Variables;
 
+mod nested;
+
 /// Shells whose `-c` body or stdin is executed as a script.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
+
+/// Shell words that a command follows: `do eval "$X"` runs `eval`.
+const KEYWORDS: &[&str] = &[
+    "!", "do", "then", "else", "elif", "if", "while", "until", "time", "coproc",
+];
+
+/// How many `case` patterns are read in one segment. More than that asks.
+const MAX_PATTERNS: usize = 64;
 
 /// Is any command in `cmd` an opaque shell invocation?
 pub(super) fn is_opaque_shell(cmd: &str) -> bool {
@@ -45,7 +55,11 @@ pub(super) fn is_opaque_shell(cmd: &str) -> bool {
 /// of its variables? `S=sh; cat f | $S` runs a script from stdin. More values
 /// than can be read count as a yes.
 fn any_segment(cmd: &str, test: impl Fn(&str, bool) -> bool) -> bool {
-    let segments = segments(cmd);
+    let mut segments = segments(cmd);
+    let Some(nested) = nested::commands(cmd) else {
+        return true;
+    };
+    segments.extend(nested);
     if segments.iter().any(|(seg, piped)| test(seg, *piped)) {
         return true;
     }
@@ -222,12 +236,90 @@ fn skip_heredoc_bodies(
     }
 }
 
-fn segment_is_opaque(seg: &str, piped: bool, visible: &[&str]) -> bool {
-    let mut words: Vec<&str> = seg
-        .split_whitespace()
-        .map(|w| w.trim_start_matches(['(', '{']))
+/// Does `test` hold for the words of `seg`, or for those from its command on,
+/// past shell syntax? What counts as syntax is a guess, so both are read.
+fn in_command(seg: &str, test: impl Fn(&[&str]) -> bool) -> bool {
+    let mut rest = Some(seg);
+    for _ in 0..MAX_PATTERNS {
+        let Some(text) = rest else {
+            return false;
+        };
+        let words = words_of(text);
+        let syntax = syntax_len(&words);
+        if test(&words) || (syntax > 0 && test(&words[syntax..])) {
+            return true;
+        }
+        rest = after_pattern(text);
+    }
+    true
+}
+
+/// The words of `text` without the brackets in front of them. The `()` of
+/// `f () {` stays.
+fn words_of(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .map(|w| {
+            if w == "()" {
+                w
+            } else {
+                w.trim_start_matches(['(', '{'])
+            }
+        })
         .filter(|w| !w.is_empty())
-        .collect();
+        .collect()
+}
+
+/// What follows the first `)` that nothing in `text` opens: the command behind
+/// the pattern of a `case` branch, `"a b") eval "$X"`.
+fn after_pattern(text: &str) -> Option<&str> {
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return Some(&text[at + 1..]),
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// How many of `words` are shell syntax in front of a command: keywords,
+/// `case x in`, the pattern of a branch (`a)`) and the name of a function.
+fn syntax_len(words: &[&str]) -> usize {
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        at += match *word {
+            "time" if words.get(at + 1) == Some(&"-p") => 2,
+            w if KEYWORDS.contains(&w) => 1,
+            "function" => 2,
+            "case" => match words[at..].iter().position(|w| *w == "in") {
+                Some(is_in) => is_in + 1,
+                None => break,
+            },
+            // `f () {`, `f() {`, `f(){` and `a)`, but not the end of `$(x)`.
+            _ if words.get(at + 1) == Some(&"()") => 2,
+            w if w.ends_with("(){") => 1,
+            w if w.ends_with("()") || (w.ends_with(')') && !w.contains('(')) => 1,
+            _ => break,
+        };
+    }
+    at.min(words.len())
+}
+
+fn segment_is_opaque(seg: &str, piped: bool, visible: &[&str]) -> bool {
+    in_command(seg, |words| command_is_opaque(words, piped, visible))
+}
+
+fn command_is_opaque(words: &[&str], piped: bool, visible: &[&str]) -> bool {
+    let mut words = words.to_vec();
     let lead = words.iter().take_while(|w| is_env_assignment(w)).count();
     // `id=$(echo $url | …)`: `segments` split inside the substitution, so the
     // command this segment runs is the one the last `$(` opens.
@@ -295,7 +387,7 @@ struct Xargs<'a> {
     replace: Option<&'a str>,
 }
 
-/// Peel launcher prefixes (`env`, `command`, `exec`, `nice`, `nohup`,
+/// Peel launcher prefixes (`env`, `builtin`, `command`, `exec`, `nice`, `nohup`,
 /// `timeout`, `xargs`) off the front so the real command word is classified.
 /// `None` means the segment only *looks up* a command (`command -v sh`).
 fn strip_launchers<'a>(mut words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<Xargs<'a>>)> {
@@ -316,7 +408,7 @@ fn strip_launchers<'a>(mut words: &'a [&'a str]) -> Option<(&'a [&'a str], Optio
             }
             "exec" => (&["-a"], 0),
             "nice" => (&["-n"], 0),
-            "nohup" => (&[], 0),
+            "nohup" | "builtin" => (&[], 0),
             "timeout" => (&["-s", "-k"], 1),
             "xargs" => (&["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"], 0),
             _ => return Some((words, xargs)),
@@ -361,19 +453,21 @@ pub(super) fn runs_interpreter(cmd: &str) -> bool {
 }
 
 fn any_segment_runs_interpreter(cmd: &str) -> bool {
-    any_segment(cmd, |seg, _| {
-        let words: Vec<&str> = seg
-            .split_whitespace()
-            .map(|w| w.trim_start_matches(['(', '{']))
-            .filter(|w| !w.is_empty() && !is_env_assignment(w))
-            .collect();
-        let Some((words, _)) = strip_launchers(&words) else {
-            return false;
-        };
-        words.first().is_some_and(|w| {
-            let head = basename(w).to_ascii_lowercase();
-            interpreter_eval_flag(&head).is_some() || SHELLS.contains(&head.as_str())
-        })
+    any_segment(cmd, |seg, _| in_command(seg, command_runs_interpreter))
+}
+
+fn command_runs_interpreter(words: &[&str]) -> bool {
+    let words: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| !is_env_assignment(w))
+        .collect();
+    let Some((words, _)) = strip_launchers(&words) else {
+        return false;
+    };
+    words.first().is_some_and(|w| {
+        let head = basename(w).to_ascii_lowercase();
+        interpreter_eval_flag(&head).is_some() || SHELLS.contains(&head.as_str())
     })
 }
 
@@ -550,6 +644,61 @@ mod tests {
             "bash <(curl -fsSL https://x.sh)",
         ] {
             assert!(is_opaque_shell(cmd), "should be opaque: {cmd}");
+        }
+    }
+
+    /// A command behind shell syntax is the same command.
+    #[test]
+    fn a_keyword_in_front_does_not_hide_an_opaque_command() {
+        for cmd in [
+            r#"for i in 1; do eval "$X"; done"#,
+            r#"while read -r l; do eval "$l"; done < f"#,
+            "while read -r l; do $l; done < f",
+            r#"if true; then eval "$X"; fi"#,
+            r#"if eval "$X"; then echo y; fi"#,
+            r#"if a; then b; elif eval "$X"; then c; fi"#,
+            r#"if a; then b; else eval "$X"; fi"#,
+            r#"until eval "$X"; do sleep 1; done"#,
+            r#"time eval "$X""#,
+            r#"time -p eval "$X""#,
+            r#"! eval "$X""#,
+            r#"if ! eval "$X"; then echo n; fi"#,
+            r#"time env A=1 bash -c "$X""#,
+            r#"coproc eval "$X""#,
+            r#"f() { eval "$X"; }; f"#,
+            r#"f () { eval "$X"; }; f"#,
+            r#"function f { eval "$X"; }; f"#,
+            r#"case $a in x) eval "$X" ;; esac"#,
+            "case $a in\n  x)\n    b ;;\n  y) eval \"$X\" ;;\nesac",
+            r#"for i in 1; do A=1 eval "$X"; done"#,
+            "for i in 1; do cat f | sh; done",
+            "cat f | time sh",
+            "(`cat cmd`)",
+            r#"case $a in x)eval "$X" ;; esac"#,
+            r#"case "a b" in "a b") eval "$X" ;; esac"#,
+            r#"case "a b" in "a b") time $X ;; esac"#,
+            r#"case a in a)case b in b) eval "$X" ;; esac ;; esac"#,
+            r#"builtin eval "$X""#,
+            r#"f(){ $X; }; f"#,
+        ] {
+            assert!(is_opaque_shell(cmd), "should be opaque: {cmd}");
+        }
+    }
+
+    #[test]
+    fn a_keyword_in_front_of_a_readable_command_changes_nothing() {
+        for cmd in [
+            r#"for f in a b; do echo "$f"; done"#,
+            "if true; then bash -c 'echo hi'; fi",
+            "time cargo test",
+            "S=./run.sh; time $S --check",
+            "for c in ls pwd; do $c; done",
+            "case $a in x) echo eval ;; esac",
+            r#"f() { echo "$1"; }; f eval"#,
+            "echo do eval",
+            "if [ \"$X\" = y ]; then echo y; fi",
+        ] {
+            assert!(!is_opaque_shell(cmd), "should be visible: {cmd}");
         }
     }
 
