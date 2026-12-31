@@ -514,6 +514,22 @@ it.each([
   expect(log().scrollTop).toBe(cardTop - 20);
 });
 
+it("does not scroll back when scrolling is reported before a new width that moved the card", async () => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  await settle();
+  tops = { first: 90 };
+  Object.defineProperty(log(), "clientWidth", { configurable: true, value: 400 });
+  log().scrollTop = 45;
+  await act(async () => scrolled());
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(45);
+  await allow(0);
+  expect(allowed()).toEqual([]);
+});
+
 it("holds the waiting card against a scroll to the end that is still under way when more text comes", async () => {
   tops = { first: 30 };
   await ask({ h1: "first" });
