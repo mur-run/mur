@@ -195,17 +195,27 @@ fn without_old_list(text: &str, known: &[InjectedItem]) -> String {
     }
     lines.remove(0);
     let section = |item: &InjectedItem| format!("## {}\n{}", item.description, item.content_text);
-    let mut sections: Vec<String> = known.iter().map(section).collect();
+    let sections: Vec<String> = known.iter().map(section).collect();
+    let mut sections: Vec<Vec<&str>> = sections
+        .iter()
+        .map(|section| section.trim_end().lines().map(str::trim_end).collect())
+        .collect();
     // The longest first, because one skill can be the beginning of another.
-    sections.sort_by_key(|section| std::cmp::Reverse(section.trim_end().lines().count()));
+    sections.sort_by_key(|section| std::cmp::Reverse(section.len()));
     for section in &sections {
-        let section: Vec<&str> = section.trim_end().lines().map(str::trim_end).collect();
+        // How the longer ones go on. Where the text does too, it is one of those
+        // that the user edited, or else it would be gone by now.
+        let longer: Vec<&str> = sections
+            .iter()
+            .filter_map(|other| other.strip_prefix(section.as_slice()))
+            .filter_map(|rest| rest.iter().copied().find(|line| !line.is_empty()))
+            .collect();
         let found = (0..lines.len()).find(|at| {
             let mut rest = lines[*at..].iter().map(|line| line.trim_end());
             section.iter().all(|line| rest.next() == Some(*line))
-                && rest
-                    .find(|line| !line.is_empty())
-                    .is_none_or(|next| next.starts_with("# ") || next.starts_with("## "))
+                && rest.find(|line| !line.is_empty()).is_none_or(|next| {
+                    (next.starts_with("# ") || next.starts_with("## ")) && !longer.contains(&next)
+                })
         });
         if let Some(at) = found {
             lines.drain(at..at + section.len());

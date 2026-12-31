@@ -4,10 +4,14 @@ use anyhow::{Context, Result, bail};
 use mur_common::model::retry_permission_denied;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tempfile::TempPath;
 
 /// How often MUR tries before it gives up on a file that keeps changing.
 const MAX_ATTEMPTS: usize = 5;
+
+/// How long MUR waits before it believes that a file is empty.
+const EMPTY_FILE_WAIT: Duration = Duration::from_millis(100);
 
 /// Digits of the content hash in the name of a copy.
 const HASH_LEN: usize = 12;
@@ -40,22 +44,35 @@ pub fn lock(path: &Path, on_wait: impl FnOnce()) -> Result<std::fs::File> {
 /// Returns whether the file was written.
 ///
 /// What someone else saves in the meantime is not replaced: `edit` runs again,
-/// on that version. One case is not covered: a program that opens the file just
-/// before it is replaced, and writes just after, writes to the old one.
+/// on that version. An empty file is read again after [`EMPTY_FILE_WAIT`],
+/// because many programs empty a file before they write the new text.
+///
+/// Two cases are not covered. A program that opens the file just before it is
+/// replaced, and writes just after, writes to the old one. If it also emptied the
+/// file more than that wait before, `edit` never sees any of the text. And where
+/// two files cannot be swapped, see [`rename_unless_changed`].
 ///
 /// Two callers must not do this to the same file at once, so they hold a
 /// [`lock`]. Without it, each could put back what the other replaced.
 pub fn edit_text(
     path: &Path,
+    edit: impl FnMut(Option<&str>) -> Result<Option<String>>,
+) -> Result<bool> {
+    edit_text_with(path, edit, std::thread::sleep)
+}
+
+/// [`edit_text`], with a `sleep` that tests can replace.
+fn edit_text_with(
+    path: &Path,
     mut edit: impl FnMut(Option<&str>) -> Result<Option<String>>,
+    mut sleep: impl FnMut(Duration),
 ) -> Result<bool> {
     for _ in 0..MAX_ATTEMPTS {
-        let seen = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            // Any other error is not "there is nothing to lose".
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
+        let mut seen = read_text(path)?;
+        if seen.as_deref() == Some("") {
+            sleep(EMPTY_FILE_WAIT);
+            seen = read_text(path)?;
+        }
         let Some(new) = edit(seen.as_deref())? else {
             return Ok(false);
         };
@@ -68,6 +85,16 @@ pub fn edit_text(
         }
     }
     bail!("{} keeps changing, so it was left alone", path.display())
+}
+
+/// The text of the file at `path`, or `None` when there is no such file.
+fn read_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        // Any other error is not "there is nothing to lose".
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// Save `bytes` in `dir` as `<name>.<hash><ext>`, readable by its owner only,
@@ -285,6 +312,35 @@ mod tests {
         assert!(written.unwrap());
         assert_eq!(dir.text(), "saved meanwhile + block");
         assert_eq!((calls, dir.names()), (2, vec!["rules".to_string()]));
+    }
+
+    /// Many editors empty the file first and then write the new text.
+    #[test]
+    fn a_file_that_is_empty_during_a_save_is_read_again() {
+        let dir = Dir::with("");
+        let mut seen = Vec::new();
+        let written = edit_text_with(
+            &dir.file(),
+            |text| {
+                seen.push(text.map(str::to_string));
+                Ok(Some(format!("{} + block", text.unwrap())))
+            },
+            |_| fs::write(dir.file(), "saved").unwrap(),
+        );
+        assert!(written.unwrap());
+        assert_eq!(seen, [Some("saved".to_string())]);
+        assert_eq!(dir.text(), "saved + block");
+    }
+
+    #[test]
+    fn only_an_empty_file_is_waited_for_and_only_once() {
+        for (text, expected) in [("", 1), ("text", 0)] {
+            let dir = Dir::with(text);
+            let mut waits = 0;
+            let edit = |_: Option<&str>| Ok(Some("new".to_string()));
+            assert!(edit_text_with(&dir.file(), edit, |_| waits += 1).unwrap());
+            assert_eq!((waits, dir.text()), (expected, "new".to_string()));
+        }
     }
 
     #[test]
