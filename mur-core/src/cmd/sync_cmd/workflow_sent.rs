@@ -108,8 +108,9 @@ pub(super) fn clear(workflows_dir: &Path, name: &str) -> Result<()> {
 /// local file was edited from it. The other uploads can still arrive, so they
 /// stay on record.
 ///
-/// The record goes first. If this stops before the marker is written, the
-/// record does not count, which is at worst a conflict.
+/// The marker goes first. If this stops before the record is written, the base
+/// is right and the old record does not count, which is at worst a conflict.
+/// The other way round, nothing would show that `content` came from here.
 pub(super) fn adopt(workflows_dir: &Path, name: &str, content: &str) -> Result<bool> {
     let mut sent = Sent::read(workflows_dir, name);
     let sha = sha256_hex(content.as_bytes());
@@ -117,9 +118,9 @@ pub(super) fn adopt(workflows_dir: &Path, name: &str, content: &str) -> Result<b
         return Ok(false);
     };
     sent.uploads.remove(at);
-    sent.marker = content_hash(content);
-    sent.save(workflows_dir, name)?;
     mark_base(workflows_dir, name, content)?;
+    sent.marker = content_hash(content);
+    sent.save_or_warn(workflows_dir, name);
     Ok(true)
 }
 

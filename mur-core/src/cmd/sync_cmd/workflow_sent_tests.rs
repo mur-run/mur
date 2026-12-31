@@ -69,6 +69,23 @@ fn the_markers_stay_if_the_record_cannot_be_removed() {
     assert_eq!(base_sha256(dir, "demo"), sha("v1"));
 }
 
+/// Without the marker, the next pull would not know the upload as its own.
+#[test]
+fn an_adopted_upload_is_the_base_even_if_the_record_cannot_be_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    mark_synced(dir, "demo", "v1").unwrap();
+    record(dir, "a");
+    record(dir, "b");
+    let path = sent_path(dir, "demo");
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    assert!(adopt(dir, "demo", "a").unwrap());
+    assert_eq!(base_sha256(dir, "demo"), sha("a"));
+    assert!(uploads(dir).is_empty());
+}
+
 #[test]
 fn the_oldest_uploads_are_dropped() {
     let tmp = tempfile::tempdir().unwrap();

@@ -43,8 +43,9 @@ impl Respond for Rule {
         let mut state = self.0.lock().unwrap();
         if let Some(path) = &state.lock {
             let file = std::fs::File::options().write(true).open(path);
-            let free = file.is_ok_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_ok());
-            state.requests_without_lock += usize::from(free);
+            // No file yet means that nobody has taken the lock.
+            let held = file.is_ok_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err());
+            state.requests_without_lock += usize::from(!held);
         }
         if request.method.as_str() == "GET" {
             let data: Vec<_> = state
@@ -299,7 +300,8 @@ async fn nothing_is_synced_while_another_process_holds_the_lock() {
     assert!(!dir.join("demo.synced-sent").exists());
 }
 
-/// A pull wrote the file and was stopped before it wrote the markers.
+/// The state after a pull that wrote the file and was stopped before it wrote
+/// the markers.
 #[tokio::test]
 async fn an_interrupted_pull_does_not_replace_a_newer_version() {
     let server = Server::start().await;

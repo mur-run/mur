@@ -332,10 +332,11 @@ pub(super) async fn push_unsynced_workflows(
         // Check .synced marker — skip if content hasn't changed
         let synced_path = super::workflow_pull::synced_path(&workflows_dir, &name);
         // Read before the content. The lock keeps other pulls out, except
-        // those of an older MUR. They write the marker last, so this order can
-        // pair new content with an old base, which the server refuses unless
-        // it stores that base again, but not old content with a new base,
-        // which would replace the version just pulled.
+        // those of an older MUR. They write the marker last, so if one runs
+        // now, this order pairs its new content with the old base, which the
+        // server refuses unless it stores that base again. The other order
+        // could pair the old content with the new base and replace the version
+        // just pulled.
         let base = base_sha256(&workflows_dir, &name);
         let sent = Sent::read(&workflows_dir, &name);
         let content = match std::fs::read_to_string(&path) {

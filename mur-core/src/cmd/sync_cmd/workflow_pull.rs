@@ -23,7 +23,7 @@ pub(super) enum HeldBack {
     #[default]
     Nothing,
     Names(HashSet<String>),
-    /// The server's list could not be read, so any of them could be older.
+    /// The server's list was not read, so any of them could be older.
     All,
 }
 
@@ -53,7 +53,7 @@ impl HeldBack {
             return None;
         }
         let why = match self {
-            Self::All => "the server's workflows could not be read",
+            Self::All => "the server's workflows could not be pulled",
             _ => "their pull could not be completed safely",
         };
         Some(format!(
@@ -328,8 +328,8 @@ fn apply_one(
         // First, because the new file is not edited from any of them. If this
         // stops before the marker is written, they must not count. For the
         // same reason the file stays as it is if they cannot be removed.
-        workflow_sent::clear(workflows_dir, name)?;
-        let replaced = replace(mur_dir, name, &path, content, local.as_deref());
+        let replaced = workflow_sent::clear(workflows_dir, name)
+            .and_then(|()| replace(mur_dir, name, &path, content, local.as_deref()));
         // A conflict says the server's version is in use, so it is reported
         // only once that is true. A failure still names the saved copy.
         let raced = match &backup {
