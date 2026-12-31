@@ -176,8 +176,10 @@ not the cause — `--start-server` succeeds over it.
 any command that names `cargo` or `sccache`, and keeps it up until the command
 ends. This is best effort: when the server does not start within 15 seconds, the
 command runs anyway. It looks only at the command line: a script or `make` that
-calls `cargo` inside is not covered. For those, outside an agent, or with an older runtime,
-start it once yourself with the same environment the build will use:
+calls `cargo` inside is not covered, and neither is a build that goes on in the
+background after the shell of the command has ended. For those, outside an
+agent, or with an older runtime, start it once yourself with the same
+environment the build will use:
 
 ```bash
 sccache --start-server

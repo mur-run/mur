@@ -129,13 +129,21 @@ impl ServerId {
 #[derive(Default)]
 struct SocketState {
     /// Commands that are running now, not those still waiting for a check.
+    /// One ends with its shell: a build it leaves behind is not counted.
     running: usize,
-    /// The last server seen, and whether to keep it up.
-    last: Option<(ServerId, bool)>,
+    /// The last server we started.
+    ours: Option<ServerId>,
+    /// The last other server seen, and whether to keep it up.
+    other: Option<(ServerId, bool)>,
 }
 
 #[cfg(unix)]
 static SOCKETS: Mutex<Option<HashMap<String, SocketState>>> = Mutex::new(None);
+
+/// Held while a server is started, so that commands which begin together start
+/// one and not one each.
+#[cfg(unix)]
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(unix)]
 fn with_state<T>(socket: &str, f: impl FnOnce(&mut SocketState) -> T) -> T {
@@ -144,32 +152,27 @@ fn with_state<T>(socket: &str, f: impl FnOnce(&mut SocketState) -> T) -> T {
     f(sockets.entry(socket.to_owned()).or_default())
 }
 
-/// Whether to keep up the server on `socket`. One not seen before may have
+/// Whether to keep up the server on `socket`. One that is not ours may have
 /// been started by a compile of any running command, so it is kept only when
-/// there is none. The answer stands while commands run.
+/// there was none as it was first seen.
 #[cfg(unix)]
 fn keeps(socket: &str) -> bool {
+    let Some(id) = ServerId::at(socket) else {
+        return false;
+    };
     with_state(socket, |state| {
-        let Some(id) = ServerId::at(socket) else {
-            return false;
-        };
-        match state.last {
+        if state.ours == Some(id) {
+            return true;
+        }
+        match state.other {
             Some((seen, keep)) if seen == id => keep,
             _ => {
                 let keep = state.running == 0;
-                state.last = Some((id, keep));
+                state.other = Some((id, keep));
                 keep
             }
         }
     })
-}
-
-/// Record that the server on `socket` is one we started.
-#[cfg(unix)]
-fn keep_ours(socket: &str) {
-    with_state(socket, |state| {
-        state.last = ServerId::at(socket).map(|id| (id, true));
-    });
 }
 
 /// Counts a command as running until it is dropped.
@@ -187,15 +190,7 @@ impl Running {
 #[cfg(unix)]
 impl Drop for Running {
     fn drop(&mut self) {
-        with_state(&self.0, |state| {
-            state.running -= 1;
-            // No `make` is left that could wait for the server.
-            if state.running == 0
-                && let Some((_, keep)) = &mut state.last
-            {
-                *keep = true;
-            }
-        });
+        with_state(&self.0, |state| state.running -= 1);
     }
 }
 
@@ -291,7 +286,8 @@ enum Check {
     /// The server answered, or was started, and is listening.
     Up,
     Failed,
-    /// A compile may have started this server; see [`SocketState`].
+    /// We did not start this server, and a compile may have; see
+    /// [`SocketState`].
     NotOurs,
     NoSccache,
 }
@@ -322,18 +318,51 @@ async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
     // Also after the request: a server that exits at that moment is not
     // started again by `--show-stats`, which still exits 0.
     if check != Check::NoSccache && !is_listening(socket).await {
-        check = call_sccache("--start-server", START_TIMEOUT, socket, env).await;
-        if check == Check::Up {
-            keep_ours(socket);
-        } else if check == Check::Failed && is_listening(socket).await && keeps(socket) {
-            // Another command started one at the same moment.
-            check = call_sccache("--show-stats", REQUEST_TIMEOUT, socket, env).await;
-        }
+        check = start(socket, env).await;
     }
     if check == Check::Up && !is_listening(socket).await {
         return Check::Failed;
     }
     check
+}
+
+/// Start a server and put it on `socket`. It starts on a path that only we use:
+/// sccache replaces a socket that is there, so after a start on `socket` itself
+/// the server there could be the one of a compile that started at that moment.
+#[cfg(unix)]
+async fn start(socket: &str, env: &[(String, String)]) -> Check {
+    let _starting = STARTING.lock().await;
+    if is_listening(socket).await {
+        // Another command was first, or a compile. The next check, which is
+        // soon, tells which.
+        return Check::NotOurs;
+    }
+    // In the same directory for the rename, and short: the length of a socket
+    // path is limited.
+    let own = Path::new(socket).with_file_name(format!("n{}", std::process::id()));
+    let Some(own) = own.to_str() else {
+        return Check::Failed;
+    };
+    let check = call_sccache("--start-server", START_TIMEOUT, own, env).await;
+    if check != Check::Up {
+        return check;
+    }
+    let Some(id) = ServerId::at(own) else {
+        return Check::Failed;
+    };
+    if is_listening(socket).await {
+        // Without its socket ours is out of reach and exits when idle.
+        let _ = std::fs::remove_file(own);
+        return Check::NotOurs;
+    }
+    // Before the rename, so that no other command takes it for a foreign one.
+    with_state(socket, |state| state.ours = Some(id));
+    if let Err(e) = std::fs::rename(own, socket) {
+        tracing::warn!(socket, error = %e, "sccache socket not moved into place");
+        let _ = std::fs::remove_file(own);
+        return Check::Failed;
+    }
+    Check::Up
 }
 
 /// One `sccache` call; [`Check::Up`] when it succeeded.
@@ -343,6 +372,7 @@ async fn call_sccache(arg: &str, limit: Duration, socket: &str, env: &[(String, 
         .arg(arg)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env(SOCKET_KEY, socket)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
