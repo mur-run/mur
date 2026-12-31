@@ -292,10 +292,11 @@ fn a_forged_request_gets_no_approval_card_on_the_phone() {
     signed(request("rm -rf ~/data"));
     let forged = unsigned(request("ls"));
     // serde reads a struct from an array too; indexing one by name panics.
+    // Signed and under its own id, so only the check for an object stops it.
     let array = serde_json::json!([
-        "h1", "AH", "destructive", "sh", { "command": "ls" }, "s0", "mur", 1000, "tidy"
+        "h2", "AH", "destructive", "sh", { "command": "ls" }, "s0", "mur", 1000, "tidy"
     ]);
-    unsigned(array);
+    signed(array);
     unsigned(serde_json::json!("not a request"));
 
     let query = |since| channel_query(tmp.path(), "events", Some(ch.id.clone()), since).unwrap();

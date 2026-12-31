@@ -141,6 +141,9 @@ pub(super) async fn execute_step(
         k
     };
 
+    // The id is the workflow author's text: it must not redraw the terminal.
+    let shown_sid = inline(&sid);
+
     // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded;
     // a step `--rerun` did not name never runs (#2954) ──
     if attempt == 0
@@ -156,7 +159,7 @@ pub(super) async fn execute_step(
                 return *failed;
             }
         };
-        eprintln!("  Step {sid}: already completed (resume) — skipping");
+        eprintln!("  Step {shown_sid}: already completed (resume) — skipping");
         // #2954: hand the recorded output on, or dependents run blind.
         if let Some(warning) = warning {
             eprintln!("  warning: {warning}");
@@ -173,7 +176,7 @@ pub(super) async fn execute_step(
     emit(StepEventKind::Started, TokenUsage::default(), None);
 
     if rerun > 0 {
-        eprintln!("  Step {sid}: re-running (rerun {rerun}) — earlier results kept");
+        eprintln!("  Step {shown_sid}: re-running (rerun {rerun}) — earlier results kept");
     }
 
     // ── Delegation (v3d-2): dial a specialist via `channel/delegate`; the
@@ -251,7 +254,7 @@ pub(super) async fn execute_step(
             let answer =
                 asked.answer_command(cid, decision.hitl_id.as_deref().unwrap_or("<hitl_id>"));
             let text = format!("{}\n{asked}\n{answer}", decision.reason);
-            eprintln!("  Step {sid}: {}", text.replace('\n', "\n    "));
+            eprintln!("  Step {shown_sid}: {}", text.replace('\n', "\n    "));
             emit(StepEventKind::Blocked, TokenUsage::default(), None);
             return StepResult {
                 exit_code: 0,
@@ -266,7 +269,10 @@ pub(super) async fn execute_step(
             };
         }
         if !decision.allow {
-            eprintln!("  Step {sid}: gate denied ({})", decision.reason);
+            eprintln!(
+                "  Step {shown_sid}: gate denied ({})",
+                inline(&decision.reason)
+            );
             emit(
                 StepEventKind::Failed,
                 TokenUsage::default(),
@@ -288,7 +294,7 @@ pub(super) async fn execute_step(
         let now_hash =
             crate::hitl::pin::action_hash(tool, &req.tool_input, cid, &sid, CONTROL_PLANE_AGENT);
         if !decision.action_hash.is_empty() && now_hash != decision.action_hash {
-            eprintln!("  Step {sid}: hitl_drift at execute boundary — refusing");
+            eprintln!("  Step {shown_sid}: hitl_drift at execute boundary — refusing");
             emit(
                 StepEventKind::Failed,
                 TokenUsage::default(),
@@ -316,7 +322,7 @@ pub(super) async fn execute_step(
             {
                 asked.action.is_some()
                     && dialoguer::Confirm::new()
-                        .with_prompt(format!("Step {}: run this?", inline(&sid)))
+                        .with_prompt(format!("Step {shown_sid}: run this?"))
                         .default(true)
                         .interact()
                         .unwrap_or(false)
@@ -334,7 +340,7 @@ pub(super) async fn execute_step(
             // blocked; interactively it is a refusal the human just gave.
             let refused = std::io::IsTerminal::is_terminal(&std::io::stdin());
             eprintln!(
-                "  Step {sid}: needs_approval and {} — not run. Re-run interactively, or with `--yes` to auto-approve.",
+                "  Step {shown_sid}: needs_approval and {} — not run. Re-run interactively, or with `--yes` to auto-approve.",
                 if refused { "declined" } else { "nobody to ask" }
             );
             emit(
