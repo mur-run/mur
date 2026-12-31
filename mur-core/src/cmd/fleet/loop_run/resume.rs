@@ -35,6 +35,8 @@ use mur_common::skill::manifest::ProcedureStep;
 
 #[path = "resume_damaged.rs"]
 mod damaged;
+#[path = "resume_reentry.rs"]
+mod reentry;
 
 use super::checkpoint::{self, Checkpoint};
 use super::pause_events::{FleetRunPayload, NoteClassification, RunBounds, classify_note_payload};
@@ -42,6 +44,7 @@ use super::{FleetBounds, LoopStop, run_lock};
 use crate::cmd::fleet::{control, store};
 use crate::executor::delegation::cwd::RunCwd;
 use damaged::checked_resume;
+pub(super) use reentry::under_way;
 
 /// What the loop re-enters with instead of fresh state (design §5.4 step 5).
 #[derive(Debug, Clone)]
@@ -457,35 +460,6 @@ pub async fn cmd_fleet_resume(mur_home: &Path, name: &str) -> Result<()> {
         println!("Paused again. Continue with `mur fleet resume {name}`.");
     }
     Ok(())
-}
-
-/// The goal and job a re-entered iteration runs. The checkpoint's job is
-/// re-used as it stands — still `Running`, never claimed again — so the queue
-/// does not hand this iteration a second job (design §5.4). `None` when that
-/// job has since left `Running` (cancelled by hand): it is not revived, and the
-/// stored plan is that job's, so nothing is left to re-enter.
-pub(super) fn reentered_goal(
-    mur_home: &Path,
-    name: &str,
-    standing_goal: &str,
-    r: &ResumeFrom,
-) -> Result<Option<(String, Option<mur_common::fleet::Job>)>> {
-    let Some(job_id) = r.job_id.as_deref() else {
-        return Ok(Some((standing_goal.to_string(), None)));
-    };
-    let job = crate::cmd::fleet::jobs::list_jobs_raw(mur_home, name)?
-        .into_iter()
-        .find(|j| j.id == job_id && j.status == mur_common::fleet::JobStatus::Running);
-    Ok(job.map(|j| (j.text.clone(), Some(j))))
-}
-
-/// End the record of a paused iteration that will not be re-entered, or
-/// `mur fleet status` keeps showing it as paused.
-pub(super) fn close_iteration(mur_home: &Path, name: &str, run_id: &str, iteration: u32) {
-    let id = format!("{run_id}-{iteration}");
-    let _ = crate::run_status::store::update_in_fleet(mur_home, name, &id, |r| {
-        r.state = crate::run_status::State::Stopped
-    });
 }
 
 /// The idempotency key of the `run_resumed` that ends one pause.

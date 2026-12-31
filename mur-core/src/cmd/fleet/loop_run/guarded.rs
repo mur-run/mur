@@ -75,7 +75,7 @@ async fn run_guarded_inner(
     run_id: Option<String>,
     goal_override: Option<String>,
     cwd: Option<RunCwd>,
-    mut resume: Option<super::resume::ResumeFrom>,
+    resume: Option<super::resume::ResumeFrom>,
 ) -> Result<(LoopStop, u32, f64)> {
     // A run that could not sign is refused before it takes anything (#2531).
     crate::cmd::fleet::sign_preflight::require_signing(
@@ -194,6 +194,12 @@ async fn run_guarded_inner(
     let start_seq = resume.as_ref().map_or(last_seq, |r| r.start_seq);
     let mut unsourced_reports = UnsourcedReports::default();
     let mut iteration = resume.as_ref().map_or(0, |r| r.iteration);
+    // Before `commit_resume`: until then the pause keeps the job from being
+    // reconciled away, and an error here leaves the run resumable.
+    let mut reentry = match &resume {
+        Some(r) => super::resume::under_way(mur_home, name, &fleet.goal, r, &mut iteration)?,
+        None => None,
+    };
     // Stuck-detection is not reset by a pause: the age carries over.
     let mut last_progress = match &resume {
         Some(r) => clock::Stopwatch::resumed(r.stuck_elapsed),
@@ -332,11 +338,11 @@ async fn run_guarded_inner(
                 active_elapsed: start.elapsed(),
                 stuck_elapsed: last_progress.elapsed(),
                 start_seq,
-                job_id: resume.as_ref().and_then(|r| r.job_id.as_deref()),
+                job_id: reentry.as_ref().and_then(|r| r.job_id()),
                 goal_override: goal_override_text.as_deref(),
                 bounds: &bounds,
                 target_cwd: target_cwd_text.as_deref(),
-                procedure: resume
+                procedure: reentry
                     .as_ref()
                     .map(|r| r.procedure.as_slice())
                     .unwrap_or_default(),
@@ -355,7 +361,7 @@ async fn run_guarded_inner(
         // costs nothing. Stuck-detection cannot stand in for this: a member
         // replying "what should I run?" counts as progress, so `stuck` resets
         // and the loop runs to the iteration cap.
-        let holds_job = resume.as_ref().is_some_and(|r| r.job_id.is_some());
+        let holds_job = reentry.as_ref().is_some_and(|r| r.job.is_some());
         if queue_fed
             && goal_override_text.is_none()
             && !holds_job
@@ -412,26 +418,16 @@ async fn run_guarded_inner(
         // Drain job queue: oldest queued job is this iteration's goal; else standing goal.
         // A resumed iteration reuses the job it claimed and the plan it was
         // running; it neither claims again nor asks the router again (§5.4).
-        let reentry = resume.take();
-        let (iter_goal, mut active_job) = match reentry.as_ref() {
-            None => iteration_goal(mur_home, name, &fleet.goal)?,
-            Some(r) => match super::resume::reentered_goal(mur_home, name, &fleet.goal, r)? {
-                Some(work) => work,
-                None => {
-                    // Its job was settled during the pause, so that iteration
-                    // is over. The next one needs an id of its own: under this
-                    // one the job's finished steps would pass for its own.
-                    super::resume::close_iteration(mur_home, name, &run_id, iteration);
-                    iteration += 1;
-                    continue;
-                }
-            },
-        };
-        let stored_plan = reentry.filter(|r| !r.procedure.is_empty()).map(|r| {
-            mur_common::skill::manifest::Procedure {
-                variables: vec![],
-                steps: r.procedure,
+        let (iter_goal, mut active_job, steps) = match reentry.take() {
+            Some(r) => (r.goal, r.job, r.procedure),
+            None => {
+                let (goal, job) = iteration_goal(mur_home, name, &fleet.goal)?;
+                (goal, job, vec![])
             }
+        };
+        let stored_plan = (!steps.is_empty()).then(|| mur_common::skill::manifest::Procedure {
+            variables: vec![],
+            steps,
         });
 
         // A cancel can take the last queued job after the look at the queue
