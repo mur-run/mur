@@ -7,7 +7,6 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage("relayApiKey") private var relayApiKey: String = ""
-    @AppStorage("relayPairToken") private var relayPairToken: String = ""
 
     private let relayWsUrl = "wss://relay.mur.run/api/v1/relay/mobile/ws"
 
@@ -30,23 +29,15 @@ struct SettingsSheet: View {
                     SecureField("MUR API key (mur_…)", text: $relayApiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Pairing token from QR code", text: $relayPairToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
                     Button("Connect via relay") {
-                        guard !relayApiKey.isEmpty, !relayPairToken.isEmpty else { return }
-                        model.connectRelay(
-                            relayWsUrl: relayWsUrl,
-                            apiKey: relayApiKey,
-                            pairToken: relayPairToken
-                        )
+                        model.connectRelay(relayWsUrl: relayWsUrl, apiKey: relayApiKey)
                         dismiss()
                     }
-                    .disabled(relayApiKey.isEmpty || relayPairToken.isEmpty)
+                    .disabled(relayApiKey.isEmpty || !model.isPaired)
                 } header: {
                     Text("Relay (connect away from home Wi-Fi)")
                 } footer: {
-                    Text("Get your API key at app.mur.run → Settings → API Keys.")
+                    Text("Pair on the same Wi-Fi as your Mac first. Get your API key at app.mur.run → Settings → API Keys.")
                         .font(.footnote)
                 }
 

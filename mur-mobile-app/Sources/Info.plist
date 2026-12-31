@@ -34,7 +34,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talk to your MUR agent by voice.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Voice is transcribed on-device to send messages to your MUR agent.</string>
+	<string>Your speech is recognized on this iPhone and on your Mac. It is not sent to Apple.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>LSRequiresIPhoneOS</key>
