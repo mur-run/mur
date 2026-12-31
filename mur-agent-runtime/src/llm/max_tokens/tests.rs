@@ -120,6 +120,7 @@ fn reads_the_maximum_a_refusal_names() {
 
 /// Answers from a script and records the ceiling each call arrived with.
 struct Script {
+    first_pair: Option<tokio::sync::Barrier>,
     seen: Mutex<Vec<Option<u32>>>,
     replies: Mutex<VecDeque<Result<StopReason, &'static str>>>,
 }
@@ -127,7 +128,16 @@ struct Script {
 #[async_trait]
 impl LlmClient for Script {
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.seen.lock().unwrap().push(req.max_tokens);
+        let attempt = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(req.max_tokens);
+            seen.len()
+        };
+        if let Some(barrier) = &self.first_pair
+            && attempt <= 2
+        {
+            barrier.wait().await;
+        }
         let next = self.replies.lock().unwrap().pop_front();
         match next.unwrap_or(Ok(StopReason::EndTurn)) {
             Err(body) => Err(LlmError::Rejected(400, body.into())),
@@ -176,6 +186,7 @@ async fn run(
     requests: &[Option<u32>],
 ) -> (Vec<Option<u32>>, bool) {
     let script = Arc::new(Script {
+        first_pair: None,
         seen: Default::default(),
         replies: Mutex::new(replies.into()),
     });
@@ -204,6 +215,55 @@ async fn a_refused_ceiling_is_replaced_by_the_named_maximum() {
     let (seen, ok) = run(e, vec![Err(TOO_HIGH)], &[None, None]).await;
     assert_eq!(seen, [Some(90_000), Some(8_192), Some(8_192)]);
     assert!(ok);
+}
+
+#[tokio::test]
+async fn concurrent_refusals_keep_the_smaller_maximum() {
+    const LOW: &str = "max_tokens: 64000 > 8192, which is the maximum allowed";
+    const HIGH: &str = "max_tokens: 64000 > 16384, which is the maximum allowed";
+    for (name, first, second, first_retry) in [
+        ("high-first", HIGH, LOW, 16_384),
+        ("low-first", LOW, HIGH, 8_192),
+    ] {
+        let e = entry_for(name, "claude", "small");
+        let home = home_with_catalog();
+        // Both requests are in flight before the script gives either answer.
+        // With join! each refusal runs through to its retry before the next.
+        let script = Arc::new(Script {
+            first_pair: Some(tokio::sync::Barrier::new(2)),
+            seen: Default::default(),
+            replies: Mutex::new([Err(first), Ok(StopReason::EndTurn), Err(second)].into()),
+        });
+        let client = with_output_ceiling(script.clone(), &e, home.path());
+        let (a, b) = tokio::join!(
+            client.generate(LlmRequest::default()),
+            client.generate(LlmRequest::default())
+        );
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(
+            *script.seen.lock().unwrap(),
+            [Some(64_000), Some(64_000), Some(first_retry), Some(8_192)],
+            "{name}"
+        );
+        assert_eq!(learned(&e).max, Some(8_192));
+    }
+}
+
+#[tokio::test]
+async fn the_last_refusal_teaches_the_next_call_without_another_retry() {
+    let e = entry_for("last-refusal", "claude", "big");
+    let replies = vec![
+        Err("max_tokens: 128000 > 64000, which is the maximum allowed"),
+        Err("max_tokens: 64000 > 32768, which is the maximum allowed"),
+        Err("max_tokens: 32768 > 8192, which is the maximum allowed"),
+    ];
+    let (seen, ok) = run(e.clone(), replies, &[None]).await;
+    assert!(!ok);
+    assert_eq!(seen, [Some(128_000), Some(64_000), Some(32_768)]);
+
+    let (seen, ok) = run(e, vec![], &[None]).await;
+    assert!(ok);
+    assert_eq!(seen, [Some(8_192)]);
 }
 
 #[tokio::test]
