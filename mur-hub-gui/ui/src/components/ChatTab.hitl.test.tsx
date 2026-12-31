@@ -477,16 +477,67 @@ it("keeps the waiting card in place when a new width wraps the text above it", a
   expect(log().scrollTop).toBe(50);
 });
 
-it("does not take back what the reader scrolls while the log changes its size", async () => {
+it.each([
+  ["scrolling, then the size", [scrolled, () => reportSize()]],
+  ["size, then the scrolling", [() => reportSize(), scrolled]],
+  ["a draw of the chat, before both", [() => handlers.get("chat-delta")!({ payload: thought }), scrolled, () => reportSize()]],
+])("does not take back what the reader scrolls while the log changes its size (noticed by: %s)", async (_, notices) => {
   tops = { first: 80 };
   await ask({ h1: "first" });
   log().scrollTop = 60;
   await act(async () => scrolled());
+  await settle();
   Object.defineProperty(log(), "clientHeight", { configurable: true, value: 90 });
   log().scrollTop = 45;
-  await act(async () => scrolled());
-  await act(async () => reportSize());
+  for (const notice of notices) await act(async () => notice());
   expect(log().scrollTop).toBe(45);
+  // Who moved the card cannot be told apart then, so it takes no click for a while.
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await settle();
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
+});
+
+it.each([
+  ["down, and the browser makes up for a part of it", 130, 70],
+  ["up, and the log is now so short that it scrolls by itself", 40, 35],
+])("keeps the waiting card in place when a new width moves it %s", async (_, cardTop, scrollTop) => {
+  tops = { first: 80 };
+  await ask({ h1: "first" });
+  log().scrollTop = 60;
+  await act(async () => scrolled());
+  tops = { first: cardTop };
+  Object.defineProperty(log(), "clientWidth", { configurable: true, value: 400 });
+  log().scrollTop = scrollTop;
+  await act(async () => reportSize());
+  expect(log().scrollTop).toBe(cardTop - 20);
+});
+
+it("holds the waiting card against a scroll to the end that is still under way when more text comes", async () => {
+  tops = { first: 30 };
+  await ask({ h1: "first" });
+  log().scrollTop = 15; // not reported yet, and the log keeps its size
+  await say("more");
+  expect(log().scrollTop).toBe(0);
+});
+
+it("takes a click 800 ms after the last of several moves, not after the first", async () => {
+  keepLogFromScrolling();
+  tops = { first: 10 };
+  await ask({ h1: "first" });
+  await settle();
+  for (const top of [20, 30, 40]) {
+    tops = { first: top };
+    await act(async () => reportSize());
+    await wait(100);
+  }
+  await wait(690);
+  await allow(0);
+  expect(allowed()).toEqual([]);
+  await wait(20);
+  await allow(0);
+  expect(allowed()).toEqual(["h1"]);
 });
 
 /** Answers the first of two cards with "don't ask again this session", which then
