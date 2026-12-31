@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::app::App;
+use super::notify::{call_label, notify_about};
+use super::persist::ChannelMeta;
 use super::stream::StreamMsg;
 use crate::a2a_dial::{DialMode, dial_method};
 
@@ -134,7 +136,8 @@ pub(super) type End = Result<Reply, Stop>;
 #[derive(Debug, Clone)]
 pub(super) struct BgTurn {
     pub task_id: String,
-    pub channel_id: String,
+    /// The conversation it belongs to, which is not the one in front.
+    pub channel: ChannelMeta,
     pub started: Instant,
     pub owner: Owner,
     /// The stream ended before `turn/background` answered; settled when it
@@ -175,7 +178,7 @@ impl BgTurns {
         self.turns.iter()
     }
     pub fn in_channel(&self, channel_id: &str) -> bool {
-        self.turns.iter().any(|t| t.channel_id == channel_id)
+        self.turns.iter().any(|t| t.channel.id == channel_id)
     }
     /// Turns whose reply only this murmur can save (or may have to, until
     /// `turn/background` answers): quitting loses it.
@@ -277,7 +280,7 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
     let Some(task_id) = app.current_task_id.clone() else {
         return Err("no agent turn is running in the foreground".into());
     };
-    let Some(channel) = app.channel.as_ref().map(|c| c.id.clone()) else {
+    let Some(channel) = app.channel.clone() else {
         // A turn always persists its user line first, so this is a turn
         // whose append failed; the runtime has nowhere to write the reply.
         return Err("this turn has no channel to finish in — Esc Esc cancels it".into());
@@ -288,7 +291,7 @@ pub(super) fn detach_turn(app: &mut App, tx: &mpsc::Sender<StreamMsg>) -> Result
     let reply_to_seq = app.answered_seq();
     app.bg_turns.insert(BgTurn {
         task_id: task_id.clone(),
-        channel_id: channel,
+        channel,
         started: app.turn_started.unwrap_or_else(Instant::now),
         owner: Owner::Pending,
         ended: None,
@@ -437,7 +440,7 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
     let Some(t) = app.bg_turns.remove(task_id) else {
         return;
     };
-    let handle = super::persist::handle_for(&app.home, &t.channel_id);
+    let handle = super::persist::handle_for(&app.home, &t.channel.id);
     if t.owner == Owner::Murmur {
         let (text, stamp, idem) = murmur_write(task_id, &end, lost);
         let extras = super::persist::AppendExtras {
@@ -450,7 +453,7 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             declined: !lost && end.as_ref().is_ok_and(|r| r.declined),
             ..Default::default()
         };
-        let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel_id)
+        let written = super::persist::Session::open_existing(&app.home, &app.agent, &t.channel.id)
             .and_then(|mut s| s.append_keyed("agent", &text, extras));
         if let Err(e) = written {
             app.push_system(format!("background reply for {handle} not saved: {e:#}"));
@@ -460,17 +463,17 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
         Ok(_) => "finished".to_string(),
         Err(e) => format!("ended: {}", e.cause),
     };
-    let here = app.channel.as_ref().is_some_and(|c| c.id == t.channel_id);
+    let here = app.channel.as_ref().is_some_and(|c| c.id == t.channel.id);
     // Reload only an idle pane: a turn running in front owns the transcript.
     if here && !app.streaming {
-        if let Err(e) = app.switch_channel(&t.channel_id) {
+        if let Err(e) = app.switch_channel(&t.channel.id) {
             app.push_system(format!("could not reload {handle}: {e:#}"));
         }
         app.push_system(format!("background turn {what}"));
     } else if here {
         // #2748 review: the turn in front owns the pane; show the reply
         // when it ends instead of pointing at the channel already open.
-        app.bg_turns.defer_reload(&t.channel_id);
+        app.bg_turns.defer_reload(&t.channel.id);
         app.push_system(format!(
             "background turn {what} — its reply shows when this turn ends"
         ));
@@ -483,7 +486,7 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
         };
         let took_ms = u64::try_from(t.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         app.bg_turns.push_ended(Ended {
-            channel_id: t.channel_id.clone(),
+            channel_id: t.channel.id.clone(),
             state,
             took_ms,
         });
@@ -491,9 +494,7 @@ fn settle(app: &mut App, task_id: &str, end: End, lost: bool) {
             "background turn in {handle} {what} — /channels {handle} to read it"
         ));
     }
-    if !app.focused {
-        super::notify::notify_unfocused(&app.agent, &format!("Background turn {what}"));
-    }
+    notify_about(app, Some(&t.channel), &format!("Background turn {what}"));
 }
 
 /// What murmur writes for a backgrounded turn it owns: `(text, stamp, key)`.
@@ -564,14 +565,13 @@ pub(super) fn on_hitl(
         return true;
     }
     let tool = &req.tool_name;
-    let handle = super::persist::handle_for(&app.home, &t.channel_id);
+    let handle = super::persist::handle_for(&app.home, &t.channel.id);
     app.push_system(format!(
         "{WAITING_MARKER} background turn in {handle} wants approval for `{tool}` — \
          /channels {handle}, then /approve or /deny"
     ));
-    if !app.focused {
-        super::notify::notify_unfocused(&app.agent, &format!("Tool approval needed: {tool}"));
-    }
+    let message = format!("Approval needed: {}", call_label(req));
+    notify_about(app, Some(&t.channel), &message);
     true
 }
 
@@ -644,14 +644,14 @@ pub(super) async fn parked_now(app: &App) -> Parked {
 pub(super) fn list_lines(app: &App, parked: &Parked, now: Instant) -> Vec<String> {
     let handle = |id: &str| super::persist::handle_for(&app.home, id);
     let live = app.bg_turns.iter().map(|t| {
-        let state = if parked.in_channel(&t.channel_id).next().is_some() {
+        let state = if parked.in_channel(&t.channel.id).next().is_some() {
             BgState::Blocked
         } else {
             BgState::Running
         };
         let ms = now.saturating_duration_since(t.started).as_millis();
         let age = super::call_summary::fmt_duration(u64::try_from(ms).unwrap_or(u64::MAX));
-        format!("turn {} {} {age}", handle(&t.channel_id), state.word())
+        format!("turn {} {} {age}", handle(&t.channel.id), state.word())
     });
     let ended = app.bg_turns.ended().iter().map(|e| {
         let h = handle(&e.channel_id);
