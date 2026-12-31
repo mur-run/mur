@@ -79,6 +79,22 @@ impl RealSccache {
     fn is_up(&self) -> bool {
         std::os::unix::net::UnixStream::connect(self.socket()).is_ok()
     }
+
+    /// Changes when another server takes over: each one makes its own socket.
+    fn server_id(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(self.socket()).unwrap().ino()
+    }
+}
+
+/// Whether a server listens on `socket` within `limit`.
+async fn comes_up(socket: &std::path::Path, limit: Duration) -> bool {
+    let up = || std::os::unix::net::UnixStream::connect(socket).is_ok();
+    let t0 = std::time::Instant::now();
+    while !up() && t0.elapsed() < limit {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    up()
 }
 
 impl Drop for RealSccache {
@@ -123,15 +139,86 @@ async fn a_held_server_outlives_its_idle_timeout() {
     let Some(s) = RealSccache::new(&[("SCCACHE_IDLE_TIMEOUT", "4")]) else {
         return;
     };
-    let hold = hold_every(Duration::from_secs(1), "cargo build", &s.env).await;
+    let hold = hold_for("cargo build", &s.env).await;
+    let first = s.server_id();
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(s.is_up(), "the server exited during the build");
+    assert_eq!(s.server_id(), first, "the server was replaced mid-build");
     drop(hold);
     let dropped = std::time::Instant::now();
     while s.is_up() && dropped.elapsed() < Duration::from_secs(30) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(!s.is_up(), "the server was kept up after the build");
+}
+
+/// A first check that fails must not leave the whole build without a server.
+#[tokio::test]
+async fn a_failed_first_check_is_tried_again() {
+    let Some(mut s) = RealSccache::new(&[]) else {
+        return;
+    };
+    // The socket cannot be made while a file is in the place of its directory.
+    let late = s.dir.path().join("late");
+    std::fs::write(&late, "").unwrap();
+    let socket = late.join(SOCKET_FILE);
+    s.env.push((
+        SOCKET_KEY.to_string(),
+        socket.to_string_lossy().into_owned(),
+    ));
+    let hold = hold_for("cargo build", &s.env).await;
+    assert!(hold.is_some());
+    assert!(!comes_up(&socket, Duration::ZERO).await);
+    std::fs::remove_file(&late).unwrap();
+    std::fs::create_dir(&late).unwrap();
+    let recovered = comes_up(&socket, Duration::from_secs(20)).await;
+    drop(hold);
+    let _ = std::process::Command::new("sccache")
+        .arg("--stop-server")
+        .env(SOCKET_KEY, &socket)
+        .output();
+    assert!(recovered, "no server after the first check failed");
+}
+
+/// `--show-stats` exits 0 when the server goes away under it, and starts none.
+#[tokio::test]
+async fn a_server_that_exits_during_the_check_is_replaced() {
+    let Some(s) = RealSccache::new(&[]) else {
+        return;
+    };
+    let old = std::os::unix::net::UnixListener::bind(s.socket()).unwrap();
+    // Takes the connect that finds it, then exits.
+    let exits = std::thread::spawn(move || drop(old.accept()));
+    let _hold = hold_for("cargo build", &s.env).await;
+    exits.join().unwrap();
+    assert!(
+        comes_up(&s.socket(), Duration::from_secs(20)).await,
+        "no server after the old one exited"
+    );
+}
+
+/// A server that accepts but never answers must not hold the command back for
+/// the whole call timeout.
+#[tokio::test]
+async fn a_hung_server_delays_the_command_only_briefly() {
+    let Some(s) = RealSccache::new(&[]) else {
+        return;
+    };
+    let _hung = std::os::unix::net::UnixListener::bind(s.socket()).unwrap();
+    let t0 = std::time::Instant::now();
+    let hold = hold_for("grep -rn cargo docs", &s.env).await;
+    assert!(hold.is_some());
+    assert!(t0.elapsed() < CALL_TIMEOUT, "waited {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_short_idle_timeout_shortens_the_interval() {
+    let at = |v: &str| keep_alive_interval(&env(&[(IDLE_TIMEOUT_KEY, v)]));
+    assert_eq!(keep_alive_interval(&[]), KEEP_ALIVE);
+    assert_eq!(at("60"), Duration::from_secs(20));
+    assert_eq!(at("7200"), KEEP_ALIVE);
+    assert_eq!(at("0"), KEEP_ALIVE, "0 turns the timeout off");
+    assert_eq!(at("soon"), KEEP_ALIVE);
 }
 
 /// A server runs the compilers in the sandbox it was started in, so the next

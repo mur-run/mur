@@ -173,9 +173,10 @@ server started first, 0 in 16. A socket file left behind by a killed server is
 not the cause — `--start-server` succeeds over it.
 
 **Fix** — the agent bash tool starts the server on the agent's socket before
-any command that runs `cargo` or `sccache`, and keeps it up until the command
-ends. Outside an agent, or with an older runtime, start it once yourself
-with the same environment the build will use:
+any command that names `cargo` or `sccache`, and keeps it up until the command
+ends. It looks only at the command line: a script or `make` that calls `cargo`
+inside is not covered. For those, outside an agent, or with an older runtime,
+start it once yourself with the same environment the build will use:
 
 ```bash
 sccache --start-server
@@ -197,10 +198,11 @@ the pipe of make's jobserver open, and `make` waits until the server exits,
 started before the build is not always enough: it also exits after 600 s
 without a request, and a local `rustc` does not go through sccache.
 
-**Fix** — update to sccache 0.18 or newer. The agent bash tool avoids the stall
-with any version, because it keeps the server up while the command runs.
-Elsewhere, with an older sccache, start the server with a timeout longer than
-the build:
+**Fix** — update to sccache 0.18 or newer. With an older version, the agent
+bash tool avoids the stall for commands that name `cargo` or `sccache`, because
+it keeps the server up while they run. For a script or `make` that calls
+`cargo` inside, and outside an agent, start the server with a timeout longer
+than the build:
 
 ```bash
 sccache --stop-server   # an error here means none was running

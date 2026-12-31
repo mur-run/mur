@@ -12,26 +12,45 @@
 //!   (#3353).
 //!
 //! So [`hold_for`] starts the server before the command and sends it a request
-//! every [`KEEP_ALIVE`] until the command ends. One check up front is not
-//! enough: a server exits on sccache's idle timeout, and a Rust build can take
-//! longer than that to reach its first C compile. After the command the
-//! timeout applies again, so no server is kept alive after the agent stops.
+//! at least every [`KEEP_ALIVE`] until the command ends. One check up front is
+//! not enough: a server exits on sccache's idle timeout, and a Rust build can
+//! take longer than that to reach its first C compile. A check that fails, the
+//! first one included, is tried again while the command runs. After the
+//! command the timeout applies again, so no server is kept alive after the
+//! agent stops.
 
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Words that mark a command as one that may compile through sccache.
 const BUILD_COMMAND_WORDS: &[&str] = &["cargo", "sccache"];
 
-/// Upper bound on one `sccache` call; a hung one must not hold the user's
-/// command forever.
+/// Upper bound on one `sccache` call.
+#[cfg(unix)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Time between two requests to the server. sccache's default idle timeout is
-/// 600 s, so a lost request does not end the server.
+/// How long the command waits for the first check. A server that hangs must
+/// not delay it more; the check goes on in the background.
+#[cfg(unix)]
+const FIRST_CHECK_WAIT: Duration = Duration::from_secs(5);
+
+/// Longest time between two requests to the server. sccache's default idle
+/// timeout is 600 s, so a lost request does not end the server.
+#[cfg(unix)]
 const KEEP_ALIVE: Duration = Duration::from_secs(180);
 
+/// Requests sent within one idle timeout when that is shorter than the default.
+#[cfg(unix)]
+const REQUESTS_PER_IDLE_TIMEOUT: u32 = 3;
+
+/// Wait before the first retry of a failed check; doubles up to the interval.
+#[cfg(unix)]
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+
 const SOCKET_KEY: &str = "SCCACHE_SERVER_UDS";
+#[cfg(unix)]
+const IDLE_TIMEOUT_KEY: &str = "SCCACHE_IDLE_TIMEOUT";
 
 /// Name of the server's socket in the agent's scratch dir.
 pub(crate) const SOCKET_FILE: &str = "sccache.sock";
@@ -44,12 +63,27 @@ pub fn wants_server(command: &str) -> bool {
         .any(|w| BUILD_COMMAND_WORDS.contains(&w))
 }
 
-/// The socket the child will use. Later entries win, as with `Command::envs`.
-pub fn socket_from_env(env: &[(String, String)]) -> Option<&str> {
+/// The value the child will see. Later entries win, as with `Command::envs`.
+fn last_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env.iter()
         .rev()
-        .find(|(k, _)| k == SOCKET_KEY)
+        .find(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
+}
+
+/// The socket the child will use.
+pub fn socket_from_env(env: &[(String, String)]) -> Option<&str> {
+    last_value(env, SOCKET_KEY)
+}
+
+/// Time between two requests: [`KEEP_ALIVE`], or less when the user set a
+/// short idle timeout. `0` turns the timeout off in sccache.
+#[cfg(unix)]
+fn keep_alive_interval(env: &[(String, String)]) -> Duration {
+    match last_value(env, IDLE_TIMEOUT_KEY).and_then(|v| v.parse().ok()) {
+        None | Some(0) => KEEP_ALIVE,
+        Some(secs) => KEEP_ALIVE.min(Duration::from_secs(secs) / REQUESTS_PER_IDLE_TIMEOUT),
+    }
 }
 
 /// Keeps the server up until it is dropped.
@@ -78,7 +112,15 @@ impl ServerHold {
 /// before.
 #[cfg(unix)]
 pub async fn hold_for(command: &str, env: &[(String, String)]) -> Option<ServerHold> {
-    hold_every(KEEP_ALIVE, command, env).await
+    if !wants_server(command) {
+        return None;
+    }
+    let socket = socket_from_env(env)?.to_owned();
+    let (checked, first_check) = tokio::sync::oneshot::channel();
+    let hold = ServerHold(tokio::spawn(keep_up(socket, env.to_vec(), checked)));
+    // An error means there is no sccache to wait for.
+    let _ = tokio::time::timeout(FIRST_CHECK_WAIT, first_check).await;
+    Some(hold)
 }
 
 #[cfg(not(unix))]
@@ -86,39 +128,69 @@ pub async fn hold_for(_command: &str, _env: &[(String, String)]) -> Option<Serve
     None
 }
 
+/// Check the server until aborted, and report the end of the first check.
+/// Returns only when sccache is not installed.
 #[cfg(unix)]
-async fn hold_every(
-    interval: Duration,
-    command: &str,
-    env: &[(String, String)],
-) -> Option<ServerHold> {
-    if !wants_server(command) {
-        return None;
-    }
-    let socket = socket_from_env(env)?.to_owned();
-    if !start_or_touch(&socket, env).await {
-        return None;
-    }
-    let env = env.to_vec();
-    Some(ServerHold(tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(interval).await;
-            start_or_touch(&socket, &env).await;
+async fn keep_up(
+    socket: String,
+    env: Vec<(String, String)>,
+    checked: tokio::sync::oneshot::Sender<()>,
+) {
+    let interval = keep_alive_interval(&env);
+    let mut checked = Some(checked);
+    let mut retry = FIRST_RETRY;
+    loop {
+        let wait = match start_or_touch(&socket, &env).await {
+            Check::Up => {
+                retry = FIRST_RETRY;
+                interval
+            }
+            Check::Failed => {
+                let wait = retry.min(interval);
+                retry = wait * 2;
+                wait
+            }
+            Check::NoSccache => return,
+        };
+        if let Some(tx) = checked.take() {
+            let _ = tx.send(());
         }
-    })))
+        tokio::time::sleep(wait).await;
+    }
 }
 
-/// Start the server, or send a running one a request. Only a request restarts
-/// its idle timer; a connect does not. Returns whether a server is listening
-/// afterwards.
 #[cfg(unix)]
-async fn start_or_touch(socket: &str, env: &[(String, String)]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// The server answered, or was started, and is listening.
+    Up,
+    Failed,
+    NoSccache,
+}
+
+/// Send a running server a request, or start one. Only a request restarts the
+/// idle timer; a connect does not.
+#[cfg(unix)]
+async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
     let is_up = || std::os::unix::net::UnixStream::connect(socket).is_ok();
-    let arg = if is_up() {
-        "--show-stats"
-    } else {
-        "--start-server"
-    };
+    let mut check = Check::Failed;
+    if is_up() {
+        check = call_sccache("--show-stats", socket, env).await;
+    }
+    // Also after the request: a server that exits at that moment is not
+    // started again by `--show-stats`, which still exits 0.
+    if check != Check::NoSccache && !is_up() {
+        check = call_sccache("--start-server", socket, env).await;
+    }
+    if check == Check::Up && !is_up() {
+        return Check::Failed;
+    }
+    check
+}
+
+/// One `sccache` call; [`Check::Up`] when it succeeded.
+#[cfg(unix)]
+async fn call_sccache(arg: &str, socket: &str, env: &[(String, String)]) -> Check {
     let call = tokio::process::Command::new("sccache")
         .arg(arg)
         .env_clear()
@@ -129,18 +201,18 @@ async fn start_or_touch(socket: &str, env: &[(String, String)]) -> bool {
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(CALL_TIMEOUT, call).await {
-        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) if out.status.success() => return Check::Up,
         Ok(Ok(out)) => tracing::warn!(
             socket,
             arg,
             stderr = %String::from_utf8_lossy(&out.stderr).trim(),
             "sccache call failed"
         ),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Check::NoSccache,
         Ok(Err(e)) => tracing::warn!(socket, arg, error = %e, "could not run sccache"),
         Err(_) => tracing::warn!(socket, arg, "sccache call timed out"),
     }
-    is_up()
+    Check::Failed
 }
 
 /// Cut off a server that an earlier run of the agent left in `scratch`. The
