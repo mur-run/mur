@@ -261,6 +261,102 @@ async fn openai_a_stream_with_either_terminator_is_finished() {
     }
 }
 
+/// What `mur-model-gateway` sends on its Codex route when the upstream ends
+/// before `response.completed`: an error object, then the `[DONE]` it writes
+/// at the end of every stream.
+const OPENAI_ERROR_THEN_DONE: &str = "data: {\"error\":{\"message\":\"codex stream ended before the response completed\",\
+     \"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n";
+
+/// An error object inside the stream means the reply was cut, even when a
+/// `[DONE]` follows it: the `[DONE]` there only closes the stream.
+#[tokio::test]
+async fn openai_an_error_object_before_done_is_interrupted() {
+    let _bounds = set_bounds(30, 30);
+    let addr = serve(vec![
+        Step::Send(OPENAI_HALF),
+        Step::Send(OPENAI_ERROR_THEN_DONE),
+    ])
+    .await;
+    let (tx, mut rx) = sink();
+    let resp = openai(addr)
+        .generate_stream(req(), tx)
+        .await
+        .expect("the partial text is kept");
+    assert_eq!(resp.text, "half an answer");
+    assert_eq!(
+        resp.stop_reason,
+        StopReason::Interrupted,
+        "the server reported an error, so the model never finished"
+    );
+    assert_eq!(drain(&mut rx).len(), 1);
+}
+
+/// With nothing assembled the reply is still an error, and it says what the
+/// server said instead of only that the stream was empty. The prefix stays:
+/// the task runner retries on it.
+#[tokio::test]
+async fn openai_an_error_object_with_no_content_reports_the_servers_message() {
+    let _bounds = set_bounds(30, 30);
+    let addr = serve(vec![Step::Send(OPENAI_ERROR_THEN_DONE)]).await;
+    let (tx, mut rx) = sink();
+    let err = openai(addr).generate_stream(req(), tx).await.unwrap_err();
+    assert!(
+        matches!(&err, LlmError::InvalidResponse(m)
+            if m.starts_with("empty streamed response")
+                && m.contains("codex stream ended before the response completed")),
+        "{err:?}"
+    );
+    assert!(drain(&mut rx).is_empty());
+}
+
+/// A call that was complete before the error still runs, as it does when the
+/// stream closes or goes idle. One whose arguments had not finished is
+/// dropped.
+#[tokio::test]
+async fn openai_an_error_object_keeps_a_complete_tool_call_and_drops_a_partial_one() {
+    const COMPLETE: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\
+         \"id\":\"c1\",\"function\":{\"name\":\"bash\",\
+         \"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n";
+    const PARTIAL: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\
+         \"id\":\"c1\",\"function\":{\"name\":\"bash\",\
+         \"arguments\":\"{\\\"command\\\":\\\"rm \"}}]}}]}\n\n";
+    let _bounds = set_bounds(30, 30);
+    for (call, kept) in [(COMPLETE, 1), (PARTIAL, 0)] {
+        let addr = serve(vec![
+            Step::Send(OPENAI_HALF),
+            Step::Send(call),
+            Step::Send(OPENAI_ERROR_THEN_DONE),
+        ])
+        .await;
+        let (tx, _rx) = sink();
+        let resp = openai(addr)
+            .generate_stream(req(), tx)
+            .await
+            .expect("the partial reply is kept");
+        assert_eq!(resp.stop_reason, StopReason::Interrupted, "{call}");
+        assert_eq!(resp.tool_calls.len(), kept, "{call}: {:?}", resp.tool_calls);
+    }
+}
+
+/// The control: a chunk that carries an `error` member with nothing in it is
+/// an ordinary chunk, and the reply it belongs to is finished.
+#[tokio::test]
+async fn openai_an_empty_error_member_does_not_cut_the_reply() {
+    let _bounds = set_bounds(30, 30);
+    for member in ["null", "{}", "\"\""] {
+        let chunk = format!(
+            "data: {{\"error\":{member},\"choices\":[{{\"index\":0,\
+             \"delta\":{{\"content\":\"a whole answer\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let addr = serve(vec![Step::Send(chunk.leak())]).await;
+        let (tx, _rx) = sink();
+        let resp = openai(addr).generate_stream(req(), tx).await.expect("ok");
+        assert_eq!(resp.text, "a whole answer", "error={member}");
+        assert_eq!(resp.stop_reason, StopReason::EndTurn, "error={member}");
+    }
+}
+
 // ── Ollama ──────────────────────────────────────────────────────────────────
 
 /// Text, then the socket closes with no `"done":true` line.
