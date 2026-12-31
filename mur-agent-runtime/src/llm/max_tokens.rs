@@ -46,8 +46,8 @@ const BYTES_PER_TOKEN: usize = 3;
 /// What one image counts as in that check, in bytes of text.
 const IMAGE_BYTES: usize = 15_000;
 
-/// Refusals one call may learn from: a named maximum, then an unnamed one.
-const MAX_REFUSALS: u32 = 2;
+/// Retries per call. The final refusal still teaches future calls.
+const MAX_RETRIES: u32 = 2;
 
 /// In Anthropic's refusal of a prompt that leaves too little room: `input
 /// length and max_tokens exceed context limit: 150000 + 64000 > 200000, …`.
@@ -63,7 +63,7 @@ static LEARNED: Mutex<BTreeMap<String, Learned>> = Mutex::new(BTreeMap::new());
 struct Learned {
     /// A reply hit the guessed ceiling, so the guess was too small.
     raise: bool,
-    /// The maximum the provider named when it refused a larger one.
+    /// The smallest maximum the provider named when it refused a larger one.
     max: Option<u32>,
     /// The provider refused MUR's own choice without naming a maximum.
     refused: bool,
@@ -228,7 +228,7 @@ fn learn_refusal(entry: &ModelEntry, source: Source, sent: u32, body: &str) -> O
         return None;
     }
     if let Some(m) = named_maximum(body).filter(|m| (1..sent).contains(m)) {
-        learn(entry, |l| l.max = Some(m));
+        learn(entry, |l| l.max = Some(l.max.map_or(m, |old| old.min(m))));
         return Some(m);
     }
     if source == Source::Configured {
@@ -262,7 +262,7 @@ impl OutputCeiling {
         sink: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     ) -> Result<LlmResponse, LlmError> {
         let mut asked = self.ask(&req, u32::MAX);
-        let mut refusals = 0;
+        let mut retries = 0;
         loop {
             let mut attempt = req.clone();
             attempt.max_tokens = req.max_tokens.or(asked.map(|(n, _)| n));
@@ -275,15 +275,18 @@ impl OutputCeiling {
                 return result;
             };
             match &result {
-                Err(LlmError::Rejected(_, body)) if refusals < MAX_REFUSALS => {
-                    let next = learn_refusal(&self.entry, source, sent, body)
-                        .map(|most| self.ask(&req, most));
+                Err(LlmError::Rejected(_, body)) => {
+                    let Some(most) = learn_refusal(&self.entry, source, sent, body) else {
+                        return result;
+                    };
+                    if retries == MAX_RETRIES {
+                        return result;
+                    }
+                    let next = self.ask(&req, most);
                     // A refusal is free and arrives before any output, so it is
                     // safe to send the request again. It only helps with a
                     // smaller value, or none.
-                    if let Some(next) = next
-                        && next.is_none_or(|(n, _)| n < sent)
-                    {
+                    if next.is_none_or(|(n, _)| n < sent) {
                         tracing::warn!(
                             model = %self.entry.model,
                             sent,
@@ -291,7 +294,7 @@ impl OutputCeiling {
                             "provider refused this output ceiling; trying a smaller one, or none"
                         );
                         asked = next;
-                        refusals += 1;
+                        retries += 1;
                         continue;
                     }
                 }
