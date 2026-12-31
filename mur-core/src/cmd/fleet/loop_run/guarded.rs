@@ -361,10 +361,9 @@ async fn run_guarded_inner(
         // costs nothing. Stuck-detection cannot stand in for this: a member
         // replying "what should I run?" counts as progress, so `stuck` resets
         // and the loop runs to the iteration cap.
-        let holds_job = reentry.as_ref().is_some_and(|r| r.job.is_some());
         if queue_fed
             && goal_override_text.is_none()
-            && !holds_job
+            && reentry.is_none()
             && queue_is_empty(mur_home, name)?
         {
             break drained();
@@ -422,6 +421,11 @@ async fn run_guarded_inner(
             Some(r) => (r.goal, r.job, r.procedure),
             None => {
                 let (goal, job) = iteration_goal(mur_home, name, &fleet.goal)?;
+                // A cancel can take the last queued job after the look at the
+                // queue above and before the claim.
+                if queue_fed && job.is_none() && goal_override_text.is_none() {
+                    break drained();
+                }
                 (goal, job, vec![])
             }
         };
@@ -430,11 +434,6 @@ async fn run_guarded_inner(
             steps,
         });
 
-        // A cancel can take the last queued job after the look at the queue
-        // above and before the claim.
-        if queue_fed && active_job.is_none() && goal_override_text.is_none() {
-            break drained();
-        }
         // What members are sent: the goal plus the routing note when the run
         // has a target. Synthesis below keeps the bare goal — it writes no files.
         let dispatch_goal = match &route {

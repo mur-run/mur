@@ -235,3 +235,28 @@ async fn a_job_queued_during_a_pause_between_iterations_is_done() {
     let job = all.iter().find(|j| j.id == queued.id).unwrap();
     assert_eq!(job.status, JobStatus::Done);
 }
+
+/// The finish rule can change during a pause too. What the run was in the
+/// middle of is still finished before an empty queue ends it.
+#[tokio::test]
+async fn work_under_way_is_finished_when_the_rule_became_queue_empty() {
+    if !sockets_enabled("work_under_way_is_finished") {
+        return;
+    }
+    let _env = quiet_env();
+    for later_jobs in [0, 1] {
+        let dir = queue_fed_home("sub");
+        let home = dir.path();
+        let (member, mut cp) = paused_then_settled(home, None).await;
+        // What a pause in iteration 2, on the standing goal, writes.
+        (cp.iteration, cp.job_id) = (1, None);
+        for _ in 0..later_jobs {
+            jobs::enqueue_job(home, "dev", "a later job", "cli").unwrap();
+        }
+
+        let done = 2 + later_jobs;
+        let end = resume_run(home, &cp).await;
+        assert_eq!(end, (LoopStop::QueueDrained, done));
+        assert_eq!(member.load(Ordering::SeqCst), done as usize);
+    }
+}
