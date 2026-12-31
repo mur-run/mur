@@ -184,42 +184,35 @@ fn find_block(text: &str) -> Option<(Range<usize>, bool)> {
 }
 
 /// `text` without the list that an older build wrote. Nothing marks where that
-/// list ends, so a section only goes if it is exactly what one of the `known`
-/// skills says, and nothing is written directly below it. Anything else may be
-/// the user's.
+/// list ends, so a section only goes if all of it, up to the next one, is what
+/// one of the `known` skills says. Anything else may be the user's.
 fn without_old_list(text: &str, known: &[InjectedItem]) -> String {
-    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    if !OLD_FILE_HEADERS.contains(&first.trim_end_matches('\r')) {
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // Compared without the line endings, because git can convert them.
+    let header = lines.first().map_or("", |line| line.trim_end());
+    if !OLD_FILE_HEADERS.contains(&header) {
         return text.to_string();
     }
-    let newline = newline_of(text);
-    let mut rest = rest.to_string();
-    for item in known {
-        let section = format!("## {}\n{}", item.description, item.content_text);
-        let section = section.trim_end().replace("\r\n", "\n");
-        let section = section.replace('\n', newline);
-        let found = rest.match_indices(&section).map(|(at, _)| at).find(|at| {
-            let (before, after) = (&rest[..*at], &rest[at + section.len()..]);
-            matches!(before.chars().last(), None | Some('\n')) && section_ends_before(after)
+    lines.remove(0);
+    let section = |item: &InjectedItem| format!("## {}\n{}", item.description, item.content_text);
+    let mut sections: Vec<String> = known.iter().map(section).collect();
+    // The longest first, because one skill can be the beginning of another.
+    sections.sort_by_key(|section| std::cmp::Reverse(section.trim_end().lines().count()));
+    for section in &sections {
+        let section: Vec<&str> = section.trim_end().lines().map(str::trim_end).collect();
+        let found = (0..lines.len()).find(|at| {
+            let mut rest = lines[*at..].iter().map(|line| line.trim_end());
+            section.iter().all(|line| rest.next() == Some(*line))
+                && rest
+                    .find(|line| !line.is_empty())
+                    .is_none_or(|next| next.starts_with("# ") || next.starts_with("## "))
         });
         if let Some(at) = found {
-            rest.replace_range(at..at + section.len(), "");
+            lines.drain(at..at + section.len());
         }
     }
-    if rest.trim().is_empty() {
-        return String::new();
-    }
-    rest.trim_start_matches(['\r', '\n']).to_string()
-}
-
-/// Whether a section of the old list is over where `after` starts. A line right
-/// below it, or a smaller heading, continues it, so somebody added that.
-fn section_ends_before(after: &str) -> bool {
-    let mut lines = after.split('\n');
-    let same_line = lines.next().unwrap_or_default();
-    let below = lines.next().unwrap_or_default();
-    matches!(same_line, "" | "\r")
-        && (below.trim().is_empty() || below.starts_with("# ") || below.starts_with("## "))
+    let own = lines.iter().position(|line| !line.trim().is_empty());
+    own.map(|at| lines[at..].concat()).unwrap_or_default()
 }
 
 /// The line ending that `text` uses.
@@ -568,13 +561,16 @@ mod tests {
                 assert_eq!(text, format!("{own}{gap}{}", block("New")));
             }
         }
-        // The same list as git leaves it on Windows.
+        // The same list as git leaves it on Windows, and with only the user's
+        // lines like that.
         let list = format!("{}\n\n## Old\nDo the thing\n\n", OLD_FILE_HEADERS[0]);
         let own = "## Mine\r\nNever deploy on a Friday.\r\n";
-        let rules = Rules::with(&(list.replace('\n', "\r\n") + own));
-        rules.sync("New");
-        let new = block("New").replace('\n', "\r\n");
-        assert_eq!(rules.text(), format!("{own}\r\n{new}"));
+        for list in [list.replace('\n', "\r\n"), list] {
+            let rules = Rules::with(&(list + own));
+            rules.sync("New");
+            let new = block("New").replace('\n', "\r\n");
+            assert_eq!(rules.text(), format!("{own}\r\n{new}"));
+        }
         // The user's own text that only begins the same way.
         let own = format!(
             "{} - my notes\n\n## Old\nDo the thing\n",
@@ -589,7 +585,11 @@ mod tests {
     #[test]
     fn a_listed_skill_with_a_line_added_below_it_stays() {
         for newline in ["\n", "\r\n"] {
-            for added in ["But never on a Friday.\n", "### Except\nOn a Friday.\n"] {
+            for added in [
+                "But never on a Friday.\n",
+                "\nBut never on a Friday.\n",
+                "### Except\nOn a Friday.\n",
+            ] {
                 let own = format!("## Old\nDo the thing\n{added}").replace('\n', newline);
                 let list = format!("{}\n\n## Older\nDo the thing\n\n", OLD_FILE_HEADERS[0]);
                 let rules = Rules::with(&(list.replace('\n', newline) + &own));
@@ -599,6 +599,22 @@ mod tests {
                 assert!(!text.contains("## Older"), "{text:?}");
             }
         }
+    }
+
+    /// Removing only the shorter one would leave the rest of the longer one.
+    #[test]
+    fn a_skill_that_begins_like_another_one_is_removed_as_a_whole() {
+        let mut long = make_item("Old");
+        long.content_text += "\n\n## Then\nCheck it.";
+        let list = format!(
+            "{}\n\n## Old\n{}\n\n",
+            OLD_FILE_HEADERS[0], long.content_text
+        );
+        let rules = Rules::with(&list);
+        let known = [make_item("Old"), long];
+        let mur = rules.0.path().join("mur");
+        write_sync_file(&rules.path(), &block("New"), &known, &mur).unwrap();
+        assert_eq!(rules.text(), block("New"));
     }
 
     /// The text after a start marker without its end is the user's.

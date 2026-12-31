@@ -129,8 +129,9 @@ repo name.
 These files stay yours. MUR writes only between its `MUR:START` and `MUR:END`
 markers, so keep your own rules outside them. Before it first adds them to a
 file, and before it replaces anything you wrote between them, it saves that file
-in `~/.mur/rules-backups/`. It does not write to a file that is a link to
-somewhere outside the project.
+in `~/.mur/rules-backups/`. The unmarked list that older versions wrote is
+removed at the same time, but a section you changed or added to stays. MUR does
+not write to a file that is a link to somewhere outside the project.
 
 With cloud sync on (`sync.method: cloud`), `mur sync` also syncs your workflows
 between devices. An edit you have not uploaded yet is kept and then uploaded. If
