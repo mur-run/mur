@@ -533,7 +533,7 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
             {group.map((req) => (
               // A chat is only open against a running agent, so a profile write
               // made from here always needs the restart to land.
-              <div key={req.hitl_id} ref={approvals.cardRef(req.hitl_id)}>
+              <div key={req.hitl_id} data-hitl-id={req.hitl_id}>
                 <HitlCard request={req} perms={perms} isRunning={true} {...approvals.cardProps(req)} />
               </div>
             ))}

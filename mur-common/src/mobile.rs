@@ -2,9 +2,10 @@
 //!
 //! Shared by `mur-mobile-sdk` (the phone client) and `mur-daemon` (the Mac
 //! endpoint) so both ends agree on the framing. Every message is one JSON
-//! object sent as a WebSocket *text* frame. The first client frame is a
-//! [`ClientFrame::Hello`] pairing handshake; once the server replies
-//! [`ServerFrame::Paired`], application traffic is carried as Ed25519-signed
+//! object sent as a WebSocket *text* frame. The first client frame opens a
+//! handshake, [`ClientFrame::HelloInit`] to pair or [`ClientFrame::Resume`] to
+//! reconnect; once the server replies [`ServerFrame::Paired`], requests are
+//! carried as Ed25519-signed
 //! [`SignedEnvelope`]s whose `payload` is the canonical JSON of an A2A
 //! `JsonRpcRequest` — the same crypto MUR uses for agent↔agent bridge traffic.
 //!
@@ -30,10 +31,8 @@ pub const HITL_RESPOND_METHOD: &str = "channel/hitl_respond";
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
-    /// Pairing / auth handshake. `token` is the one-time token from the QR
-    /// code; `pubkey` is the phone's multibase Ed25519 public key, which the
-    /// Mac records as a paired device on success. `agent` is the canonical
-    /// agent name the phone wants to talk to (e.g. `"mur"`).
+    /// Retired, and always refused: it proves nothing about who sent it. Still
+    /// read so that an old app can be told to update.
     Hello {
         pubkey: String,
         token: String,
@@ -67,7 +66,7 @@ pub enum ClientFrame {
     /// prepares for incoming chunks at `sample_rate` Hz, mono f32.
     AudioStreamStart { sample_rate: u32 },
     /// One chunk of raw PCM (f32 LE, `sample_rate` Hz mono, standard base64).
-    /// Authenticated by the connection (paired at `Hello`); no per-chunk sig.
+    /// Authenticated by the connection's handshake; no per-chunk sig.
     AudioChunk { data: String },
     /// Phone finished speaking. Mac should run STT on the accumulated audio,
     /// forward to the agent, and stream TTS audio back.
@@ -207,9 +206,24 @@ pub fn mint_nonce() -> [u8; 32] {
     n
 }
 
+/// Whether `nonce` has the form of a [`ServerFrame::Challenge`] nonce. A phone
+/// signs nothing else: requests are signed with the same key, so a server that
+/// could pick the bytes would get a request signed.
+pub fn is_resume_nonce(nonce: &str) -> bool {
+    nonce.len() == uuid::fmt::Hyphenated::LENGTH && uuid::Uuid::try_parse(nonce).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_not_a_resume_nonce() {
+        assert!(is_resume_nonce(&uuid::Uuid::new_v4().to_string()));
+        for text in ["", "{}", r#"{"jsonrpc":"2.0","method":"message/send"}"#] {
+            assert!(!is_resume_nonce(text), "{text}");
+        }
+    }
 
     #[test]
     fn channel_query_and_data_frames_round_trip() {

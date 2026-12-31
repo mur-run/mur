@@ -71,8 +71,8 @@ pub fn cmd_devices() -> Result<()> {
 }
 
 /// `mur agent unpair <fingerprint>` — revoke a paired phone by fingerprint
-/// prefix (or full pubkey). Running sessions are not torn down here; the device
-/// simply cannot re-authenticate afterward.
+/// prefix (or full pubkey). The daemon checks the pairing for every frame, so a
+/// session the phone has open ends too.
 pub fn cmd_unpair(frag: &str) -> Result<()> {
     let home = resolve_mur_home()?;
     match mobile::remove_paired_device(&home, frag)? {

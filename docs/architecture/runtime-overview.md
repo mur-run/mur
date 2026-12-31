@@ -734,6 +734,8 @@ whose (agent, repo, remote) is enrolled in `~/.mur/git-push/enrollments.yaml`
 goes to `Broker::submit_request`, stamped with the epoch and repo identity the
 *current* records carry (re-read per request, never cached). Anything else is
 refused with `agent_not_allowlisted | not_enrolled | enrollment_unavailable`.
+A verified request whose handling panics is dropped as `internal_error`, never
+retried, and the broker is reopened.
 The approval pass asks the router-signed `HitlRequest` once per row and folds
 the human's answer with `HumanApprovalVerifier`; the epoch is re-checked at
 execution, so an allow granted before a revoke or re-enroll ends
@@ -879,5 +881,7 @@ LanceDB vector index is always rebuildable via `mur internals reindex`.
   - Every mobile turn (LAN + relay) is persisted into the agent's channel via `mur-core::mobile::persist_mobile_exchange`; the old `mobile-events.jsonl` mirror is retained for Hub live-tail.
   - `ClientFrame::ChannelQuery { op, channel_id, since_seq }` / `ServerFrame::ChannelData { op, payload }` in `mur-common::mobile`: `op` = "list" returns channel summaries; `op` = "events" returns all events for a channel (from `since_seq` if given).
   - Both daemon paths (`mobile_server.rs`, `relay_client.rs`) handle `ChannelQuery` by calling `mur-core::mobile::channel_query`.
+  - Sign-in is one piece of code for both paths (`mur-daemon/src/phone.rs`). A session starts only with the pairing proof or a signed challenge, never with a public key alone; it belongs to one phone connection, and it ends as soon as the phone is unpaired (the pairing is read again for every frame, in and out). The relay names the phone connection in `conn`, and links no phone to a Mac that did not announce the `mobile_conn` capability.
+  - A phone's signed call is read into `mur_core::mobile::PhoneRequest`: a message, or an answer to an approval. The daemon writes the call to the agent itself and forwards no method or parameter the phone chose, because `a2a_dial` signs owner methods as the owner's.
   - `mur-mobile-sdk`: `ChannelListItem`, `ChannelEventItem` UniFFI records; `MobileEvent::ChannelList/ChannelEvents/ChannelUpdate`; `MobileClient::list_channels()` and `fetch_channel_events(id, since_seq)`.
   - Live-push: daemon spawns a `watch_channels` watcher; broadcasts `channel.updated` events to all connected phones via `tokio::sync::broadcast`; SDK translates to `MobileEvent::ChannelUpdate`.

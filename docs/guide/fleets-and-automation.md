@@ -333,7 +333,9 @@
   revoked or re-enrolled ends as `policy_changed` and pushes nothing. Status
   lands in `~/.mur/git-push/status/<agent>/<request_id>.yaml`. Rejections carry
   a `code`: `agent_not_allowlisted` (agent missing from `git_push.agents`),
-  `not_enrolled`, or `enrollment_unavailable`. `mur git-push doctor` warns when
+  `not_enrolled`, `enrollment_unavailable`, or `internal_error` (a bug in the
+  broker; the request was dropped, see the `murmurd` log).
+  `mur git-push doctor` warns when
   the broker is on with an empty `git_push.agents`, or when that list names an
   agent that does not exist. An `https://` endpoint needs a login:
   `--username <user> --secret <path>`, where the token file is `0600`, owned

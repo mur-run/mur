@@ -15,6 +15,9 @@ use std::collections::HashSet;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 
+mod request;
+pub use request::{PhoneRequest, message_params};
+
 /// Default LAN port for the mobile WebSocket endpoint (distinct from the
 /// signal server's 9421). Override with `MUR_MOBILE_PORT`.
 pub const DEFAULT_MOBILE_PORT: u16 = 9430;
@@ -81,16 +84,15 @@ pub fn load_paired_devices(home: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Persist the paired-device set as pretty JSON (atomic-enough for this tiny,
-/// low-churn file). Creates `<home>/mobile/` if missing.
+/// Persist the paired-device set as pretty JSON. Creates `<home>/mobile/` if
+/// missing. Replaced in one step: the daemon reads it for every phone frame,
+/// and half a file would read as no paired phones.
 pub fn persist_paired_devices(home: &Path, devices: &[String]) -> Result<()> {
     let path = paired_devices_path(home);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(devices)?)
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    crate::yaml_edit::write_atomic(&path, serde_json::to_string_pretty(devices)?.as_bytes())
 }
 
 /// Whether `pubkey` is a paired device.
@@ -108,16 +110,6 @@ pub fn add_paired_device(home: &Path, pubkey: &str) -> Result<()> {
         tracing::info!(pubkey = %pubkey, "mobile: paired new device");
     }
     Ok(())
-}
-
-/// Authorize a signed envelope from the phone: its declared pubkey must be a
-/// PAIRED device AND the Ed25519 signature must verify against that same key.
-/// This is the per-frame gate the relay transport applies before any write —
-/// pinning the envelope to a device that completed the token handshake, instead
-/// of trusting any self-consistent signature.
-pub fn paired_envelope_ok(home: &Path, envelope: &SignedEnvelope) -> bool {
-    let pubkey = &envelope.bridge_pubkey_multibase;
-    is_device_paired(home, pubkey) && verify_envelope_with_pubkey(envelope, pubkey).is_ok()
 }
 
 /// A fresh, unguessable challenge nonce for a Resume handshake (122-bit UUID).
@@ -159,19 +151,6 @@ fn sha256_hex(s: &str) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());
     hex::encode(h.finalize())
-}
-
-/// Constant-time equality for equal-length byte slices (avoids leaking how many
-/// leading bytes of a token hash matched).
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -250,29 +229,6 @@ pub fn mint_pair_window(home: &Path, agent: &str) -> Result<(String, String)> {
     #[cfg(not(unix))]
     std::fs::write(&path, &body).with_context(|| format!("write {}", path.display()))?;
     Ok((window_id, token))
-}
-
-/// LEGACY bearer path only: atomically CLAIM the open window with the plaintext
-/// `token` (succeeds at most once, single-use burn). Used solely by the gated
-/// legacy `Hello{token}` enrollment; the proto≥2 path uses
-/// [`lookup_pair_window`] + an HMAC proof so the token is never transmitted.
-pub fn try_consume_pair_window(home: &Path, token: &str) -> bool {
-    let path = pair_window_path(home);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(wf) = serde_json::from_str::<PairWindowFile>(&raw) else {
-        return false;
-    };
-    if now_unix() >= wf.expires_at {
-        let _ = std::fs::remove_file(&path); // sweep expired
-        return false;
-    }
-    if !ct_eq(wf.token.as_bytes(), token.as_bytes()) {
-        return false;
-    }
-    let _ = std::fs::remove_file(&path); // burn: single-use
-    true
 }
 
 /// Look up the live (non-expired) pairing window with id `wid`, returning its
@@ -391,16 +347,6 @@ pub fn daemon_id(home: &Path, agent: &str) -> Option<String> {
     mur_common::identity::AgentIdentity::load(&agent_home)
         .ok()
         .map(|id| id.pubkey_text())
-}
-
-/// Whether legacy bearer-token `Hello` enrollment is allowed (env opt-in,
-/// `MUR_ALLOW_LEGACY_PAIRING`, default OFF). Proto≥2 enrollment always uses the
-/// HMAC proof; this is only a time-boxed escape hatch for operators mid-upgrade,
-/// and never applies to the relay (which always requires the proof).
-pub fn allow_legacy_pairing() -> bool {
-    std::env::var("MUR_ALLOW_LEGACY_PAIRING")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
 }
 
 /// Delete the pairing-window file if it has expired. Cheap to call on a timer

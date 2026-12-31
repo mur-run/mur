@@ -13,7 +13,8 @@
 //! ## Lifecycle
 //! 1. [`MobileClient::new`] — load/create the phone's identity keypair.
 //! 2. [`MobileClient::set_listener`] — register the foreign event sink.
-//! 3. [`MobileClient::connect_lan`] — dial the Mac endpoint and pair.
+//! 3. [`MobileClient::enroll_lan`] — pair with the Mac whose QR was scanned;
+//!    [`MobileClient::resume_lan`] from then on.
 //! 4. [`MobileClient::send_text`] — send a turn; replies arrive as events.
 
 uniffi::setup_scaffolding!();
@@ -187,31 +188,6 @@ impl MobileClient {
         encode_pubkey(&self.identity.verifying_key())
     }
 
-    /// Connect to the Mac endpoint over LAN and pair. `pair_token` is the
-    /// one-time token from the QR code. Progress arrives via the listener.
-    pub fn connect_lan(&self, host: String, port: u16, pair_token: String) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        if let Ok(mut guard) = self.cmd_tx.lock() {
-            *guard = Some(tx);
-        }
-        let hello = mur_common::mobile::ClientFrame::Hello {
-            pubkey: self.public_key(),
-            token: pair_token,
-            agent: self.default_agent.clone(),
-        };
-        let emit = self.make_emitter();
-        self.rt.spawn(transport::run_lan(
-            host,
-            port,
-            mur_common::mobile::MOBILE_WS_PATH.to_string(),
-            hello,
-            None, // legacy bearer Hello: not a resume…
-            None, // …and not a proof enrollment
-            rx,
-            emit,
-        ));
-    }
-
     /// Enroll a NEW device over LAN with the proto-2 PROOF handshake: the `token`
     /// (from the QR) is never transmitted — the phone proves it via HMAC. `wid`
     /// and `daemon_id` also come from the QR; `daemon_id` is verified against the
@@ -280,69 +256,10 @@ impl MobileClient {
         ));
     }
 
-    /// Connect via the mur-server relay using a JWT or API key.
-    /// `relay_ws_url` should be the full WSS path, e.g.
-    /// `"wss://relay.mur.run/api/v1/relay/mobile/ws"`.
-    /// `pair_token` is still required — it is sent in the initial `Hello` so
-    /// the Mac daemon can verify the phone's identity on first relay connection.
-    ///
-    /// Reconnects automatically with exponential backoff on drops.
-    pub fn connect_relay(&self, relay_ws_url: String, jwt: String, pair_token: String) {
-        let cmd_tx_slot = self.cmd_tx.clone(); // Arc clone — OK
-        let listener = self.listener.clone(); // Arc clone — OK
-        let pubkey = self.public_key();
-        let default_agent = self.default_agent.clone();
-
-        // Build an emitter each loop iteration from the shared listener Arc.
-        let make_emit = move || {
-            let listener = listener.clone();
-            move |event: MobileEvent| {
-                if let Ok(guard) = listener.lock()
-                    && let Some(l) = guard.as_ref()
-                {
-                    l.on_event(event);
-                }
-            }
-        };
-
-        self.rt.spawn(async move {
-            let mut delay = std::time::Duration::from_secs(2);
-            loop {
-                let (tx, rx) = mpsc::unbounded_channel();
-                if let Ok(mut guard) = cmd_tx_slot.lock() {
-                    *guard = Some(tx);
-                }
-                let hello = mur_common::mobile::ClientFrame::Hello {
-                    pubkey: pubkey.clone(),
-                    token: pair_token.clone(),
-                    agent: default_agent.clone(),
-                };
-                let emit = make_emit();
-                transport::run_relay(
-                    relay_ws_url.clone(),
-                    jwt.clone(),
-                    hello,
-                    None,
-                    None,
-                    rx,
-                    emit,
-                )
-                .await;
-
-                // Brief pause then reconnect.
-                let emit2 = make_emit();
-                emit2(MobileEvent::Disconnected {
-                    reason: format!("relay disconnected; retry in {}s", delay.as_secs()),
-                });
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(60));
-            }
-        });
-    }
-
     /// Reconnect over relay by paired KEY — no token — for a device already
     /// paired. Reconnect loop sends a `Resume` and answers the daemon's challenge
-    /// with a signed proof.
+    /// with a signed proof. `relay_ws_url` is the full `wss://` path and `jwt` a
+    /// JWT or API key. Reconnects with exponential backoff on drops.
     pub fn resume_relay(&self, relay_ws_url: String, jwt: String) {
         let cmd_tx_slot = self.cmd_tx.clone();
         let listener = self.listener.clone();

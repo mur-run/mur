@@ -236,11 +236,21 @@ impl GuardedToolCall {
         };
         // Whoever refused it last, an earlier no may be remembered as well.
         let remembered = match self.forget_command(task_id, shown).await {
-            Some(forget) => format!(
-                " MUR remembers your no to that request for {} days and does not ask about it \
-                 in that time, unless you run `{forget}`.",
-                APPROVAL_TTL_SECS / SECS_PER_DAY
-            ),
+            Some(forget) => {
+                let days = APPROVAL_TTL_SECS / SECS_PER_DAY;
+                match shown.by {
+                    RefusedBy::Approval => format!(
+                        " MUR remembers your no to that request for {days} days and does not ask \
+                         about it in that time, unless you run `{forget}`."
+                    ),
+                    // Forgetting the no does not get past the rule or the check.
+                    RefusedBy::Rule | RefusedBy::FailedCheck => format!(
+                        " MUR also remembers your no to that request for {days} days and does \
+                         not ask about it in that time. Running `{forget}` removes that no, but \
+                         does not get past a safety rule or a failed check."
+                    ),
+                }
+            }
             None => String::new(),
         };
         let count = match open.len() {
