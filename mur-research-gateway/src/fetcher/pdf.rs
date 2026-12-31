@@ -115,7 +115,13 @@ fn deadline_secs(timeout: Duration) -> u64 {
 /// This binary again, as the reader. It gets no environment: search keys can
 /// be in there, and a parser has no use for them.
 fn reader() -> std::io::Result<tokio::process::Command> {
-    let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+    // An update replaces this file while the gateway runs. Linux then reports
+    // a path that no longer exists, but this link still opens the running file.
+    #[cfg(target_os = "linux")]
+    let this_binary = "/proc/self/exe";
+    #[cfg(not(target_os = "linux"))]
+    let this_binary = std::env::current_exe()?;
+    let mut cmd = tokio::process::Command::new(this_binary);
     cmd.env_clear();
     // Windows cannot load its own libraries without this one.
     if let Some(root) = std::env::var_os("SystemRoot") {
