@@ -30,7 +30,7 @@ use mur_git_broker::policy::BrokerLimits;
 use mur_git_broker::prefetch::GitFetchReader;
 use mur_git_broker::push::NoAuth;
 use mur_git_broker::request_file::{
-    REQUEST_EXT, RequestFile, pack_path, validate_id, verify_request,
+    REQUEST_EXT, RequestFile, RequestFileError, pack_path, validate_id, verify_request,
 };
 
 use crate::request_inbox::RemoveOnDrop;
@@ -57,7 +57,8 @@ const CODE_PACK_REJECTED: &str = "invalid_request";
 pub const SWEEP_INTERVAL_SECS: u64 = 5;
 
 /// The broker, opened on first use and then kept: opening settles half-done rows
-/// (`PendingStore::recover`), which must happen once per process, not once per sweep.
+/// (`PendingStore::recover`), which must not happen on every sweep. Only a panic opens it again
+/// (see [`BrokerSlot::reset`]).
 #[derive(Default)]
 pub struct BrokerSlot(Mutex<Option<Arc<Broker>>>);
 
@@ -192,14 +193,25 @@ pub fn sweep_inboxes(mur_home: &Path) {
 /// file; one bad file never stops the sweep. With `git_push.enabled` off it
 /// touches nothing, re-read each pass so the switch needs no restart.
 pub fn sweep_with(mur_home: &Path, slot: &BrokerSlot) {
-    sweep_deciding(mur_home, slot, decide);
+    sweep_steps(mur_home, slot, &STEPS);
 }
 
-/// [`decide`]'s shape; a parameter so tests can make deciding panic.
+type Verify = fn(&Path, &str, &[u8; 32]) -> Result<RequestFile, RequestFileError>;
 type Decide =
     fn(&Path, &Config, &BrokerSlot, &str, &RequestFile, Option<&Path>) -> Result<String, String>;
 
-fn sweep_deciding(mur_home: &Path, slot: &BrokerSlot, decide: Decide) {
+/// The two steps of serving a request; a parameter so tests can make either one panic.
+struct Steps {
+    verify: Verify,
+    decide: Decide,
+}
+
+const STEPS: Steps = Steps {
+    verify: verify_request,
+    decide,
+};
+
+fn sweep_steps(mur_home: &Path, slot: &BrokerSlot, steps: &Steps) {
     let cfg = Config::load_or_default(&mur_home.join("config.yaml"));
     if !cfg.git_push.enabled {
         return;
@@ -214,15 +226,18 @@ fn sweep_deciding(mur_home: &Path, slot: &BrokerSlot, decide: Decide) {
         let Ok(files) = std::fs::read_dir(inbox_dir(&agent_home)) else {
             continue;
         };
-        for path in files.flatten().map(|e| e.path()) {
-            if path.extension().is_none_or(|e| e != REQUEST_EXT) {
-                continue;
-            }
+        let mut paths: Vec<PathBuf> = files
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == REQUEST_EXT))
+            .collect();
+        paths.sort();
+        for path in paths {
             let served = contained(slot, || {
-                intake_one(mur_home, &cfg, slot, &agent_home, agent, &path, decide)
+                intake_one(mur_home, &cfg, slot, &agent_home, agent, &path, steps)
             });
             if served.is_none() {
-                tracing::error!(agent, request = %path.display(), "git push request panicked; dropped");
+                tracing::error!(agent, request = %path.display(), "git push request panicked");
             }
         }
     }
@@ -235,7 +250,7 @@ fn intake_one(
     agent_home: &Path,
     agent: &str,
     path: &Path,
-    decide: Decide,
+    steps: &Steps,
 ) {
     // The pack's name comes from the file name, which the agent chose, so it must be a valid id
     // before it is joined onto a path.
@@ -251,12 +266,12 @@ fn intake_one(
     let consumed = (RemoveOnDrop(path), pack.as_deref().map(RemoveOnDrop));
     let verified = AgentIdentity::load_pubkey(agent_home)
         .map_err(|e| e.to_string())
-        .and_then(|pk| verify_request(path, agent, &pk).map_err(|e| e.to_string()));
+        .and_then(|pk| (steps.verify)(path, agent, &pk).map_err(|e| e.to_string()));
     let outcome = match verified {
         Ok(req) => {
             // Contained here as well, so the agent gets an answer: the request is verified.
             let result = contained(slot, || {
-                decide(mur_home, cfg, slot, agent, &req, pack.as_deref())
+                (steps.decide)(mur_home, cfg, slot, agent, &req, pack.as_deref())
             })
             .unwrap_or_else(|| {
                 tracing::error!(agent, request_id = %req.request_id, "deciding a git push request panicked");
