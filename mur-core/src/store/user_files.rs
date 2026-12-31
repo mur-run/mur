@@ -333,13 +333,30 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_disappears_during_the_wait_is_seen_as_missing() {
+        let dir = Dir::with("");
+        let mut seen = Vec::new();
+        let written = edit_text_with(
+            &dir.file(),
+            |text| {
+                seen.push(text.map(str::to_string));
+                Ok(None)
+            },
+            |_| fs::remove_file(dir.file()).unwrap(),
+        );
+        assert!(!written.unwrap());
+        assert_eq!(seen, [None]);
+    }
+
+    #[test]
     fn only_an_empty_file_is_waited_for_and_only_once() {
         for (text, expected) in [("", 1), ("text", 0)] {
             let dir = Dir::with(text);
-            let mut waits = 0;
+            let mut waits = Vec::new();
             let edit = |_: Option<&str>| Ok(Some("new".to_string()));
-            assert!(edit_text_with(&dir.file(), edit, |_| waits += 1).unwrap());
-            assert_eq!((waits, dir.text()), (expected, "new".to_string()));
+            assert!(edit_text_with(&dir.file(), edit, |wait| waits.push(wait)).unwrap());
+            assert_eq!(waits, vec![Duration::from_millis(100); expected]);
+            assert_eq!(dir.text(), "new");
         }
     }
 

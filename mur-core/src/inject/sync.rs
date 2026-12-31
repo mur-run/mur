@@ -203,21 +203,27 @@ fn without_old_list(text: &str, known: &[InjectedItem]) -> String {
     // The longest first, because one skill can be the beginning of another.
     sections.sort_by_key(|section| std::cmp::Reverse(section.len()));
     for section in &sections {
-        // How the longer ones go on. Where the text does too, it is one of those
-        // that the user edited, or else it would be gone by now.
+        // How the longer ones go on. Where the text does too, it can be one of
+        // those that the user edited.
         let longer: Vec<&str> = sections
             .iter()
             .filter_map(|other| other.strip_prefix(section.as_slice()))
             .filter_map(|rest| rest.iter().copied().find(|line| !line.is_empty()))
             .collect();
-        let found = (0..lines.len()).find(|at| {
-            let mut rest = lines[*at..].iter().map(|line| line.trim_end());
-            section.iter().all(|line| rest.next() == Some(*line))
-                && rest.find(|line| !line.is_empty()).is_none_or(|next| {
-                    (next.starts_with("# ") || next.starts_with("## ")) && !longer.contains(&next)
-                })
+        let found = (0..lines.len()).find_map(|at| {
+            let mut rest = lines[at..].iter().map(|line| line.trim_end());
+            if !section.iter().all(|line| rest.next() == Some(*line)) {
+                return None;
+            }
+            let next = rest.find(|line| !line.is_empty());
+            next.is_none_or(|next| next.starts_with("# ") || next.starts_with("## "))
+                .then_some((at, next))
         });
-        if let Some(at) = found {
+        // Only the first match counts. When that one is in doubt, a later one can
+        // be the user's own copy, so both stay.
+        if let Some((at, next)) = found
+            && !next.is_some_and(|next| longer.contains(&next))
+        {
             lines.drain(at..at + section.len());
         }
     }

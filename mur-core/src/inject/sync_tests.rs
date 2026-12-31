@@ -324,14 +324,14 @@ fn an_edited_skill_that_begins_like_another_one_stays_whole() {
     long.content_text += "\n\n## Then\nCheck it.";
     let own = format!("## Old\n{} Twice.\n", long.content_text);
     let known = [make_item("Old"), long];
-    // The shorter one can be in the list too, and that one is still MUR's.
-    for short in ["", "\n## Old\nDo the thing\n"] {
-        let rules = Rules::with(&format!("{}\n\n{own}{short}", OLD_FILE_HEADERS[0]));
+    // A later copy of the shorter one can be the user's, so it stays too.
+    for copy in ["", "\n## Mine\nThe original:\n\n## Old\nDo the thing\n"] {
+        let own = format!("{own}{copy}");
+        let rules = Rules::with(&format!("{}\n\n{own}", OLD_FILE_HEADERS[0]));
         let mur = rules.0.path().join("mur");
         write_sync_file(&rules.path(), &block("New"), &known, &mur).unwrap();
         let text = rules.text();
         assert!(text.starts_with(&own), "{text}");
-        assert_eq!(text.matches("## Old\n").count(), 1, "{text}");
     }
 }
 
