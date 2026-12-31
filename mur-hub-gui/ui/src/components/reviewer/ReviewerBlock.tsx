@@ -41,9 +41,18 @@ export function ReviewerBlock({ agent }: { agent: string }) {
       return;
     }
     setConfirm(null);
-    // A refused undo still trips the breaker, so read the state again.
-    if (!(await run(reviewerApi.undo(agent, id)))) {
-      reviewerApi.overview(agent).then(setOv).catch(console.error);
+    setBusy(true);
+    setSaved(false);
+    try {
+      setOv(await reviewerApi.undo(agent, id));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+      // A refused undo still trips the breaker, so read the state again. The
+      // controls stay off until then: a late answer would hide a newer change.
+      await reviewerApi.overview(agent).then(setOv).catch(console.error);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -81,8 +90,13 @@ export function ReviewerBlock({ agent }: { agent: string }) {
           )}
 
           <p className="field-muted perm__muted">{t("reviewer.releases")}</p>
+          {ov.unreadable_releases > 0 && (
+            <p className="perm__note perm__note--attention">
+              {t("reviewer.unreadable", { n: String(ov.unreadable_releases) })}
+            </p>
+          )}
           {ov.log_error !== null ? null : ov.releases.length === 0 ? (
-            <p className="field-muted perm__muted">{t("reviewer.none")}</p>
+            ov.unreadable_releases === 0 && <p className="field-muted perm__muted">{t("reviewer.none")}</p>
           ) : (
             <ul className="perm__list">
               {ov.releases.map((r) => (
@@ -97,7 +111,9 @@ export function ReviewerBlock({ agent }: { agent: string }) {
                         disabled={busy}
                         onClick={() => void undo(r.hitl_id)}
                       >
-                        {confirm === r.hitl_id ? t("reviewer.undoConfirm") : t("reviewer.undo")}
+                        {confirm === r.hitl_id
+                          ? t("reviewer.undoConfirm", { model: r.model ?? t("reviewer.thatModel") })
+                          : t("reviewer.undo")}
                       </button>
                     )}
                   </div>

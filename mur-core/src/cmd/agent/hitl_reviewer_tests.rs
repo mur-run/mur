@@ -212,3 +212,73 @@ fn the_overview_reports_a_lost_log_instead_of_failing() {
     assert_eq!(o.configured, ReviewerMode::Shadow);
     assert!(o.log_error.unwrap().contains("is missing"));
 }
+
+/// Dropping the row silently would show "nothing so far" for a real release.
+#[test]
+fn a_release_this_version_cannot_read_is_counted() {
+    let home = home_with(&[("h1", REVIEWER_SURFACE, "t1", "a")]);
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "a")));
+    let dir = home.path().join("agents").join(AGENT);
+    let id = std::fs::read_to_string(dir.join(mur_common::agent::HITL_CHANNEL_FILE)).unwrap();
+    let identity = AgentIdentity::load(&dir).unwrap();
+    let svc = mur_channel::ChannelService::open(home.path()).unwrap();
+    for surface in [REVIEWER_SURFACE, CLI_SURFACE] {
+        svc.append_signed(
+            id.trim(),
+            &identity,
+            0,
+            mur_common::channel::ChannelActor::Agent { id: AGENT.into() },
+            mur_common::channel::EventKind::HitlResponse,
+            json!({ "hitl_id": "h2", "surface": surface }),
+            None,
+        )
+        .unwrap();
+    }
+    let o = reviewer_overview(home.path(), AGENT).unwrap();
+    assert_eq!(o.releases.len(), 1);
+    assert_eq!(o.releases[0].model.as_deref(), Some("a"));
+    assert_eq!(
+        o.unreadable_releases, 1,
+        "the reviewer's only, not the CLI's"
+    );
+}
+
+#[test]
+fn a_broken_global_config_is_an_error_only_for_an_agent_that_inherits_it() {
+    let home = TempDir::new().unwrap();
+    std::fs::write(home.path().join("config.yaml"), "hitl: [").unwrap();
+    configure(&home, None);
+    assert!(reviewer_overview(home.path(), AGENT).is_err());
+    assert!(set_reviewer_mode(home.path(), AGENT, ReviewerMode::Off).is_err());
+    let (_, p) = load_profile_at(home.path(), AGENT).unwrap();
+    assert!(p.hitl.reviewer.is_none(), "no defaults were saved");
+
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "m")));
+    set_reviewer_mode(home.path(), AGENT, ReviewerMode::Off).unwrap();
+}
+
+#[test]
+fn a_switch_keeps_an_edit_made_while_it_waited_for_the_lock() {
+    /// Long enough for the switch to reach the lock.
+    const REACH_LOCK: std::time::Duration = std::time::Duration::from_millis(300);
+    let home = TempDir::new().unwrap();
+    configure(&home, Some(with_model(ReviewerMode::Shadow, "m")));
+    let (path, mut p) = load_profile_at(home.path(), AGENT).unwrap();
+    let held = crate::store::entitlements_pin::lock_for_profile(&path)
+        .unwrap()
+        .expect("an installed agent has a lock");
+    std::thread::scope(|s| {
+        let switch = s.spawn(|| set_reviewer_mode(home.path(), AGENT, ReviewerMode::Off));
+        std::thread::sleep(REACH_LOCK);
+        p.hitl.reviewer = Some(with_model(ReviewerMode::Shadow, "newer"));
+        p.display_name = "edited".into();
+        save_profile_pinned_held(&path, &mut p, &held).unwrap();
+        drop(held);
+        switch.join().unwrap().unwrap();
+    });
+    let (_, p) = load_profile_at(home.path(), AGENT).unwrap();
+    assert_eq!(p.display_name, "edited");
+    let cfg = p.hitl.reviewer.unwrap();
+    assert_eq!(cfg.mode, ReviewerMode::Off);
+    assert_eq!(cfg.model.as_deref(), Some("newer"));
+}

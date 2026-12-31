@@ -383,6 +383,7 @@ fn releases_json_shape_is_pinned() {
         label: Some("bash: rm -r dist".into()),
         reason: Some("user asked".into()),
         turn: Some("t1".into()),
+        model: Some("local-small".into()),
         undo: Some("mur agent hitl qa undo h9".into()),
         undo_note: None,
         turn_undo_only: false,

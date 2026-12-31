@@ -11,6 +11,7 @@ const base: ReviewerOverview = {
   trip: null,
   log_error: null,
   releases: [],
+  unreadable_releases: 0,
 };
 
 describe("blockedWhy", () => {
@@ -39,6 +40,7 @@ describe("undoKind", () => {
       at: null,
       label: null,
       reason: null,
+      model: "m",
       undo: "mur agent hitl qa undo h1",
       turn_undo_only: false,
       not_restorable: [],

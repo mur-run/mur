@@ -10,6 +10,7 @@ expression: "serde_json::to_string_pretty(&rows).unwrap()"
     "label": "bash: rm -r dist",
     "reason": "user asked",
     "turn": "t1",
+    "model": "local-small",
     "undo": "mur agent hitl qa undo h9",
     "turn_undo_only": false,
     "not_restorable": [

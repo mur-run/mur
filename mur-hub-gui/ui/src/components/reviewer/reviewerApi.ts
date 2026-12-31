@@ -10,6 +10,8 @@ export interface ReviewerReleaseView {
   at: string | null;
   label: string | null;
   reason: string | null;
+  /** The model that released it, and the one an undo stops. */
+  model: string | null;
   /** The command that undoes it; `null` = none does, and `undo_note` says why. */
   undo: string | null;
   undo_note?: string;
@@ -28,6 +30,8 @@ export interface ReviewerOverview {
   /** The decision log cannot be read: the reviewer is stopped, `releases` unknown. */
   log_error: string | null;
   releases: ReviewerReleaseView[];
+  /** Releases this version cannot read: `releases` is then incomplete. */
+  unreadable_releases: number;
 }
 
 export const reviewerApi = {

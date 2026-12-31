@@ -4,9 +4,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use mur_agent_runtime::hitl::store::ChannelDecisionStore;
+use mur_common::config::Config;
 use mur_common::hitl::reviewer::breaker::{BreakerTrigger, HitlReviewerBreakerTripped};
 use mur_common::hitl::reviewer::config::{self, ReviewerConfig, ReviewerMode};
 use mur_common::identity::AgentIdentity;
@@ -14,8 +15,10 @@ use mur_common::lock_file::{SentinelProbe, probe_sentinel};
 use serde::Serialize;
 use serde_json::json;
 
-use super::hitl_releases::{Log, ReviewerRelease, named_releases, read_log, signed};
-use super::{load_profile_at, resolve_mur_home, save_profile};
+use super::hitl_releases::{
+    Log, ReviewerRelease, named_releases, read_log, signed, unreadable_releases,
+};
+use super::{load_profile_at, resolve_mur_home, save_profile, save_profile_pinned_held};
 use crate::a2a_dial::{canonicalize_agent_name, dial_answer};
 
 pub fn cmd_hitl_undo(agent: &str, hitl_id: &str, force: bool) -> Result<()> {
@@ -108,6 +111,8 @@ pub struct ReviewerOverview {
     /// tripped, and `releases` is then unknown, not empty.
     pub log_error: Option<String>,
     pub releases: Vec<ReviewerRelease>,
+    /// Signed releases this version cannot read, so `releases` is incomplete.
+    pub unreadable_releases: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +139,9 @@ pub fn reviewer_overview(home: &Path, agent: &str) -> Result<ReviewerOverview> {
         model: cfg.model,
         trip,
         log_error,
+        unreadable_releases: log.as_ref().map_or(0, |l| {
+            unreadable_releases(&l.channel_id, &l.events, &l.pubkey)
+        }),
         releases: log.map_or_else(Vec::new, |l| named_releases(&l, home, agent)),
     })
 }
@@ -141,7 +149,10 @@ pub fn reviewer_overview(home: &Path, agent: &str) -> Result<ReviewerOverview> {
 /// Write the mode into the agent's profile. A mode that would not run is
 /// refused, so the switch never shows a state that is not in force. The
 /// profile's block wins whole, so an inherited global one is copied into it.
+/// The profile lock covers the read as well, so an edit made meanwhile is kept.
 pub fn set_reviewer_mode(home: &Path, agent: &str, mode: ReviewerMode) -> Result<()> {
+    let (path, _) = load_profile_at(home, agent)?;
+    let lock = crate::store::entitlements_pin::lock_for_profile(&path)?;
     let mut cfg = configured(home, agent)?.unwrap_or_default();
     if let Some(why) = blocked(&cfg, mode, home) {
         bail!(why);
@@ -149,12 +160,21 @@ pub fn set_reviewer_mode(home: &Path, agent: &str, mode: ReviewerMode) -> Result
     cfg.mode = mode;
     let (path, mut profile) = load_profile_at(home, agent)?;
     profile.hitl.reviewer = Some(cfg);
-    save_profile(&path, &mut profile)
+    match &lock {
+        Some(held) => save_profile_pinned_held(&path, &mut profile, held).map(|_| ()),
+        None => save_profile(&path, &mut profile),
+    }
 }
 
+/// A global config that cannot be read is an error when the agent inherits from
+/// it: reading it as the defaults would let a mode switch save those defaults.
 fn configured(home: &Path, agent: &str) -> Result<Option<ReviewerConfig>> {
     let (_, profile) = load_profile_at(home, agent)?;
-    let global = mur_common::config::Config::load_or_default(&home.join("config.yaml"));
+    let global = if profile.hitl.reviewer.is_some() {
+        Config::default()
+    } else {
+        Config::try_load(&home.join("config.yaml")).map_err(|e| anyhow!("cannot read {e}"))?
+    };
     Ok(config::resolved(&profile.hitl, &global))
 }
 
