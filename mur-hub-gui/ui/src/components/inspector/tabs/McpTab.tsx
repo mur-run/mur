@@ -1,3 +1,4 @@
+import { FolderIcon } from "../../FolderIcon";
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -224,7 +225,7 @@ export function McpTab({
                     onClick={() => reveal(m.command)}
                     style={{ marginLeft: 6 }}
                   >
-                    📁
+                    <FolderIcon />
                   </button>
                 )}
                 {m.args.length > 0 && (

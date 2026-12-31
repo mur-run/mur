@@ -174,7 +174,7 @@ pub(super) fn base_tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_explain".into(),
-            description: "Capture the current VLC frame and explain what is on screen using the local multimodal model (offline, private). Optionally pass a specific question.".into(),
+            description: "Capture the current VLC frame and explain what is on screen using the local multimodal model. The picture stays on this machine. Optionally pass a specific question.".into(),
             input_schema: ToolInputSchema {
                 schema_type: "object".into(),
                 properties: Some(BTreeMap::from([
@@ -282,6 +282,11 @@ pub(super) fn base_tools() -> Vec<Tool> {
                         param_type: "integer".into(),
                         description: "Max jobs in flight at once, 1-32 (default 8).".into(),
                         default: Some(json!(8)),
+                    }),
+                    ("deadline".into(), ToolParam {
+                        param_type: "string".into(),
+                        description: "Longest the whole batch may run, e.g. `30m` or `2h`. When it passes, jobs still running are cancelled and the rest never start. The user's `parallel_jobs.deadline` still applies when it is shorter. Omitted: only that one, if set.".into(),
+                        default: None,
                     }),
                     ("yes".into(), ToolParam {
                         param_type: "boolean".into(),

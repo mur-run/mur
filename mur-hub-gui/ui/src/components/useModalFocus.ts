@@ -13,6 +13,9 @@ function focusables(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE));
 }
 
+/** Whether a modal covers the app. The older dialogs have only the class. */
+export const modalOpen = (): boolean => document.querySelector('[aria-modal="true"], .modal__overlay') !== null;
+
 /** Make `ref` a real modal for keyboard users: everything else under
  *  `<body>` becomes inert, focus moves inside and cannot Tab out, and on
  *  unmount the background is restored and focus returns to the opener.
@@ -36,7 +39,8 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>) {
       made.push(el);
     }
 
-    (focusables(dialog)[0] ?? dialog).focus();
+    const wanted = dialog.matches("[data-autofocus]") ? dialog : dialog.querySelector<HTMLElement>("[data-autofocus]");
+    (wanted ?? focusables(dialog)[0] ?? dialog).focus();
 
     function onKey(e: KeyboardEvent) {
       if (e.key !== "Tab" || !dialog) return;

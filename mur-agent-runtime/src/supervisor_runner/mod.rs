@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 /// conventional local sidecar port.
 pub(crate) const LOCAL_LLM_DEFAULT_BASE_URL: &str = "http://127.0.0.1:50320/v1";
 /// Ollama's default endpoint when `OLLAMA_BASE_URL` is unset.
-const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
+pub(crate) const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 
 /// Placeholder API key for the local OpenAI-compatible MLX server, which does
 /// not authenticate. Not a secret.
@@ -359,6 +359,7 @@ mod chain_switch;
 mod intent_boot;
 mod prepare;
 mod provider;
+pub(crate) mod retrieve_reg;
 
 pub(crate) use boot_config::load_boot_config;
 pub(crate) use prepare::prepare_runtime;

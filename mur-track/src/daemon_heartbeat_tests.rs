@@ -99,3 +99,17 @@ fn unknown_fields_are_ignored() {
     }));
     assert_eq!(classify(Some(&b), now), DaemonState::Serving);
 }
+
+#[test]
+fn only_a_daemon_that_says_so_takes_a_jobs_deadline() {
+    let now = Utc::now();
+    let current = serde_json::to_string(&DaemonHeartbeat::current(1, now, Some(now))).unwrap();
+    assert!(DaemonHeartbeat::takes_jobs_deadline(Some(&current)));
+    // What a daemon from before the field writes. It still serves the rest.
+    let older = body(serde_json::json!({
+        "pid": 1, "protocol": DAEMON_PROTOCOL, "heartbeat_at": now, "last_sweep_ok_at": now,
+    }));
+    assert!(!DaemonHeartbeat::takes_jobs_deadline(Some(&older)));
+    assert_eq!(classify(Some(&older), now), DaemonState::Serving);
+    assert!(!DaemonHeartbeat::takes_jobs_deadline(None));
+}

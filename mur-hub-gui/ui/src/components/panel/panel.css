@@ -24,11 +24,10 @@
   border: none;
   background: none;
   cursor: pointer;
-  opacity: 0.65;
-  color: inherit;
+  color: var(--text-secondary);
 }
 .panel-tab.active {
-  opacity: 1;
+  color: var(--text-primary);
   font-weight: 600;
   border-bottom: 2px solid currentColor;
 }
@@ -38,7 +37,7 @@
   padding: 12px;
 }
 .panel-empty {
-  opacity: 0.65;
+  color: var(--text-secondary);
 }
 .panel-info dt {
   font-weight: 600;
@@ -89,7 +88,7 @@
   font-weight: 600;
 }
 .panel-list-preview {
-  opacity: 0.7;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -102,12 +101,12 @@
   font-size: 11px;
 }
 .panel-badge-ok {
-  background: rgba(60, 180, 90, 0.2);
-  color: #2f9e4f;
+  background: var(--tint-success);
+  color: var(--text-success);
 }
 .panel-badge-warn {
-  background: rgba(220, 80, 60, 0.2);
-  color: #d0442a;
+  background: var(--tint-danger);
+  color: var(--text-danger);
 }
 .panel-table {
   width: 100%;
@@ -120,7 +119,7 @@
   border-bottom: 1px solid rgba(128, 128, 128, 0.15);
 }
 .panel-muted {
-  opacity: 0.6;
+  color: var(--text-secondary);
   font-size: 12px;
 }
 .panel-warnings {
@@ -145,12 +144,12 @@
 }
 
 .panel-badge-skill {
-  background: rgba(90, 130, 220, 0.2);
-  color: #4568c9;
+  background: var(--color-brand-soft);
+  color: var(--color-brand-strong);
 }
 .panel-badge-workflow {
-  background: rgba(160, 90, 220, 0.2);
-  color: #8c4dd4;
+  background: var(--tint-neutral);
+  color: var(--text-secondary);
 }
 
 .panel-subtoggle {
@@ -165,12 +164,11 @@
   border: none;
   background: none;
   cursor: pointer;
-  opacity: 0.65;
-  color: inherit;
+  color: var(--text-secondary);
   font-size: 12px;
 }
 .panel-subtoggle-btn.active {
-  opacity: 1;
+  color: var(--text-primary);
   font-weight: 600;
   background: rgba(128, 128, 128, 0.15);
 }

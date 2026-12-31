@@ -1,5 +1,5 @@
 name: watch-together
-version: 0.3.0
+version: 0.4.0
 publisher: human:mur
 description: "Co-watch a video with the user: start a session, comment briefly on scene changes, and mute on request."
 category: media
@@ -21,7 +21,9 @@ content:
     - watch_status(): check whether it is on, muted, and the interval.
 
     Asking to watch together is the consent. After starting, tell the user in one sentence,
-    in their language, that asking you to be quiet mutes you ("shh", "噓"). If watch_start fails, pass on the reason it gives.
+    in their language, that the first comment can take a minute or more while the local
+    model loads, and that asking you to be quiet mutes you ("shh", "噓"). If watch_start
+    fails, pass on the reason it gives.
     Frames are read by the local model on this machine. The comments stay in the
     conversation, so the agent's own model sees them in later turns; if that is a cloud
     model, say so when the user asks about privacy.

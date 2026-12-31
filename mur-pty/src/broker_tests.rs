@@ -163,16 +163,45 @@ fn message_without_reply_socket_is_dropped_silently() {
     assert!(client.open(24, 80).is_ok(), "broker still serving");
 }
 
-#[test]
-fn broker_exits_when_every_client_end_is_closed() {
-    let (client, handle) = spawn(FakeAlloc::default(), 8);
-    drop(client);
+fn assert_exits(broker: JoinHandle<io::Result<()>>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(handle.join()).unwrap());
+    std::thread::spawn(move || tx.send(broker.join()).unwrap());
     let joined = rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("broker did not exit on EOF");
     assert!(joined.unwrap().is_ok());
+}
+
+#[test]
+fn broker_exits_when_every_client_end_is_closed() {
+    let (client, handle) = spawn(FakeAlloc::default(), 8);
+    drop(client);
+    assert_exits(handle);
+}
+
+/// Regression: macOS does not wake a receive that is already waiting when the
+/// last client closes, so the broker outlived every client.
+#[test]
+fn broker_exits_when_the_client_leaves_while_it_waits() {
+    let (client, handle) = spawn(FakeAlloc::default(), 8);
+    client.open(24, 80).unwrap();
+    // Give the broker time to get back into its receive.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(client);
+    assert_exits(handle);
+}
+
+/// The idle check only looks for clients: one that asks for nothing for longer
+/// than that is still served.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_client_that_stays_idle_past_the_check_is_still_served() {
+    let (client, handle) = spawn(FakeAlloc::default(), 8);
+    client.open(24, 80).unwrap();
+    std::thread::sleep(IDLE_CHECK + std::time::Duration::from_millis(300));
+    assert!(client.open(24, 80).is_ok());
+    drop(client);
+    assert_exits(handle);
 }
 
 #[test]

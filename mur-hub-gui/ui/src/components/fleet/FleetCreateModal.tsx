@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../../i18n";
+import { Dialog } from "../Dialog";
 import { groupByProvider, type ModelOption } from "../modelPicker";
 import {
   canSubmitMode,
@@ -8,6 +9,8 @@ import {
   type FleetMode,
   type TrackInput,
 } from "./fleetCreateForm";
+
+const FORM_ID = "fleet-create";
 
 interface Props {
   onCreated: (name: string) => void;
@@ -27,7 +30,7 @@ function ModelSelect({
 }) {
   const { t } = useT();
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)}>
+    <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
       {allowDefault ? (
         <option value="">{t("fleet.create.modelDefault")}</option>
       ) : (
@@ -127,43 +130,64 @@ export function FleetCreateModal({ onCreated, onClose }: Props) {
   }
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <h2>{t("fleet.new")}</h2>
-        <form onSubmit={handleSubmit}>
-          <label className="field">
+    <Dialog
+      title={t("fleet.new")}
+      onClose={onClose}
+      dismissible={!busy}
+      footer={
+        <>
+          <button type="button" className="btn btn--secondary" onClick={onClose} disabled={busy}>
+            {t("detail.cancel")}
+          </button>
+          <button
+            type="submit"
+            form={FORM_ID}
+            className="btn btn--primary"
+            disabled={busy || !canSubmitMode(mode, tracks, judgeModel, targetFile)}
+          >
+            {busy ? "…" : t("fleet.create.submit")}
+          </button>
+        </>
+      }
+    >
+      <form id={FORM_ID} className="form-stack" onSubmit={handleSubmit}>
+          <label className="form-field">
             <span>{t("fleet.create.name")}</span>
             <input
+              className="input"
               value={name}
               onChange={(e) => setName(e.target.value)}
+              data-autofocus
               placeholder="dev-squad"
               required
               pattern="[a-z0-9_-]+"
               title="Lowercase letters, digits, - or _"
-              autoFocus
             />
           </label>
-          <label className="field">
+          <label className="form-field">
             <span>{t("fleet.create.goal")}</span>
             <input
+              className="input"
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
               placeholder="Ship the v3 release"
               required
             />
           </label>
-          <label className="field">
+          <label className="form-field">
             <span>{t("fleet.create.members")}</span>
             <input
+              className="input"
               value={members}
               onChange={(e) => setMembers(e.target.value)}
               placeholder="pm, qa, dev"
               required
             />
           </label>
-          <label className="field">
+          <label className="form-field">
             <span>{t("fleet.create.router")}</span>
             <input
+              className="input"
               value={router}
               onChange={(e) => setRouter(e.target.value)}
               placeholder="mur"
@@ -192,7 +216,7 @@ export function FleetCreateModal({ onCreated, onClose }: Props) {
 
           {mode === "speculative" && (
             <div className="fleet-create__section">
-              <label className="field">
+              <label className="form-field">
                 <span>{t("fleet.create.judgeModel")}</span>
                 <ModelSelect models={models} value={judgeModel} onChange={setJudgeModel} />
               </label>
@@ -200,6 +224,7 @@ export function FleetCreateModal({ onCreated, onClose }: Props) {
               {tracks.map((track, i) => (
                 <div key={i} className="fleet-create__track">
                   <input
+                    className="input"
                     value={track.approach}
                     onChange={(e) => updateTrack(i, { approach: e.target.value })}
                     placeholder={t("fleet.create.trackApproach")}
@@ -210,12 +235,12 @@ export function FleetCreateModal({ onCreated, onClose }: Props) {
                     onChange={(v) => updateTrack(i, { model: v })}
                     allowDefault
                   />
-                  <button type="button" onClick={() => removeTrack(i)}>
+                  <button type="button" className="btn btn--secondary btn--icon" aria-label={t("detail.remove")} onClick={() => removeTrack(i)}>
                     ✕
                   </button>
                 </div>
               ))}
-              <button type="button" className="toolbar-btn" onClick={addTrack}>
+              <button type="button" className="btn btn--secondary" onClick={addTrack}>
                 {t("fleet.create.addTrack")}
               </button>
               <div className="fleet-create__prefilters">
@@ -242,14 +267,15 @@ export function FleetCreateModal({ onCreated, onClose }: Props) {
 
           {mode === "partition" && (
             <div className="fleet-create__section">
-              <label className="field">
+              <label className="form-field">
                 <span>{t("fleet.create.judgeModel")}</span>
                 <ModelSelect models={models} value={judgeModel} onChange={setJudgeModel} />
                 <span className="fleet-create__mode-desc">{t("fleet.create.judgeModelPartitionHint")}</span>
               </label>
-              <label className="field">
+              <label className="form-field">
                 <span>{t("fleet.create.targetFile")}</span>
                 <input
+                  className="input"
                   value={targetFile}
                   onChange={(e) => setTargetFile(e.target.value)}
                   placeholder="src/widget.rs"
@@ -259,21 +285,8 @@ export function FleetCreateModal({ onCreated, onClose }: Props) {
             </div>
           )}
 
-          {error && <p className="field-error">{error}</p>}
-          <div className="modal-actions">
-            <button type="button" onClick={onClose} disabled={busy}>
-              {t("detail.close")}
-            </button>
-            <button
-              type="submit"
-              className="toolbar-btn toolbar-btn--primary"
-              disabled={busy || !canSubmitMode(mode, tracks, judgeModel, targetFile)}
-            >
-              {busy ? "…" : t("fleet.create.submit")}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        {error && <p className="save-error" role="alert">{error}</p>}
+      </form>
+    </Dialog>
   );
 }

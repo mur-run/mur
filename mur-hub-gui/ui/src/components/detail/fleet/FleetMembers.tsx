@@ -154,6 +154,8 @@ export function FleetMembers({ detail, agentMap, labels, fleetLabels, onRefresh 
                 <span className="fleet-member__name">{agent?.display_name ?? m}</span>
                 <button
                   className="fleet-member__remove"
+                  aria-label={t("detail.remove")}
+                  title={t("detail.remove")}
                   onClick={() => call("fleet_remove_member", { name: detail.name, agent: m })}
                   disabled={busy !== null}
                 >

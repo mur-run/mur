@@ -34,8 +34,8 @@ pub struct KeyPoint {
 
 /// Deserialize a model-provided timestamp into milliseconds.
 ///
-/// The reduce prompt feeds the model second-granularity markers (`[t=Ns]`), so the
-/// bundled 2B model returns timestamps in **seconds** — and frequently in loose shapes:
+/// The reduce prompt feeds the model second-granularity markers (`[t=Ns]`), so a
+/// small model returns timestamps in **seconds** — and frequently in loose shapes:
 /// a bare int/float, a numeric string, or a `[start, end]` array. A plain `i64` field
 /// rejected the array/float/string forms, so the whole structured parse failed and fell
 /// back to dumping raw JSON. We accept any of these, take the first numeric value, treat
@@ -250,19 +250,8 @@ mod render_tests {
     }
 
     #[test]
-    fn thinking_kwarg_only_attached_for_bundled_qwen() {
-        let mut q = serde_json::json!({ "model": "x" });
-        disable_thinking_for_bundled(&mut q, "Qwen3.5-2B-MLX-4bit");
-        assert_eq!(q["chat_template_kwargs"]["enable_thinking"], false);
-        // A non-Qwen endpoint must not receive the unknown kwarg.
-        let mut other = serde_json::json!({ "model": "x" });
-        disable_thinking_for_bundled(&mut other, "gpt-4o");
-        assert!(other.get("chat_template_kwargs").is_none());
-    }
-
-    #[test]
     fn t_ms_array_no_longer_breaks_structured_parse() {
-        // Regression: the bundled model emitted t_ms as [start,end]; the old i64 field
+        // Regression: a small model emitted t_ms as [start,end]; the old i64 field
         // rejected it, so the whole structured parse failed and dumped raw JSON.
         let json = r#"{"topic":"T","key_points":[{"text":"p","t_ms":[0,0]}],"conclusion":"c"}"#;
         let r = parse_analysis(json);
@@ -300,9 +289,9 @@ mod render_tests {
 
 use super::error::MediaError;
 use super::transcript::{self, Chunk};
-use mur_common::config::DEFAULT_BUNDLED_MODEL_ID;
-use serde_json::json;
-use std::time::Duration;
+use mur_agent_runtime::llm::local_media::{Ask, LocalMediaModel};
+
+const MAX_TOKENS: u32 = 1024;
 
 /// Per-chunk "map" instruction: extract key points with approximate timestamps.
 fn map_system() -> &'static str {
@@ -322,53 +311,19 @@ fn reduce_system(mode: AnalysisMode) -> String {
     )
 }
 
-/// Attach `chat_template_kwargs.enable_thinking=false` to `body` IFF `model` is the
-/// bundled Qwen3 reasoning model — it otherwise spends its whole `max_tokens` budget
-/// emitting chain-of-thought into `message.reasoning` and returns empty
-/// `message.content` (which `parse_completion` reads). Gating on the model keeps the
-/// kwarg off requests to other endpoints that might reject an unknown field. Single
-/// source of truth for both the text (`chat_request`) and vision
-/// (`scene::build_request`) request builders.
-pub(super) fn disable_thinking_for_bundled(body: &mut serde_json::Value, model: &str) {
-    if model.to_lowercase().contains("qwen3")
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert(
-            "chat_template_kwargs".into(),
-            json!({ "enable_thinking": false }),
-        );
-    }
-}
-
-/// Build an OpenAI-compatible chat request (text-only, temperature 0 for determinism).
-fn chat_request(system: &str, user: &str) -> serde_json::Value {
-    let mut body = json!({
-        "model": DEFAULT_BUNDLED_MODEL_ID,
-        "temperature": 0,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
-        "max_tokens": 1024
-    });
-    disable_thinking_for_bundled(&mut body, DEFAULT_BUNDLED_MODEL_ID);
-    body
-}
-
-async fn call_model(body: serde_json::Value) -> Result<String, MediaError> {
-    let client = super::shared_client();
-    let base = super::local_base_url().map_err(|_| MediaError::ModelOffline)?;
-    let resp: serde_json::Value = client
-        .post(format!("{}/chat/completions", base.trim_end_matches('/')))
-        .json(&body)
-        .timeout(Duration::from_secs(60))
-        .send()
+/// One question about a transcript; temperature 0 for determinism.
+async fn ask(model: &LocalMediaModel, system: &str, text: &str) -> Result<String, MediaError> {
+    model
+        .ask(Ask {
+            system: Some(system),
+            text,
+            png: None,
+            max_tokens: MAX_TOKENS,
+            temperature: Some(0.0),
+            timeout: super::REQUEST_TIMEOUT,
+        })
         .await
-        .map_err(|_| MediaError::ModelOffline)?
-        .json()
-        .await
-        .map_err(|_| MediaError::ModelOffline)?;
-    super::scene::parse_completion(&resp).ok_or(MediaError::ModelOffline)
+        .map_err(MediaError::Model)
 }
 
 /// Analyze a video. `source = None` ⇒ use the last-opened source (spec §4.2/§5).
@@ -387,6 +342,8 @@ pub async fn analyze(
     if super::resolve::is_drm_host(&source) {
         return Err(MediaError::DrmProtected);
     }
+    // Before the transcript, which can take minutes to fetch.
+    let model = super::local_model(&home).await.map_err(MediaError::Model)?;
     let tr = transcript::get(&home, &source)?;
     let chunks: Vec<Chunk> = tr.chunks_for_analysis();
     if chunks.is_empty() {
@@ -398,12 +355,12 @@ pub async fn analyze(
     for c in &chunks {
         let secs = c.start_ms / 1000;
         let user = format!("[t={secs}s]\n{}", c.text);
-        let s = call_model(chat_request(map_system(), &user)).await?;
+        let s = ask(&model, map_system(), &user).await?;
         summaries.push_str(&format!("[t={secs}s] {}\n", s.trim()));
     }
 
     // Reduce: produce structured JSON, parse, render.
-    let raw = call_model(chat_request(&reduce_system(mode), &summaries)).await?;
+    let raw = ask(&model, &reduce_system(mode), &summaries).await?;
     let result = parse_analysis(&raw);
     Ok(render_markdown(&result, &source))
 }

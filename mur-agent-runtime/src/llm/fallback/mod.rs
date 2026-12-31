@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use mur_common::agent::AgentProfile;
 use mur_common::config::{ModelSwitchConfig, RetryConfig};
 use mur_common::model::{Requirement, choose_by_difficulty, resolve_model_refs};
@@ -28,7 +29,12 @@ const CANDIDATE_DELTA_CAP: usize = 256;
 
 /// Factory that builds a concrete `LlmClient` for a given model_ref. Boxed so
 /// `FallbackLlmClient` doesn't need a generic parameter per candidate type.
-pub type ClientFactory = Box<dyn Fn(&str) -> anyhow::Result<Arc<dyn LlmClient>> + Send + Sync>;
+/// Async: the chain runs it for every call, and a credential lookup must not
+/// block the worker the turn runs on.
+pub type ClientFactory = Box<dyn Fn(&str) -> ClientBuild + Send + Sync>;
+
+/// What a [`ClientFactory`] returns: one client being built.
+pub type ClientBuild = BoxFuture<'static, anyhow::Result<Arc<dyn LlmClient>>>;
 
 /// How the adapter decides the ordered candidate list for a request.
 enum CandidateSource {
@@ -286,7 +292,7 @@ impl FallbackLlmClient {
             if self.cooldown.is_cooling(model_ref, now) {
                 continue;
             }
-            let client = match (self.factory)(model_ref) {
+            let client = match (self.factory)(model_ref).await {
                 Ok(c) => c,
                 Err(e) => {
                     failures.push((
@@ -428,6 +434,15 @@ impl LlmClient for FallbackLlmClient {
 
     fn model_name(&self) -> &str {
         &self.primary_name
+    }
+
+    /// The primary's. A fallback model may have another one, but which model
+    /// answers is only known afterwards.
+    fn output_ceiling(&self) -> Option<u32> {
+        let home = mur_common::home::mur_home_or_err().ok()?;
+        let registry = load_registry()?;
+        let entry = registry.models.get(&self.primary_name)?;
+        crate::llm::max_tokens::output_ceiling(entry, &home)
     }
 
     /// The reason this impl exists (#1298): without it the trait's default

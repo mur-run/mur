@@ -267,3 +267,17 @@ async fn mur_job_status_on_an_unknown_run_says_so() {
         "unhelpful miss message: {out}"
     );
 }
+
+/// #3313: an unusable deadline is refused; it must not start a batch that has
+/// no limit.
+#[tokio::test]
+async fn parallel_jobs_refuses_an_unusable_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let args = serde_json::json!({
+        "jobs": [{"description": "x", "agent": "coder"}], "deadline": "soon",
+    });
+    let err = call_tool_json_in(tmp.path(), "parallel_jobs", args)
+        .await
+        .unwrap_err();
+    assert!(err.contains("deadline"), "{err}");
+}

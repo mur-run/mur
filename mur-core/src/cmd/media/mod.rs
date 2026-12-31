@@ -1,5 +1,6 @@
-//! Media companion: control VLC and explain the current frame with the local
-//! multimodal model. VLC itself is driven by the `mur-vlc` crate.
+//! Media companion: control VLC and explain the current frame with the user's
+//! local multimodal model (`roles.media`). VLC itself is driven by the
+//! `mur-vlc` crate, the model by `mur_agent_runtime::llm::local_media`.
 
 pub mod analyze;
 pub mod error;
@@ -8,22 +9,17 @@ pub mod scene;
 pub mod transcript;
 pub mod vlc;
 
-use anyhow::Context;
-use std::sync::OnceLock;
+use mur_agent_runtime::llm::local_media::{LocalMediaError, LocalMediaModel};
+use std::path::Path;
+use std::time::Duration;
 
-/// Resolve the local OpenAI-compatible model base URL (e.g. http://127.0.0.1:PORT/v1).
-pub(crate) fn local_base_url() -> anyhow::Result<String> {
-    let home = crate::cmd::resolve_mur_home()?;
-    mur_common::local_llm::read_base_url(&home)
-        .context("local model endpoint not available (is MUR Hub running?)")
-}
+/// Time allowed for one request. Below the limit on the whole tool call
+/// (`DEFAULT_MCP_TOOL_TIMEOUT_SECS`), which would otherwise hide the reason.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Reusable HTTP client with connection pooling for VLM endpoints.
-pub fn shared_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .build()
-            .expect("build reqwest Client")
-    })
+/// The user's media model, checked and ready to be asked.
+async fn local_model(mur_home: &Path) -> Result<LocalMediaModel, LocalMediaError> {
+    let model = LocalMediaModel::from_home(mur_home)?;
+    model.check().await?;
+    Ok(model)
 }

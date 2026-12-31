@@ -19,9 +19,7 @@ use anyhow::Result;
 use mur_common::agent::McpServerEntry;
 
 use crate::cmd::agent::lifecycle::cmd_create;
-use crate::cmd::agent::mcp_add::{McpAddPin, cmd_mcp_add};
 use crate::cmd::agent::mcp_network::cmd_mcp_set_network;
-use crate::cmd::agent::{load_profile_for_edit, save_profile};
 
 /// Default number of workers `mur deep-research provision` creates when
 /// `--count` is omitted.
@@ -37,36 +35,9 @@ pub const DEFAULT_WORKER_PREFIX: &str = "dr_worker";
 /// passed at all).
 pub const DEFAULT_WORKER_MODEL: &str = "claude_haiku";
 
-/// Loopback hosts every worker's agent-level `entitlements.network.outbound`
-/// is seeded with at provision time, so the worker can reach its own LLM
-/// endpoint (local cc-proxy) to reason. This is NOT web-research egress —
-/// that remains exclusively the gateway MCP's separate, explicit-consent
-/// `--grant-egress` step (`grant_egress` below). `mode` stays `restricted`;
-/// this only widens the allow-list off empty.
-const WORKER_LLM_ALLOW_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
-
-/// Built-in tools DENIED for a research worker. A worker's job is
-/// search + fetch + reason + report-in-text; it has no business running a
-/// shell or touching the filesystem. Left at the default `Ask` policy these
-/// gate on the HITL approval prompt — which has no answerer in a headless
-/// fleet-delegated turn, so the prompt times out (`hitl_denied`) and FAILS
-/// the whole turn (root-caused live 2026-07-10: a research turn hit
-/// `tool call denied: timed out` after the model reached for a built-in).
-/// Denying them drops the tools from the advertised set entirely
-/// (`tools::registry` skips `Deny`), so the model never calls them and the
-/// turn can complete on the gateway tools alone.
-///
-/// `open_item` is here for the same reason, found the same way (root-caused
-/// live 2026-09-20: workers 2 and 3 of a deep-research run died with
-/// `delegate failed [hitl_denied]: tool call denied: `open_item` needs
-/// approval and this caller cannot give one`). It is cheap for a general
-/// agent — `supervisor_runner/provider.rs` mounts it for everyone — but a research
-/// worker reports in text to its supervisor and has no user whose open-item
-/// list it should be writing to. Denying beats allowing (an allow leaves the
-/// worker free to keep reaching for it) and beats prompt-engineering (which
-/// only asks the model not to).
-const WORKER_DENIED_BUILTIN_TOOLS: [&str; 5] =
-    ["bash", "read_file", "write_file", "edit_file", "open_item"];
+mod worker_settings;
+use worker_settings::WORKER_DENIED_BUILTIN_TOOLS;
+pub(crate) use worker_settings::reconcile;
 
 /// Name of the gateway MCP server entry mounted on every worker.
 pub const GATEWAY_MCP_NAME: &str = "research-gateway";
@@ -160,6 +131,11 @@ pub fn provision(
     let mut names = Vec::with_capacity(count);
     for i in 1..=count {
         let name = format!("{name_prefix}_{i}");
+        if mur_home.join("agents").join(&name).exists() {
+            anyhow::bail!(
+                "agent {name} already exists — run `mur deep-research setup` to upgrade existing workers"
+            );
+        }
         provision_one(mur_home, &name, model, render_engine)?;
         names.push(name);
     }
@@ -181,81 +157,9 @@ pub(crate) fn provision_one(
     // the worker resolves real credentials via the models.yaml registry
     // instead of falling to the ollama/llama3.2:3b StubEcho default.
     cmd_create(name, true, None, Some(model.to_string()), None)?;
-    // Deliberately NOT `mcp_add_with_network` (#1647): the gateway entry is
-    // installed with `network: None` (Inherit) and the runtime spawns it that
-    // way — no egress proxy — until the separate consent step in
-    // `grant_egress`. The install probe is therefore unproxied for the same
-    // reason the runtime is, which is correct. Writing `BroadAudited` here to
-    // get a proxied probe would grant egress without consent.
-    cmd_mcp_add(
-        name,
-        GATEWAY_MCP_NAME,
-        GATEWAY_MCP_COMMAND,
-        &[],
-        &[],
-        McpAddPin {
-            force: true,
-            ..Default::default()
-        },
-    )?;
-
-    // Fix 2: seed the agent-level outbound allow-list with loopback so
-    // the worker can reach its own LLM endpoint (local cc-proxy) to
-    // reason. Stays `restricted` — this only widens the allow-list off
-    // empty, never touches the gateway MCP entry's own `network` block
-    // (that stays `None`/Inherit until the separate `--grant-egress`
-    // step in `grant_egress` below).
-    let (path, mut profile) = load_profile_for_edit(name)?;
-    profile.entitlements.network.outbound.allow_hosts = WORKER_LLM_ALLOW_HOSTS
-        .iter()
-        .map(|h| h.to_string())
-        .collect();
-    // ProxyOnly: deny all general outbound TCP; the worker's egress is
-    // entirely loopback (cc-proxy LLM + the audited egress proxy), so the
-    // OS profile forces every fetch through the proxy — no direct `*:443`
-    // escape. (allow_hosts above keeps HostGuard governing the loopback
-    // LLM hostname.)
-    profile.entitlements.network.outbound.mode = mur_common::agent::NetworkOutboundMode::ProxyOnly;
-    // Pre-approve the gateway's OWN tools (read-only search/fetch) so
-    // headless delegated turns don't dead-end on the HITL gate
-    // (`tool/approval_needed` has no answerer under fleet delegation →
-    // 300 s timeout → deny → task failed). Scoped to
-    // `mcp__research-gateway__*` only. This grants no egress by itself: the
-    // gateway's outbound stays Inherit/restricted until the separate
-    // explicit-consent `--grant-egress` step.
-    upsert_tool_rule(
-        &mut profile.entitlements.tools,
-        mur_common::mcp_naming::tool_pattern(GATEWAY_MCP_NAME),
-        mur_common::agent::ToolPolicy::Allow,
-    );
-    // Deny the built-in tools (see WORKER_DENIED_BUILTIN_TOOLS): left at the
-    // default `Ask`, a research turn that reaches for `bash`/`write_file`/…
-    // dead-ends on the unanswerable headless HITL gate and FAILS the turn.
-    // Denied → not advertised → the model never calls them.
-    for tool in WORKER_DENIED_BUILTIN_TOOLS {
-        upsert_tool_rule(
-            &mut profile.entitlements.tools,
-            tool.to_string(),
-            mur_common::agent::ToolPolicy::Deny,
-        );
-    }
-    // Opt-in obscura render engine (Task 8a): the gateway runs under
-    // `spawn_sandboxed` with this profile's `SandboxPolicy`, whose exec
-    // allowlist is searched over dirs that EXCLUDE `~/.mur/aura/` — so
-    // grant the two absolute paths directly. `from_entitlements` keeps an
-    // absolute `spawn.allowed` entry (path separator present) as-is when
-    // it resolves to an executable file, with no directory search. Any
-    // value other than `RENDER_ENGINE_OBSCURA` (including `None`) leaves
-    // the default `agent-browser` path byte-for-byte unchanged.
-    if render_engine == Some(RENDER_ENGINE_OBSCURA) {
-        for rel in [OBSCURA_RELATIVE, OBSCURA_WORKER_RELATIVE] {
-            let abs = mur_home.join(rel).to_string_lossy().to_string();
-            if !profile.entitlements.processes.spawn.allowed.contains(&abs) {
-                profile.entitlements.processes.spawn.allowed.push(abs);
-            }
-        }
-    }
-    save_profile(&path, &mut profile)?;
+    // Gateway entry and every profile setting: the same desired state
+    // `setup` applies to existing workers.
+    reconcile(mur_home, name, model, render_engine)?;
     Ok(())
 }
 

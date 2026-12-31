@@ -11,6 +11,7 @@ members = [
     "mur-mcp-proto",
     "mur-research-gateway",
     "mur-compress",
+    "mur-model-catalog",
     "mur-channel",
     "mur-open-items",
     "mur-ssh-request",

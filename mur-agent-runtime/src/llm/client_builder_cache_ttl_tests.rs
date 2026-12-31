@@ -65,6 +65,7 @@ async fn sent_markers(route: Route, cache_ttl: Option<CacheTtl>) -> [serde_json:
         &profile,
         Path::new("/tmp"),
     )
+    .await
     .expect("the entry builds");
     let text = |role: &str, content: &str| RichMessage::Text {
         role: role.into(),
@@ -97,8 +98,7 @@ async fn sent_markers(route: Route, cache_ttl: Option<CacheTtl>) -> [serde_json:
     .map(|block| block["cache_control"].clone())
 }
 
-/// Multi-thread because the agent-credentials path blocks in place.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn an_entrys_cache_ttl_reaches_the_wire_on_every_route() {
     let five = json!({"type": "ephemeral"});
     let hour = json!({"type": "ephemeral", "ttl": "1h"});

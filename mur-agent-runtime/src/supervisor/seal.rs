@@ -201,6 +201,7 @@ pub(super) fn prepare_and_seal(
     let keychain_timeout = keychain_resolve_timeout(
         mur_common::secret::keychain_pending::take_attended(agent_home),
     );
+    crate::llm::max_tokens::load_catalog(mur_home);
     {
         let reg = mur_common::model::ModelRegistry::load_from(&mur_home.join("models.yaml"))
             .unwrap_or_default();

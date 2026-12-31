@@ -152,3 +152,83 @@ triggers:
     assert!(context.contains("TRIGGERED-BODY"), "{context}");
     assert!(context.contains("`/out/r.md`"), "{context}");
 }
+
+/// A `session_start` skill that also fires on the prompt keyword `keyword`.
+fn listed_skill(name: &str, keyword: &str) -> mur_common::skill::loader::LoadedSkill {
+    use mur_common::skill::loader::{LoadedSkill, SkillScope};
+    let manifest: mur_common::skill::SkillManifest = serde_yaml_ng::from_str(&format!(
+        r#"
+name: {name}
+version: 1.0.0
+publisher: human:test
+description: d
+category: workflow
+content:
+  abstract: line of {name}
+  context: body of {name}
+triggers:
+- type: session_start
+- type: keyword
+  pattern: {keyword}
+"#
+    ))
+    .unwrap();
+    LoadedSkill {
+        name: name.into(),
+        manifest,
+        trust: mur_common::skill::types::TrustLevel::Sandboxed,
+        scope: SkillScope::Agent,
+        content_hash: String::new(),
+        dir: std::path::PathBuf::new(),
+    }
+}
+
+/// #3290: a skill that fired used to be listed first for the next five turns
+/// and then move back, so one trigger changed the system prompt twice — on
+/// turns after the one that fired, which is why the test above missed it.
+#[test]
+fn a_triggered_skill_leaves_the_system_prompt_of_later_turns_alone() {
+    let runner = TaskRunner::new_stub_echo()
+        .with_system_prompt(Some("BASE".into()))
+        .with_skills(Arc::new(RuntimeSkills::build(vec![
+            listed_skill("alpha", "search"),
+            listed_skill("beta", "fix"),
+        ])));
+    let ask = |msg: &str| runner.assemble_system_prompt(None, msg, None, None, None);
+
+    let before = ask("hello").system;
+    assert!(before.contains("line of alpha"), "{before}");
+    assert!(before.contains("line of beta"), "{before}");
+    let fired = ask("fix it");
+    assert_eq!(fired.fired, ["beta"]);
+    assert_eq!(before, fired.system, "the turn that fires");
+    // Longer than the five turns the boost lasted, so the move back shows too.
+    for turn in 1..=8 {
+        assert_eq!(before, ask("ok").system, "{turn} turns after the trigger");
+    }
+}
+
+/// With more skills than slots, a trigger must not swap one skill for another
+/// either: that changes the prompt however the list is ordered. The skill
+/// below the cut still reaches the model on the turn that fires it.
+#[test]
+fn a_trigger_does_not_change_which_skills_are_listed() {
+    let slots = SkillsConfig::default().max_skills_in_prompt;
+    let mut skills: Vec<_> = (0..slots)
+        .map(|i| listed_skill(&format!("a{i}"), "search"))
+        .collect();
+    skills.push(listed_skill("below-the-cut", "fix"));
+    let runner = TaskRunner::new_stub_echo()
+        .with_system_prompt(Some("BASE".into()))
+        .with_skills(Arc::new(RuntimeSkills::build(skills)));
+    let ask = |msg: &str| runner.assemble_system_prompt(None, msg, None, None, None);
+
+    let before = ask("hello").system;
+    assert!(!before.contains("line of below-the-cut"), "{before}");
+    let fired = ask("fix it");
+    assert_eq!(fired.fired, ["below-the-cut"]);
+    assert_eq!(before, fired.system, "the turn that fires");
+    let context = fired.turn_context.unwrap();
+    assert!(context.contains("body of below-the-cut"), "{context}");
+    assert_eq!(before, ask("ok").system);
+}

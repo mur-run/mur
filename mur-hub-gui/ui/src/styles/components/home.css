@@ -40,6 +40,11 @@
   gap: 8px;
 }
 
+/* Inbox cards share one width; the amber edge marks the ones that wait for you. */
+.home-card.hitl-card { max-width: none; margin: 0; border-left: 3px solid var(--status-attention); }
+.home-card .hitl-card__header, .home-card .hitl-args, .home-card .hitl-card__prompt { margin-bottom: 0; }
+.home-card__title--situation::first-letter { text-transform: uppercase; }
+
 .home-card__head,
 .home-card__actions {
   display: flex;
@@ -79,13 +84,15 @@
   color: var(--text-secondary);
 }
 
+.home-card__tag--danger { background: var(--tint-danger); color: var(--text-danger); font-weight: var(--fw-semi); }
+
 .home-card__tag--official {
   background: var(--color-brand-soft);
   color: var(--color-brand-strong);
 }
 
 .home-card__err {
-  color: var(--status-failed);
+  color: var(--text-danger);
   font-size: 12px;
   margin: 0;
 }
@@ -231,6 +238,6 @@
 
 .home-card__peek {
   margin-left: auto; background: none; border: 0; padding: 2px 6px; border-radius: var(--radius-sm);
-  color: var(--color-brand); font: inherit; font-size: var(--text-xs); cursor: pointer; white-space: nowrap;
+  color: var(--color-brand-strong); font: inherit; font-size: var(--text-xs); cursor: pointer; white-space: nowrap;
 }
 .home-card__peek:hover { background: var(--surface-hover); }

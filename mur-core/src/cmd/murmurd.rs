@@ -2,18 +2,24 @@ use anyhow::{Context, Result, bail};
 
 use crate::cmd::init_daemon::Supervision;
 
-pub fn cmd_murmurd_status() -> Result<()> {
-    let lock_path = mur_common::home::mur_home_or_err()?.join("murmurd.lock");
+mod status;
 
-    match std::fs::read_to_string(&lock_path) {
-        Ok(s) => {
-            let state: serde_json::Value = serde_json::from_str(&s)?;
-            let pid = state.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-            let hb = state
-                .get("heartbeat_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            println!("murmurd running (pid {pid}, last heartbeat {hb})");
+pub fn cmd_murmurd_status() -> Result<()> {
+    let mur_home = mur_common::home::mur_home_or_err()?;
+
+    match std::fs::read_to_string(mur_home.join("murmurd.lock")) {
+        Ok(lock) => {
+            let cfg = mur_common::config::Config::load_or_default(&mur_home.join("config.yaml"));
+            let beat =
+                std::fs::read_to_string(mur_common::paths::daemon_heartbeat_path(&mur_home)).ok();
+            let line = status::describe(
+                &lock,
+                mur_common::lock_file::pid_alive,
+                beat.as_deref(),
+                cfg.fleet_dispatch.heartbeat_stale_secs,
+                chrono::Utc::now(),
+            )?;
+            println!("{line}");
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             println!("murmurd not running (no lock file)");

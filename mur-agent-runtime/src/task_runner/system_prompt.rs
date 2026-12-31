@@ -39,7 +39,6 @@ impl TaskRunner {
         if let Some(frag) = self.secrets.as_ref().and_then(|v| v.prompt_fragment()) {
             base.push_str(&frag);
         }
-        // Bound before `turn` is shadowed by the turn counter below.
         let session_dir = self.working_dir(turn);
         // Per-turn text: the path alone is a new `.worktrees/turn-<uuid>` on
         // every isolated turn. Never push any of it onto `base`.
@@ -89,26 +88,7 @@ impl TaskRunner {
         // must not give the injector and the trigger matcher different sets.
         let skills = skills.snapshot();
 
-        let turn = self
-            .turn_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let recently: HashSet<String> = {
-            let q = self
-                .recently_fired
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let horizon = turn.saturating_sub(
-                self.skills_cfg
-                    .adaptive
-                    .as_ref()
-                    .map(|a| a.recent_fire_boost_turns as u64)
-                    .unwrap_or(0),
-            );
-            q.iter()
-                .filter(|(t, _)| *t >= horizon)
-                .map(|(_, n)| n.clone())
-                .collect()
-        };
+        self.turn_counter.fetch_add(1, Ordering::Relaxed);
 
         let ctx_fill = {
             // `last_input_tokens`, not `cumulative_input_tokens`: the lifetime
@@ -138,7 +118,6 @@ impl TaskRunner {
             &self.skills_cfg,
             &self.memory_cfg,
             ctx_fill,
-            &recently,
             active_fleet,
             active_project.as_deref(),
             active_team,
@@ -162,25 +141,6 @@ impl TaskRunner {
             }
             context.push_str("\n\n");
             context.push_str(&format_layer3(&loaded.name, loaded.trust, &body));
-            {
-                let mut q = self
-                    .recently_fired
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                q.push_back((turn, loaded.name.clone()));
-                // Prune entries that have fallen below the boost horizon so
-                // the deque doesn't grow unboundedly on long-lived agents.
-                let boost_turns = self
-                    .skills_cfg
-                    .adaptive
-                    .as_ref()
-                    .map(|a| a.recent_fire_boost_turns as u64)
-                    .unwrap_or(0);
-                let horizon = turn.saturating_sub(boost_turns);
-                while q.front().map(|(t, _)| *t < horizon).unwrap_or(false) {
-                    q.pop_front();
-                }
-            }
         }
 
         // A triggered skill keeps its Layer 2 line: dropping it for this one

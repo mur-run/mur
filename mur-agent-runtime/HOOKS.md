@@ -82,6 +82,19 @@ Registered in this order by `Supervisor::entrypoint`:
    invariant from companion phase 1.1). Real wiring lands when
    reactive-reply ledger semantics are designed.
 
+## Output compression
+
+`CompressHook` replaces large tool outputs with a hash. It is wired only when the
+agent has a way to read the original back:
+
+- the built-in `mur_retrieve`, registered with the hook, reading only this
+  agent's own store and needing no approval (a `deny` rule still removes it);
+- a `mur-mcp-server` entry serving `mur_retrieve`;
+- `bash` able to run `mur retrieve <hash>`.
+
+Never compressed: the built-in skip list, `compress.yaml` `auto.exempt_tools`, and
+each `mcp_servers` entry's `compress_exempt_tools`.
+
 ## `Decision::AskUser` UX (locked)
 
 When `pre_tool_use` returns

@@ -39,18 +39,18 @@
 }
 .toolbar-btn:hover { background: var(--surface-hover); }
 .toolbar-btn--primary {
-  background: var(--color-brand);
-  border-color: var(--color-brand);
+  background: var(--color-brand-fill);
+  border-color: transparent;
   color: #fff;
   font-weight: var(--fw-bold);
 }
 .toolbar-btn--primary:hover {
-  background: color-mix(in srgb, var(--color-brand) 88%, #000);
+  background: var(--color-brand-fill-hover);
 }
 .toolbar-btn--danger {
   background: transparent;
-  border-color: var(--color-error, #ef4444);
-  color: var(--color-error, #ef4444);
+  border-color: var(--text-danger);
+  color: var(--text-danger);
 }
 .toolbar-btn--danger:hover {
   background: rgba(239, 68, 68, 0.1);
@@ -130,8 +130,8 @@
   border-radius: 999px;
   white-space: nowrap;
 }
-.slot-health--ready { color: var(--status-running); background: color-mix(in srgb, var(--status-running) 15%, transparent); }
-.slot-health--key_missing { color: var(--status-restarting); background: color-mix(in srgb, var(--status-restarting) 15%, transparent); }
+.slot-health--ready { color: var(--text-success); background: color-mix(in srgb, var(--status-running) 15%, transparent); }
+.slot-health--key_missing { color: var(--text-warning); background: color-mix(in srgb, var(--status-restarting) 15%, transparent); }
 .slot-health--unset { color: var(--text-tertiary); background: var(--surface-secondary); }
 .slot-tag {
   margin-left: 6px;
@@ -148,7 +148,7 @@
   color: var(--text-secondary);
   padding: 4px 0;
 }
-.slot-error { color: var(--status-failed); }
+.slot-error { color: var(--text-danger); }
 
 /* ── Hero ─────────────────────────────────────────────────────────────── */
 .dashboard__hero {
@@ -192,8 +192,7 @@
   color: var(--text-primary);
   line-height: 1;
 }
-.stat__n--run { color: var(--status-running); }
-.stat__n--cor { color: var(--color-accent); }
+.stat__n--run { color: var(--text-success); }
 .stat__l {
   font-size: var(--text-xs);
   color: var(--text-secondary);
@@ -329,7 +328,7 @@
 .grid-card__open {
   font-size: var(--text-sm);
   font-weight: var(--fw-bold);
-  color: var(--color-brand);
+  color: var(--color-brand-strong);
   display: inline-flex;
   gap: 4px;
   transition: gap var(--dur-fast), color var(--dur-fast);
@@ -384,7 +383,7 @@
   padding: 0 4px;
   border-radius: 8px;
   background: var(--color-accent);
-  color: #fff;
+  color: var(--text-on-accent);
   font-size: 10px;
   font-weight: 700;
   display: flex;
@@ -423,49 +422,12 @@
 }
 
 /* ─── First-launch banner ─────────────────────────────────────────────── */
-.onboarding-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px 16px;
-  background: color-mix(in srgb, #3b82f6 16%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, #3b82f6 28%, transparent);
-  font-size: 12.5px;
-  color: #dbeafe;
+.onboarding-banner, .upgrade-nudge-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none;
+  padding: 8px 24px; font-size: 13px; color: var(--text-primary);
+  background: var(--color-brand-soft); border-bottom: 1px solid var(--border-line);
 }
-.onboarding-banner strong { color: #93c5fd; }
-/* lighten the dismiss to a borderless icon so the notice doesn't read as a button bar */
-.onboarding-banner .toolbar-btn {
-  padding: 2px 7px;
-  font-size: 13px;
-  background: transparent;
-  border: none;
-  color: #93c5fd;
-}
-.onboarding-banner .toolbar-btn:hover { background: rgba(255, 255, 255, 0.08); }
-
-/* ── Upgrade nudge banner ─────────────────────────────────────────────── */
-.upgrade-nudge-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px 16px;
-  background: color-mix(in srgb, #8b5cf6 16%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, #8b5cf6 28%, transparent);
-  font-size: 12.5px;
-  color: #e9d5ff;
-}
-.upgrade-nudge-actions {
-  display: flex;
-  gap: 8px;
-  flex-shrink: 0;
-}
-.upgrade-nudge-actions .toolbar-btn--primary {
-  background: var(--color-brand);
-  color: #fff;
-}
+.upgrade-nudge-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
 /* ── Conversation Rail ─────────────────────────────────────────────────── */
 .conv-rail {
@@ -555,7 +517,7 @@
 }
 
 .conv-close:hover {
-  background: var(--status-failed);
+  background: var(--color-danger-fill);
   color: #fff;
 }
 
@@ -620,7 +582,7 @@
 }
 
 .conv-panel__close:hover {
-  background: var(--status-failed);
+  background: var(--color-danger-fill);
   color: #fff;
 }
 
@@ -634,6 +596,4 @@
   margin: 2px 0 0;
 }
 
-.limits-panel__title {
-  margin-top: 18px;
-}
+.limits-panel__title, .detail-section__title.limits-panel__title { margin-top: 24px; }

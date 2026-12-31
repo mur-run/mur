@@ -42,6 +42,7 @@ mur-mcp-proto
 mur-mcp-server
 mur-mobile-app
 mur-mobile-sdk
+mur-model-catalog
 mur-monitor
 mur-open-items
 mur-pty

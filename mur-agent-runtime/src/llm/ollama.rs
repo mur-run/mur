@@ -306,7 +306,8 @@ impl LlmClient for OllamaClient {
             // content and it is present. Keep it, marked.
             stop_reason = StopReason::Interrupted;
         }
-        if text.is_empty() {
+        // All thinking, cut off by `num_predict`: the caller handles `MaxTokens`.
+        if text.is_empty() && stop_reason != StopReason::MaxTokens {
             return Err(LlmError::InvalidResponse("empty streamed response".into()));
         }
         Ok(LlmResponse {
@@ -458,5 +459,29 @@ mod tests {
                 .starts_with("<project_instructions")
         );
         assert_eq!(out[2]["content"], "u1");
+    }
+
+    /// Same rule as the OpenAI client: all thinking, cut off, is `MaxTokens`.
+    #[tokio::test]
+    async fn a_reply_cut_off_while_thinking_is_not_an_empty_stream() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        let server = httpmock::MockServer::start_async().await;
+        let line = serde_json::json!({
+            "message": {"content": "", "thinking": "hm"},
+            "done": true,
+            "done_reason": "length",
+        });
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST);
+                then.status(200).body(format!("{line}\n"));
+            })
+            .await;
+        let client = super::OllamaClient::new(server.base_url(), "m".into());
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let resp = crate::llm::LlmClient::generate_stream(&client, Default::default(), tx)
+            .await
+            .unwrap();
+        assert_eq!(resp.stop_reason, crate::llm::StopReason::MaxTokens);
     }
 }
