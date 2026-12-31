@@ -120,7 +120,7 @@ fn stale_cleanup_removes_the_request_it_judged() {
 /// same run, with that request still on disk.
 #[tokio::test]
 async fn a_pause_issued_inside_a_guarded_resume_survives_and_pauses_the_run() {
-    let home = paused_home(None);
+    let home = paused_home(Some("held"));
     let h = home.path().to_path_buf();
     let from = resume_from(&admit(&h, "dev").unwrap(), None, false).unwrap();
     let hook_home = h.clone();
@@ -141,4 +141,10 @@ async fn a_pause_issued_inside_a_guarded_resume_survives_and_pauses_the_run() {
     assert_eq!(stop, LoopStop::Paused, "the loop honoured the newer pause");
     let rec = crate::run_status::store::load(&h, RUN).unwrap().unwrap();
     assert_eq!(rec.state, crate::run_status::State::Paused);
+    // Nothing ran in between, so there is still that iteration to go back to.
+    let cp = checkpoint::load(&h, "dev", RUN).unwrap().unwrap();
+    assert_eq!(
+        (cp.job_id.as_deref(), cp.procedure.len()),
+        (Some("held"), 1)
+    );
 }

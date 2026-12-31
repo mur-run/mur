@@ -101,6 +101,9 @@ async fn run_guarded_inner(
     // Kept for the checkpoint: `fleet.goal` is overwritten below, and a resume
     // must carry the run-scoped goal, never `fleet.yaml`'s.
     let mut goal_override_text = goal_override.clone();
+    // Stays set once that goal is done, so the jobs after it are planned from
+    // the same history as the ones before.
+    let own_goal = goal_override.is_some();
     let target_cwd_text = cwd
         .as_ref()
         .and_then(|c| c.path.as_ref())
@@ -295,6 +298,10 @@ async fn run_guarded_inner(
         }
     }
 
+    let drained = || {
+        println!("── fleet '{name}': job queue empty — nothing to do ──");
+        LoopStop::QueueDrained
+    };
     let stop = loop {
         // Commander governance (highest priority). Fail-closed: a channel read
         // error halts rather than running ungoverned.
@@ -313,7 +320,8 @@ async fn run_guarded_inner(
             break LoopStop::Stopped;
         }
         // A pause taken between iterations: nothing is in flight, so the
-        // iteration to re-enter is this one and no procedure is stored.
+        // iteration to re-enter is this one and no procedure is stored. A run
+        // resumed a moment ago still has its own to go back to: keep that.
         if super::super::control::is_paused(mur_home, name, &run_id) {
             let snap = pause::PauseSnapshot {
                 mur_home,
@@ -324,17 +332,36 @@ async fn run_guarded_inner(
                 active_elapsed: start.elapsed(),
                 stuck_elapsed: last_progress.elapsed(),
                 start_seq,
-                job_id: None,
+                job_id: resume.as_ref().and_then(|r| r.job_id.as_deref()),
                 goal_override: goal_override_text.as_deref(),
                 bounds: &bounds,
                 target_cwd: target_cwd_text.as_deref(),
-                procedure: &[],
+                procedure: resume
+                    .as_ref()
+                    .map(|r| r.procedure.as_slice())
+                    .unwrap_or_default(),
                 hitl,
             };
             match pause::record_pause(&svc, &snap) {
                 Ok(()) => break LoopStop::Paused,
                 Err(error) => refuse_pause(mur_home, name, &run_id, &error),
             }
+        }
+        // `done_when: queue-empty` — a drained queue IS the completion
+        // condition, once the run's own goal, which the queue does not hold,
+        // has run. Ahead of the guards: a finished run must not end as over
+        // budget or late because of an iteration it does not need. Ahead of
+        // every model call too, so a cron tick that wakes to an empty queue
+        // costs nothing. Stuck-detection cannot stand in for this: a member
+        // replying "what should I run?" counts as progress, so `stuck` resets
+        // and the loop runs to the iteration cap.
+        let holds_job = resume.as_ref().is_some_and(|r| r.job_id.is_some());
+        if queue_fed
+            && goal_override_text.is_none()
+            && !holds_job
+            && queue_is_empty(mur_home, name)?
+        {
+            break drained();
         }
         if let Some(stop) = check_guards(
             iteration,
@@ -387,8 +414,18 @@ async fn run_guarded_inner(
         // running; it neither claims again nor asks the router again (§5.4).
         let reentry = resume.take();
         let (iter_goal, mut active_job) = match reentry.as_ref() {
-            Some(r) => super::resume::reentered_goal(mur_home, name, &fleet.goal, r)?,
             None => iteration_goal(mur_home, name, &fleet.goal)?,
+            Some(r) => match super::resume::reentered_goal(mur_home, name, &fleet.goal, r)? {
+                Some(work) => work,
+                None => {
+                    // Its job was settled during the pause, so that iteration
+                    // is over. The next one needs an id of its own: under this
+                    // one the job's finished steps would pass for its own.
+                    super::resume::close_iteration(mur_home, name, &run_id, iteration);
+                    iteration += 1;
+                    continue;
+                }
+            },
         };
         let stored_plan = reentry.filter(|r| !r.procedure.is_empty()).map(|r| {
             mur_common::skill::manifest::Procedure {
@@ -397,16 +434,10 @@ async fn run_guarded_inner(
             }
         });
 
-        // `done_when: queue-empty` — a drained queue IS the completion
-        // condition, once the run's own goal, which the queue does not hold,
-        // has run. Checked here, ahead of `plan_via_router` and every other
-        // model call, so a cron tick that wakes to an empty queue costs nothing
-        // rather than costing a full iteration. Stuck-detection cannot stand in
-        // for this: a member replying "what should I run?" counts as progress,
-        // so `stuck` resets and the loop runs to the iteration cap.
+        // A cancel can take the last queued job after the look at the queue
+        // above and before the claim.
         if queue_fed && active_job.is_none() && goal_override_text.is_none() {
-            println!("── fleet '{name}': job queue empty — nothing to do ──");
-            break LoopStop::QueueDrained;
+            break drained();
         }
         // What members are sent: the goal plus the routing note when the run
         // has a target. Synthesis below keeps the bare goal — it writes no files.
@@ -439,7 +470,7 @@ async fn run_guarded_inner(
                     mur_home,
                     &planning_fleet,
                     &dispatch_goal,
-                    run_events(&pre_events, start_seq, goal_override_text.is_some()),
+                    run_events(&pre_events, start_seq, own_goal),
                     Some(start.deadline_at(bounds.deadline)),
                     &meter,
                     active_job.as_ref().map(|j| j.id.as_str()),
@@ -733,13 +764,7 @@ async fn run_guarded_inner(
             &mut last_progress,
         )?;
 
-        let converged = goal_reached(
-            mur_home,
-            &fleet,
-            &events,
-            start_seq,
-            goal_override_text.is_some(),
-        );
+        let converged = goal_reached(mur_home, &fleet, &events, start_seq, own_goal);
         // #2036: a stop requested while this iteration ran wins over
         // convergence — otherwise a stop during the final iteration is lost
         // and the run is recorded `done`. Checked after the router ask too,

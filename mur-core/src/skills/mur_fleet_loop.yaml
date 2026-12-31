@@ -26,7 +26,8 @@ content:
 
     The loop converges only when a member emits the marker alone on its
     own line during that run. `--done-when queue-empty` converges as soon
-    as an iteration finds the job queue drained, with no LLM call. If
+    as an iteration finds the job queue drained, with no LLM call. A run's
+    own `--goal` is done once, after the queued jobs, before it ends. If
     `--done-when` is unset, the router judges DONE vs CONTINUE each
     iteration, fail-safe defaulting to continue.
 

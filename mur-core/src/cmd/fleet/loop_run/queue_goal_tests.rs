@@ -6,15 +6,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::budget_stop_tests::{CHANNEL, MEMBER, home, serve, sockets_enabled};
+use super::budget_stop_tests::{CHANNEL, MEMBER, home, serve, sockets_enabled, turn_cost};
 use super::*;
 use crate::cmd::fleet::{control, jobs};
+use crate::executor::dag::STOP_POLL_INTERVAL;
 
 const RUN: &str = "goal-run";
 const GOAL: &str = "this run's own goal";
 
-fn queue_fed_home() -> tempfile::TempDir {
-    let dir = home("sub", "sub");
+fn queue_fed_home(model: &str) -> tempfile::TempDir {
+    let dir = home(model, model);
     let fleet: Fleet = serde_yaml::from_str(&format!(
         "name: dev\nchannel_id: {CHANNEL}\nmembers: [{MEMBER}]\ngoal: standing goal\n\
          loop:\n  done_when: queue-empty\n"
@@ -47,7 +48,7 @@ async fn the_runs_own_goal_is_done_once_after_the_queued_job() {
     }
     let mut envg = mur_common::test_env::EnvGuard::hold();
     envg.unset_var("MUR_FLEET_COST_PER_1K");
-    let dir = queue_fed_home();
+    let dir = queue_fed_home("sub");
     let home = dir.path();
     jobs::enqueue_job(home, "dev", "the job", "cli").unwrap();
     let member = serve(home, MEMBER, "done", None, || {});
@@ -66,8 +67,46 @@ async fn the_runs_own_goal_is_done_once_after_the_queued_job() {
     assert!(last.contains(GOAL), "then the goal, not: {last}");
 }
 
-/// The goal's turn queues a job, so the run is two turns: the goal, then that
-/// job. Wherever the pause lands, the resumed run does each of them once.
+/// The next iteration never starts, so its estimated cost must not turn a run
+/// that did its work into a failed one.
+#[tokio::test]
+async fn a_goal_that_spends_most_of_the_cap_still_ends_as_done() {
+    if !sockets_enabled("a_goal_that_spends_most_of_the_cap") {
+        return;
+    }
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.unset_var("MUR_FLEET_COST_PER_1K");
+    let dir = queue_fed_home("api");
+    let home = dir.path();
+    let _member = serve(home, MEMBER, "done", None, || {});
+
+    let (goal, run) = (Some(GOAL.into()), Some(RUN.into()));
+    let cap = Some(turn_cost() * 1.5);
+    let (stop, iterations, _) = run_guarded(home, "dev", None, None, cap, run, goal, None)
+        .await
+        .unwrap();
+    assert_eq!((stop, iterations), (LoopStop::QueueDrained, 1));
+    let rec = crate::run_status::store::load(home, RUN).unwrap().unwrap();
+    assert_eq!(rec.state, crate::run_status::State::Done);
+}
+
+fn request_pause(home: &Path, now: bool) {
+    let mode = if now { control::PAUSE_NOW_MODE } else { "" };
+    let request = format!("run_id: {RUN}\nmode: {mode}\nrequested_at: t\n");
+    std::fs::write(control::paused_path(home, "dev"), request).unwrap();
+}
+
+async fn resume_run(home: &Path, cp: &checkpoint::Checkpoint) -> (LoopStop, u32) {
+    let from = resume::resume_from(cp, None, true).unwrap();
+    let (stop, iterations, _) =
+        run_guarded_from(home, "dev", cp.goal_override.clone(), None, Some(from))
+            .await
+            .unwrap();
+    (stop, iterations)
+}
+
+/// Two turns: a queued job then the goal, or the goal then a job its turn
+/// queues. Wherever the pause lands, the resumed run does each of them once.
 #[tokio::test]
 async fn a_resume_neither_drops_nor_repeats_the_goal() {
     if !sockets_enabled("a_resume_neither_drops_nor_repeats_the_goal") {
@@ -76,31 +115,75 @@ async fn a_resume_neither_drops_nor_repeats_the_goal() {
     let mut envg = mur_common::test_env::EnvGuard::hold();
     envg.unset_var("MUR_FLEET_COST_PER_1K");
     envg.unset_var("MUR_CHANNEL_REQUIRE_SIG");
-    for paused_turn in [0, 1] {
-        let dir = queue_fed_home();
+    // Is the job queued first? Which turn is paused, and is it cancelled? Is
+    // the goal still to do then? How many turns does the member get in all?
+    for (job_first, paused_turn, now, goal_left, turns) in [
+        (true, 0, false, true, 2),
+        (false, 0, false, true, 2),
+        (false, 0, true, true, 3),
+        (false, 1, false, false, 2),
+    ] {
+        let case = format!("job_first={job_first} paused_turn={paused_turn} now={now}");
+        let dir = queue_fed_home("sub");
         let home = dir.path().to_path_buf();
+        if job_first {
+            jobs::enqueue_job(&home, "dev", "the job", "cli").unwrap();
+        }
         let (at, turn) = (home.clone(), Arc::new(AtomicUsize::new(0)));
         let member = serve(&home, MEMBER, "done", None, move || {
             let n = turn.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
+            if n == 0 && !job_first {
                 jobs::enqueue_job(&at, "dev", "a later job", "cli").unwrap();
             }
             if n == paused_turn {
-                let request = format!("run_id: {RUN}\nrequested_at: t\n");
-                std::fs::write(control::paused_path(&at, "dev"), request).unwrap();
+                request_pause(&at, now);
+                if now {
+                    // Still out when the loop next looks, so it is cancelled.
+                    std::thread::sleep(STOP_POLL_INTERVAL * 2);
+                }
             }
         });
 
-        let (stop, _) = run_with_goal(&home).await;
-        assert_eq!(stop, LoopStop::Paused);
-
+        assert_eq!(run_with_goal(&home).await.0, LoopStop::Paused, "{case}");
         let cp = resume::admit(&home, "dev").expect("resumable");
-        let from = resume::resume_from(&cp, None, true).unwrap();
-        let (stop, iterations, _) =
-            run_guarded_from(&home, "dev", cp.goal_override.clone(), None, Some(from))
-                .await
-                .unwrap();
-        assert_eq!((stop, iterations), (LoopStop::QueueDrained, 2));
-        assert_eq!(member.load(Ordering::SeqCst), 2, "one turn each");
+        assert_eq!(cp.goal_override.is_some(), goal_left, "{case}");
+
+        let end = resume_run(&home, &cp).await;
+        assert_eq!(end, (LoopStop::QueueDrained, 2), "{case}");
+        assert_eq!(member.load(Ordering::SeqCst), turns, "{case}");
     }
+}
+
+/// The checkpoint's plan belongs to the job it names. Once that job is settled
+/// some other way, running the plan would count as doing the goal.
+#[tokio::test]
+async fn a_job_settled_during_the_pause_does_not_stand_in_for_the_goal() {
+    if !sockets_enabled("a_job_settled_during_the_pause") {
+        return;
+    }
+    let mut envg = mur_common::test_env::EnvGuard::hold();
+    envg.unset_var("MUR_FLEET_COST_PER_1K");
+    envg.unset_var("MUR_CHANNEL_REQUIRE_SIG");
+    let dir = queue_fed_home("sub");
+    let home = dir.path().to_path_buf();
+    jobs::enqueue_job(&home, "dev", "the job", "cli").unwrap();
+    let (at, turn) = (home.clone(), AtomicUsize::new(0));
+    let member = serve(&home, MEMBER, "done", None, move || {
+        if turn.fetch_add(1, Ordering::SeqCst) == 0 {
+            request_pause(&at, false);
+        }
+    });
+    assert_eq!(run_with_goal(&home).await.0, LoopStop::Paused);
+    let cp = resume::admit(&home, "dev").expect("resumable");
+    let mut job = jobs::list_jobs_raw(&home, "dev").unwrap().remove(0);
+    job.status = JobStatus::Canceled;
+    jobs::save_job(&home, "dev", &job).unwrap();
+
+    assert_eq!(resume_run(&home, &cp).await, (LoopStop::QueueDrained, 2));
+    assert_eq!(member.load(Ordering::SeqCst), 2, "the job, then the goal");
+    let (progress, _) = crate::cmd::fleet::progress::load(&home, "dev").unwrap();
+    let last = &progress.steps[0].desc;
+    assert!(last.contains(GOAL), "the goal was sent, not: {last}");
+    let paused = crate::run_status::store::load(&home, "goal-run-0").unwrap();
+    assert_eq!(paused.unwrap().state, crate::run_status::State::Stopped);
 }

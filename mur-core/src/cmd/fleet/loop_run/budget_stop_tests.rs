@@ -28,7 +28,7 @@ const MODELS: &str = "schema_version: 1\nmodels:\n  \
     api:\n    provider: openai\n    model: gpt-x\n    billing: usage_billed\n    \
     input_cost_per_1k: 0.001\n    output_cost_per_1k: 0.002\n";
 
-fn turn_cost() -> f64 {
+pub(super) fn turn_cost() -> f64 {
     (TURN_TOKENS as f64 / 1000.0) * (API_IN + API_OUT)
 }
 
