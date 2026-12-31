@@ -1,7 +1,6 @@
 use super::*;
 use crate::run_status::StepAttempt;
 use mur_common::hitl::asked::{Asked, STEP_COMMAND_TOOL, STEP_INTENT_TOOL};
-#[cfg(feature = "cli")]
 use mur_common::hitl::shown::inline;
 
 // ── Step execution ──────────────────────────────────────────────────────────
