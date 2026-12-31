@@ -472,6 +472,8 @@ pub async fn build_provider_runner(
             }
         }
     }
+    // In no particular order, and a different one in each process: the runner
+    // sorts them by name when it takes them (`TaskRunner::set_tools`).
     let tools: Vec<Arc<dyn crate::tools::ToolExecutor>> = tool_map.into_values().collect();
     // Hot reload re-lists an edited MCP server at turn start; nothing to
     // refresh on an agent with none.
