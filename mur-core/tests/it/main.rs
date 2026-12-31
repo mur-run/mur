@@ -92,6 +92,7 @@ mod intent_canonicaliser_e2e;
 mod intent_inject_lookup;
 mod lance_export;
 mod model_cli;
+mod murmur_first_run;
 mod obsidian_e2e;
 mod ollama_live_smoke;
 mod profile_legacy_load;

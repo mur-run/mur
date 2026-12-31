@@ -291,7 +291,7 @@ impl TaskRunner {
             task_id,
             model = %resp.model,
             kept_chars = resp.text.len(),
-            "llm stream stopped sending; partial reply kept (visible marker appended)"
+            "llm stream ended early; partial reply kept (visible marker appended)"
         );
         resp.text
             .push_str(crate::llm::STREAM_IDLE_TRUNCATION_MARKER);

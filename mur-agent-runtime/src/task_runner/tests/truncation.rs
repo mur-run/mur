@@ -248,6 +248,51 @@ async fn agentic_path_marks_a_stream_interruption() {
     );
 }
 
+/// A stream can be cut after a tool call's arguments were already complete,
+/// so the cut reply still carries that call. It is the model's finished call:
+/// it runs, the loop goes on, and the model is called again (spec
+/// 2026-09-13 D6). This is why a cut reply must not be `EndTurn`: the loop
+/// ends an `EndTurn` turn without running its calls. (A call whose arguments
+/// were still arriving never reaches the runner; see
+/// `llm::stream_closed_tests`.)
+#[tokio::test]
+async fn a_complete_tool_call_in_a_cut_reply_still_runs_and_the_turn_goes_on() {
+    use crate::llm::stub::SequenceLlm;
+    let calls = Arc::new(AtomicU64::new(0));
+    let mut cut = interrupted_text_response("running it");
+    cut.tool_calls = tool_call_response("c-1", "echo hi").tool_calls;
+    let runner = Arc::new(
+        TaskRunner::with_llm(Arc::new(SequenceLlm::new(vec![
+            cut,
+            end_turn_response("done"),
+        ])))
+        .with_tools(vec![Arc::new(CountingBashTool {
+            calls: calls.clone(),
+            ..Default::default()
+        })])
+        .with_tools_policy(vec![mur_common::agent::ToolRule {
+            pattern: "*".into(),
+            policy: mur_common::agent::ToolPolicy::Allow,
+            risk: None,
+            bypass_builtin_tier_floor: Default::default(),
+        }])
+        .with_pending_approvals(empty_pending_approvals())
+        .with_notifier(tokio::sync::mpsc::channel(16).0)
+        .with_hitl_timeout_secs(1)
+        .with_iteration_ceiling(5),
+    );
+    let outcome = runner.run_sync(loop_spec("interrupted-with-call")).await;
+    let TaskOutcome::Completed(task) = outcome else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "the finished call runs");
+    let reply_text = task.messages.last().map(text_of).unwrap_or_default();
+    assert!(
+        reply_text.contains("done"),
+        "the loop went on to the next model call: {reply_text}"
+    );
+}
+
 /// The SECOND site, `run_llm` (companion / plain generate). Both sites are
 /// asserted because this repo has already shipped a bug where one of a pair
 /// of identical response-handling sites was updated and the other was not.

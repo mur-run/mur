@@ -243,15 +243,22 @@ impl Default for SnapshotConfig {
 #[serde(default)]
 pub struct MemoryConfig {
     pub capture: CaptureMode,
-    /// How many memories may enter the system prompt per turn. Deliberately
-    /// NOT `skills.max_skills_in_prompt`: sharing that budget means saving a
-    /// memory silently evicts a skill, and five is a plausible number of
-    /// standing preferences for one user to have.
+    /// How many memories may be in the system prompt in full; `0` keeps them
+    /// all out. Deliberately NOT `skills.max_skills_in_prompt`: sharing that
+    /// budget means saving a memory silently evicts a skill, and five is a
+    /// plausible number of standing preferences for one user to have.
     #[serde(default = "default_memory_in_prompt")]
     pub max_in_prompt: usize,
-    /// Character ceiling for the whole memory block, spent before skills.
+    /// Room for memories, in characters; `0` keeps them all out. Permanent
+    /// instructions are not charged to it: they have a budget of their own.
     #[serde(default = "default_memory_chars")]
     pub max_chars: usize,
+    /// Room on top of `max_chars` for a set that does not fit it in full. Each
+    /// memory is then listed by its one-line summary, and full texts take what
+    /// is left. A key of its own because a saved config.yaml spells out every
+    /// default, so a larger `max_chars` would only reach new installs.
+    #[serde(default = "default_memory_summary_chars")]
+    pub summary_chars: usize,
 }
 
 fn default_memory_in_prompt() -> usize {
@@ -262,12 +269,17 @@ fn default_memory_chars() -> usize {
     1500
 }
 
+fn default_memory_summary_chars() -> usize {
+    1500
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             capture: CaptureMode::AutoAnnounce,
             max_in_prompt: default_memory_in_prompt(),
             max_chars: default_memory_chars(),
+            summary_chars: default_memory_summary_chars(),
         }
     }
 }

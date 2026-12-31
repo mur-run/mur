@@ -3,8 +3,9 @@
 //! never into the conversation in front.
 
 use super::super::app::{App, SlashCmd};
+use super::super::notify::take_sent;
 use super::super::slash_cmds::handle_slash;
-use super::super::stream::StreamMsg;
+use super::super::stream::{HitlRequest, StreamMsg};
 use super::super::stream_handler::handle_stream;
 use super::*;
 use serde_json::json;
@@ -26,6 +27,14 @@ fn done(task_id: &str, reply: &str) -> StreamMsg {
             "state": "completed",
             "messages": [{"role": "agent", "parts": [{"kind": "text", "text": reply}]}],
         })),
+    }
+}
+
+fn conversation(id: &str) -> ChannelMeta {
+    ChannelMeta {
+        id: id.into(),
+        ordinal: 1,
+        handle: id.into(),
     }
 }
 
@@ -285,7 +294,7 @@ fn status_note_counts_background_turns() {
     assert_eq!(status_note(&app), None);
     app.bg_turns.insert(BgTurn {
         task_id: "t".into(),
-        channel_id: "c".into(),
+        channel: conversation("c"),
         started: Instant::now(),
         owner: Owner::Runtime,
         ended: None,
@@ -299,7 +308,7 @@ fn seed(app: &mut App, n: usize) {
     for i in 0..n {
         app.bg_turns.insert(BgTurn {
             task_id: format!("seed-{i}"),
-            channel_id: format!("c-{i}"),
+            channel: conversation(&format!("c-{i}")),
             started: Instant::now(),
             owner: Owner::Runtime,
             ended: None,
@@ -647,5 +656,37 @@ async fn a_reply_landing_mid_switch_stays_unread() {
     assert!(
         !app.messages.iter().any(|m| m.text.contains("late reply")),
         "the late reply was not on screen"
+    );
+}
+
+/// Another conversation is in front by then: its number would send the user
+/// to the wrong place.
+#[tokio::test]
+async fn background_notifications_name_the_conversation_they_are_about() {
+    let (tx, _rx) = mpsc::channel(16);
+    let (mut app, task, _) = running_turn();
+    let number = app.channel.as_ref().unwrap().ordinal;
+    assert!(number > 0);
+    handle_slash(&mut app, SlashCmd::Bg, &tx).await;
+    app.focused = false;
+    let req = HitlRequest::from_params(json!({
+        "hitl_id": "h-1", "tool_name": "bash",
+        "tool_input": {"command": "sudo make install"}, "timeout_ms": 60_000,
+    }))
+    .remove(0);
+    let task_id = task.clone();
+    handle_stream(&mut app, StreamMsg::Hitl { task_id, req }, &tx);
+    handle_stream(&mut app, done(&task, "ok"), &tx);
+    on_bg_result(&mut app, &task, Ok(true));
+    let title = format!("a#{number}");
+    assert_eq!(
+        take_sent(),
+        [
+            (
+                title.clone(),
+                "Approval needed: bash [privileged: sudo]: sudo make install".to_string()
+            ),
+            (title, "Background turn finished".to_string()),
+        ]
     );
 }

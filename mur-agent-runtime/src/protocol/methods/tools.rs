@@ -370,6 +370,56 @@ mod tests {
         }
     }
 
+    /// A tool known only by its name.
+    struct NamedTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl crate::tools::ToolExecutor for NamedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn def(&self) -> crate::llm::ToolDef {
+            crate::llm::ToolDef {
+                name: self.0.into(),
+                description: "a tool for tests".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        async fn execute(
+            &self,
+            _input: Value,
+        ) -> Result<crate::tools::ToolOutput, crate::tools::ToolError> {
+            Ok("ran".to_string().into())
+        }
+    }
+
+    /// The shim forwards this list to the spawned CLI as it is, so its order
+    /// must not follow the order the tools were registered in: at boot that
+    /// comes out of a `HashMap` and differs in every process.
+    #[tokio::test]
+    async fn tools_list_is_in_name_order_whatever_order_the_tools_were_registered_in() {
+        let registered = ["read_file", "bash", "mcp__b__go", "mcp__a__go"];
+        let runner = Arc::new(
+            TaskRunner::new_stub_echo().with_tools(
+                registered
+                    .iter()
+                    .map(|n| Arc::new(NamedTool(n)) as Arc<dyn crate::tools::ToolExecutor>)
+                    .collect(),
+            ),
+        );
+        let out = ToolsListHandler::new(runner)
+            .handle(None, &ctx())
+            .await
+            .expect("handler");
+        let listed: Vec<&str> = out["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(listed, ["bash", "mcp__a__go", "mcp__b__go", "read_file"]);
+    }
+
     #[tokio::test]
     async fn tools_call_requires_a_task_id() {
         // Not pedantry: task_id is what gives a spawned bash job an owner and
