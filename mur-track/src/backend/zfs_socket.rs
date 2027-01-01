@@ -96,17 +96,6 @@ impl ParallelBackend for ZfsSocketBackend {
         }
     }
 
-    fn promote(&self, track: &Path, target: &Path) -> Result<()> {
-        match self.call(ZfsRequest::Promote {
-            track: track.into(),
-            target: target.into(),
-        })? {
-            ZfsResponse::Ok => Ok(()),
-            ZfsResponse::Error { message } => bail!("{message}"),
-            other => bail!("unexpected response: {other:?}"),
-        }
-    }
-
     fn destroy(&self, track: &Path) -> Result<()> {
         match self.call(ZfsRequest::Destroy {
             track: track.into(),
