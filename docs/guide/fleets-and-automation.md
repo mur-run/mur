@@ -603,6 +603,9 @@ known, when the next check is, and the single next step.
 
 `unknown` — the API rate-limited us, the run is not found yet, the process is
 gone without an exit record — is reported as exactly that, never as `failed`.
+A private GitHub repository answers "not found" to anyone without a credential,
+so a monitor on one needs `source.credential_ref` (for example `env:NAME`);
+when the first check gets no answer, `mur monitor add` prints the reason.
 Deadlines (stalled 20m · soft 3h · hard 8h) count from when the work really
 started. Full surface notes: `docs/architecture/runtime-overview.md` (the `mur monitor` section).
 

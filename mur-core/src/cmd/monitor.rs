@@ -218,6 +218,12 @@ fn add(
             c.next_check_at.to_rfc3339(),
             probe.outcome.as_str()
         )?;
+        // Not a refusal: work that was only just started can be invisible for
+        // a moment. But `probe: unknown` alone hides a cause the user may be
+        // able to fix now, such as a private repository with no credential.
+        if let Some(err) = &probe.adapter_error {
+            writeln!(out, "warning: the first check got no answer: {err}")?;
+        }
     }
     Ok(())
 }
