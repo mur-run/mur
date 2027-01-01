@@ -20,14 +20,20 @@ content:
     calendar date. There is no `--yes` flag for loops. Guards are enforced
     outside the agents themselves: the deadline (default 1h),
     stuck-detection (default 10 minutes without member activity), and the
-    budget. Nothing caps the number of iterations: `--max-iterations` has
-    been ignored since 2.79.
+    budget. There is no iteration limit to set: `--max-iterations` has been
+    ignored since 2.79, and only a fixed safety ceiling of 10,000 remains.
+
+    Queued jobs run before `--goal`: check `mur fleet jobs <name>` first.
+    An iteration that fails, or that waits for an approval, ends the run and
+    is not retried.
 
     ## Convergence
 
-    - Unset (`--done-when ""`): the router judges DONE vs CONTINUE after
-      each iteration, and the loop continues if it cannot answer. Use this
-      for "keep going until the goal is met".
+    - Unset (`mur fleet set-loop <name> --done-when ""`): the router judges
+      DONE vs CONTINUE after each iteration, and the loop continues if it
+      cannot answer. Use this for "keep going until the goal is met". A
+      scheduled fleet refuses it unless `--trigger manual` is in the same
+      call, which also removes the schedule.
     - `--done-when "marker:DONE"`: means "the final report is written", not
       "the goal is met". The router writes a report after each successful
       iteration and the loop adds the marker if it is missing, so no agent
@@ -54,7 +60,11 @@ content:
 
     ## Unattended autorun
 
-    - `mur fleet set-loop <name> --trigger interval:30m|"cron:0 9 * * 1-5" --done-when "marker:DONE" --budget-usd 3`
+    - `mur fleet limits <name> --cost-usd 3`
+    - `mur fleet set-loop <name> --trigger interval:30m|"cron:0 9 * * 1-5" --done-when "marker:DONE"`
+
+    Set the budget with `mur fleet limits`: `set-loop --budget-usd` is
+    ignored once the fleet has saved limits.
 
     Autorun requires all of these: `MUR_FLEET_AUTORUN=1` (or config
     `fleet.autorun: true`), limits that resolve (the built-in deadline is

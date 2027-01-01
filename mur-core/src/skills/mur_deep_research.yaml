@@ -27,8 +27,10 @@ content:
     the result lands in the fleet channel, not in the tool reply. A refusal
     is a deny-by-default config fact (`fleet_run.agents` and
     `fleet_run.fleets` in `~/.mur/config.yaml`), not something to bypass.
-    The run remains bounded by its fleet deadline, iteration/stuck limits,
-    optional cost cap, and `mur fleet stop deep-research`.
+    The run remains bounded by its fleet deadline, stuck limit, optional
+    cost cap, and `mur fleet stop deep-research`. A report that cites a
+    source it never lists does not complete the run; after two such reports
+    (the default) the run ends as failed and keeps the last one.
 
     ## Human CLI path
 
