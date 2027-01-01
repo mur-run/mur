@@ -29,11 +29,22 @@ fn a_first_line_of_done_alone_converges() {
         "\"DONE\"",
         "'DONE'",
         "\n\nDONE \r\n",
+        "“DONE”",
+        "‘DONE’",
+        "「DONE」",
+        "『DONE』。",
+        "**「DONE」**",
+        "DONE ✅",
+        "**DONE.** ✅",
+        // Thinking aloud above the verdict is not part of the reply.
+        "<think>\n\n</think>\n\nDONE",
+        "<think>Not sure, maybe continue. No, it passed.</think>\nDONE",
         // Lines below the verdict explain it.
-        "DONE\n\nEvery step passed. The docs were not part of the goal.",
+        "DONE\n\nEvery step passed.",
         "DONE\n\nNo input ever arrived. Continuing would only repeat this.",
         // Words that only contain CONTINUE.
         "DONE\n\nThe migration continued without the discontinued service.",
+        "DONE\n\nNothing is left. Another note was written.",
     ] {
         assert!(is_converged(reply), "{reply:?}");
     }
@@ -77,6 +88,26 @@ fn any_other_reply_keeps_the_loop_going() {
         "DONE\nCONTINUE",
         "DONE\n\nPlease continue with step 2.",
         "DONE\n\n請CONTINUE。",
+        // The lines below take the verdict back.
+        "DONE\n\nStep 2 is not finished.",
+        "DONE\n\nThe migration is incomplete.",
+        "DONE ✅\n\nNOT all tests pass.",
+        // Not taken back, but a word list cannot tell.
+        "DONE\n\nEvery step passed. The docs were not part of the goal.",
+        // Only a check mark at the end, and only quotes that close.
+        "DONE ✅ step 1",
+        "DONE* ✅",
+        "DONE ✅✅",
+        "「DONE",
+        "」DONE「",
+        "「DONE』",
+        "「DONE「",
+        "“DONE\"",
+        "*「DONE*」",
+        // No verdict outside the thinking.
+        "<think>\nDONE",
+        "<think>DONE</think>",
+        "<think>DONE</think>\nCONTINUE",
         // A model can write the settlement card's title too.
         "DONE\n─ settlement ─\nCONTINUE",
         "DONE─ settlement ─CONTINUE",

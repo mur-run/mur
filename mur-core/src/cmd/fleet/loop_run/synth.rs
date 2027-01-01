@@ -141,22 +141,32 @@ fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
     }
 }
 
-/// What one ask gave: the router's reply, `None` when its turn failed, and what
-/// the turn used.
-type Asked = (Option<String>, TokenUsage);
+/// How one router turn answered.
+#[derive(Debug)]
+pub(super) enum Reply {
+    /// The model ended the turn itself.
+    Whole(String),
+    /// The turn was cut short (a lost connection, the output limit, a
+    /// deadline): worth keeping, but neither a report nor a verdict.
+    Cut(String),
+    /// The turn failed or was cancelled. What it streamed before that answers
+    /// nothing.
+    Failed,
+}
 
 /// Ask for the report through `ask` and decide whether it may end the run.
 /// Returns the text to record, what the turns used, and what is unsourced.
 ///
 /// The marker is what ends the loop, so a reply that is not a report must not
-/// carry it: one too thin to be an answer, or a research report whose numbered
-/// citations point nowhere. The latter is sent back once, when `may_repair`
-/// still allows a paid turn; after that the run goes on to another iteration.
+/// carry it: one that was cut short, one too thin to be an answer, or a
+/// research report whose numbered citations point nowhere. The last is sent
+/// back once, when `may_repair` still allows a paid turn; after that the run
+/// goes on to another iteration.
 ///
 /// `bill` gets each turn's usage as soon as it returns, so a first turn that
 /// reaches the cost cap is seen by `may_repair`.
 pub(super) fn compose_report(
-    ask: &mut dyn FnMut(&str) -> Result<Asked>,
+    ask: &mut dyn FnMut(&str) -> Result<(Reply, TokenUsage)>,
     goal: &str,
     marker: &str,
     evidence: &str,
@@ -169,10 +179,23 @@ pub(super) fn compose_report(
         bill(&turn.1);
         anyhow::Ok(turn)
     };
-    let (raw, mut usage) = ask(&build_synthesis_prompt(goal, marker, evidence))?;
-    let Some(mut raw) = raw else {
-        let missing = Vec::new();
-        return Ok((String::new(), Synthesis { usage, missing }));
+    let (reply, mut usage) = ask(&build_synthesis_prompt(goal, marker, evidence))?;
+    let mut raw = match reply {
+        Reply::Whole(text) => text,
+        // Its length proves nothing: the runtime's notice and settlement card
+        // under a cut-off reply are longer than the shortest report.
+        Reply::Cut(text) => {
+            tracing::warn!("fleet loop: the synthesis was cut short; not converging");
+            let missing = Vec::new();
+            return Ok((
+                strip_marker_lines(&text, marker),
+                Synthesis { usage, missing },
+            ));
+        }
+        Reply::Failed => {
+            let missing = Vec::new();
+            return Ok((String::new(), Synthesis { usage, missing }));
+        }
     };
     if !is_substantive(&raw, marker, min_chars) {
         tracing::warn!(
@@ -194,7 +217,10 @@ pub(super) fn compose_report(
         )) {
             Ok((repaired, repair_usage)) => {
                 usage = add_usage(usage, repair_usage);
-                if let Some(repaired) = repaired.filter(|r| is_substantive(r, marker, min_chars)) {
+                // A repair that was cut short or failed changes nothing.
+                if let Reply::Whole(repaired) = repaired
+                    && is_substantive(&repaired, marker, min_chars)
+                {
                     // A repair that lost sources is worse than the first report.
                     let still_missing = unsourced_citations(&repaired, marker);
                     if still_missing.len() < missing.len() {
@@ -220,14 +246,8 @@ pub(super) fn compose_report(
     Ok((reply, Synthesis { usage, missing }))
 }
 
-/// One router turn: the finished task and its reply text. The reply is `None`
-/// when the turn failed or was cancelled: what it streamed before that answers
-/// nothing. The task still carries what the turn used.
-fn ask_router(
-    mur_home: &Path,
-    fleet: &Fleet,
-    prompt: &str,
-) -> Result<(serde_json::Value, Option<String>)> {
+/// One router turn: how it answered and what it used.
+fn ask_router(mur_home: &Path, fleet: &Fleet, prompt: &str) -> Result<(Reply, TokenUsage)> {
     let mut streamed = String::new();
     let task = crate::a2a_dial::dial_message_streaming(
         mur_home,
@@ -241,9 +261,10 @@ fn ask_router(
         |_hitl| {},
         |_step| {},
     )?;
+    let usage = crate::executor::dag::extract_usage(&task);
     if let Err(cause) = crate::cmd::agent::cli::stream::task_outcome(&task) {
         tracing::warn!(fleet = %fleet.name, %cause, "fleet loop: the router's turn failed");
-        return Ok((task, None));
+        return Ok((Reply::Failed, usage));
     }
     let final_reply = extract_task_reply(&task);
     let text = if final_reply.trim().is_empty() {
@@ -251,14 +272,19 @@ fn ask_router(
     } else {
         final_reply
     };
-    Ok((task, Some(text)))
+    let reply = if is_whole(&task) {
+        Reply::Whole(text)
+    } else {
+        Reply::Cut(text)
+    };
+    Ok((reply, usage))
 }
 
-/// Did the model end this turn itself? A reply that was cut short (a lost
-/// connection, the output limit, a deadline) may lack the line that takes its
-/// DONE back. The runtime says why a turn stopped in the ledger it attaches to
-/// the reply; a reason this build cannot read counts as cut short. A reply
-/// without a ledger is whole unless the usage says it was truncated.
+/// Did the model end this turn itself? A reply that was cut short may lack the
+/// line that takes its DONE back, or most of its report. The runtime says why
+/// a turn stopped in the ledger it attaches to the reply; a reason this build
+/// cannot read counts as cut short. A reply without a ledger is whole unless
+/// the usage says it was truncated.
 fn is_whole(task: &serde_json::Value) -> bool {
     let ledger = last_reply(task)
         .and_then(|reply| reply["parts"].as_array())
@@ -287,10 +313,7 @@ pub(super) fn synthesize_via_router(
     // Each turn is paid for once it returns: a synthesis that cannot be
     // written is a lost line, not a free turn (#2520).
     let (reply, synthesis) = compose_report(
-        &mut |prompt| {
-            let (task, reply) = ask_router(mur_home, fleet, prompt)?;
-            Ok((reply, crate::executor::dag::extract_usage(&task)))
-        },
+        &mut |prompt| ask_router(mur_home, fleet, prompt),
         goal,
         marker,
         evidence,
@@ -339,7 +362,7 @@ pub(super) fn record_synthesis(
 /// the model finished counts, never its thinking: a router thinking aloud
 /// ("maybe continue") has not answered yet. A settlement card under the reply
 /// is judged with it, because nothing in the text proves who wrote one; a card
-/// that says "continue" costs one more iteration.
+/// that says "continue" or "not" costs one more iteration.
 pub(super) fn ask_router_done(
     mur_home: &Path,
     fleet: &Fleet,
@@ -371,8 +394,8 @@ pub(super) fn ask_router_done(
             &recent
         },
     );
-    let (task, reply) = ask_router(mur_home, fleet, &prompt)?;
-    Ok(is_whole(&task) && reply.is_some_and(|reply| is_converged(&reply)))
+    let (reply, _) = ask_router(mur_home, fleet, &prompt)?;
+    Ok(matches!(reply, Reply::Whole(text) if is_converged(&text)))
 }
 
 #[cfg(test)]

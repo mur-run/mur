@@ -213,17 +213,36 @@ pub fn check_guards(
 
 /// Does the router's reply signal completion? The router is asked for one
 /// word, so the run ends only on a first line that is DONE and nothing else
-/// (markup that opens and closes around it and one closing mark aside), and
-/// only when the word CONTINUE appears nowhere in the reply. Lines below the
-/// verdict may explain it. This fails SAFE: any other reply returns false
-/// ("keep going"), even a yes with its reason on the same line ("DONE: all
-/// tests passed"), which cannot be told apart from "DONE: step 1". The
-/// cap/deadline/stuck guards still bound the loop. Stopping early on a false
-/// positive is worse than one extra iteration.
+/// (markup or quotes that open and close around it, one closing mark and one
+/// check mark aside), and only when none of CONTINUE, NOT and INCOMPLETE
+/// appears in the reply. Lines below the verdict may explain it. A closed
+/// `<think>` block above it is the model thinking aloud, not the reply. This
+/// fails SAFE: any other reply returns false ("keep going"), even a yes with
+/// its reason on the same line ("DONE: all tests passed"), which cannot be
+/// told apart from "DONE: step 1". The cap/deadline/stuck guards still bound
+/// the loop. Stopping early on a false positive is worse than one extra
+/// iteration.
 pub fn is_converged(reply: &str) -> bool {
-    const MARKUP: [char; 5] = ['*', '_', '`', '"', '\''];
+    const AROUND: [(char, char); 9] = [
+        ('*', '*'),
+        ('_', '_'),
+        ('`', '`'),
+        ('"', '"'),
+        ('\'', '\''),
+        ('“', '”'),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
     const CLOSING: [char; 4] = ['.', '!', '。', '！'];
-    let first = reply.trim().lines().next().unwrap_or_default().trim_end();
+    const TAKES_IT_BACK: [&str; 3] = ["continue", "not", "incomplete"];
+    let reply = reply.trim();
+    let reply = reply
+        .strip_prefix("<think>")
+        .and_then(|rest| rest.split_once("</think>"))
+        .map_or(reply, |(_, answer)| answer.trim_start());
+    let first = reply.lines().next().unwrap_or_default().trim_end();
+    let first = first.strip_suffix('✅').unwrap_or(first).trim_end();
     let first = first.to_ascii_lowercase();
     let Some((open, close)) = first.split_once("done") else {
         return false;
@@ -234,11 +253,17 @@ pub fn is_converged(reply: &str) -> bool {
         .or_else(|| close.strip_suffix(CLOSING))
         .unwrap_or(close);
     // A lone mark may be a footnote ("DONE*"), so both sides have to match.
-    let alone = open.chars().all(|c| MARKUP.contains(&c)) && open.chars().rev().eq(close.chars());
-    let says_continue = reply
+    let closes = |c| {
+        AROUND
+            .iter()
+            .find(|(o, _)| *o == c)
+            .map(|(_, close)| *close)
+    };
+    let alone = open.chars().rev().map(closes).eq(close.chars().map(Some));
+    let taken_back = reply
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| w.eq_ignore_ascii_case("continue"));
-    alone && !says_continue
+        .any(|w| TAKES_IT_BACK.iter().any(|t| w.eq_ignore_ascii_case(t)));
+    alone && !taken_back
 }
 
 /// Did a member write anything newer than `after_seq` that counts as work?

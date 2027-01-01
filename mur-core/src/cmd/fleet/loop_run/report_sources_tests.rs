@@ -2,7 +2,7 @@
 //! a run with its own goal must not be planned from an earlier run's trouble.
 
 use super::guarded_steps::{UnsourcedReports, gives_up_on_sources};
-use super::synth::{Synthesis, compose_report};
+use super::synth::{Reply, Synthesis, compose_report};
 use super::*;
 use crate::executor::dag::TokenUsage;
 
@@ -58,7 +58,7 @@ fn synthesize(
             output: 1,
             ..Default::default()
         };
-        Ok((Some(text.to_string()), usage))
+        Ok((Reply::Whole(text.to_string()), usage))
     };
     let (text, synthesis) = compose_report(
         &mut ask,
@@ -111,26 +111,47 @@ fn a_failed_or_empty_repair_keeps_the_first_report_and_its_bill() {
     assert_eq!((text.as_str(), tokens), (UNSOURCED, 22));
 }
 
-/// A turn that failed or was cancelled left no report, so there is nothing to
-/// put the marker on, however low the fleet sets the length it asks for. A
-/// failed repair keeps the first report, and every turn is billed.
+/// A turn that failed or was cancelled left no report and one that was cut
+/// short left part of one, so neither may carry the marker, however low the
+/// fleet sets the length it asks for and even if the model wrote it. As a
+/// repair, both keep the first report. Every turn is billed.
 #[test]
-fn a_failed_turn_leaves_no_report_and_is_still_billed() {
+fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
     let usage = || TokenUsage {
         input: 10,
         output: 1,
         ..Default::default()
     };
-    // (the turns' replies, the report, its missing sources, the tokens billed)
+    let whole = |text: &str| Reply::Whole(text.to_string());
+    let cut = |text: &str| Reply::Cut(text.to_string());
+    let signed = format!("{SOURCED}\n{MARKER}");
+    // (the turns' replies, the recorded text, its missing sources, the bill)
     let cases = [
-        (vec![None], "", vec![], 11),
-        (vec![Some(UNSOURCED), None], UNSOURCED, vec![1, 2], 22),
+        (vec![Reply::Failed], "", vec![], 11),
+        (vec![cut("")], "", vec![], 11),
+        (vec![cut(SOURCED)], SOURCED, vec![], 11),
+        (vec![cut(&signed)], SOURCED, vec![], 11),
+        // Not worth a second turn: the whole report has to be written again.
+        (vec![cut(UNSOURCED)], UNSOURCED, vec![], 11),
+        (
+            vec![whole(UNSOURCED), Reply::Failed],
+            UNSOURCED,
+            vec![1, 2],
+            22,
+        ),
+        (
+            vec![whole(UNSOURCED), cut(&signed)],
+            UNSOURCED,
+            vec![1, 2],
+            22,
+        ),
     ];
     for (turns, report, missing, tokens) in cases {
+        let what = format!("{turns:?}");
         let billed = std::cell::Cell::new(0);
         let mut turns = turns.into_iter();
         let (text, synthesis) = compose_report(
-            &mut |_| Ok((turns.next().unwrap().map(str::to_string), usage())),
+            &mut |_| Ok((turns.next().unwrap(), usage())),
             "goal",
             MARKER,
             "the evidence",
@@ -139,8 +160,14 @@ fn a_failed_turn_leaves_no_report_and_is_still_billed() {
             &|u| billed.set(billed.get() + u.total()),
         )
         .unwrap();
-        assert_eq!((text.as_str(), synthesis.missing), (report, missing));
-        assert_eq!((synthesis.usage.total(), billed.get()), (tokens, tokens));
+        assert!(!converges(&text), "{what}");
+        assert_eq!(
+            (text.as_str(), synthesis.missing),
+            (report, missing),
+            "{what}"
+        );
+        let bill = (synthesis.usage.total(), billed.get());
+        assert_eq!(bill, (tokens, tokens), "{what}");
     }
 }
 
