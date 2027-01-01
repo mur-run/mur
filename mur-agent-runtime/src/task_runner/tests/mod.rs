@@ -245,6 +245,7 @@ mod drain_and_retry;
 mod egress_routing;
 mod exec_withdrawal;
 mod headless_approval;
+mod history_cut;
 mod intent_gate;
 mod limits;
 mod live_reload;

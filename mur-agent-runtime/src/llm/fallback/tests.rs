@@ -978,3 +978,60 @@ fn scheduled_turns_are_not_downgraded_by_smart() {
         );
     }
 }
+
+/// Any model of the chain can be sent the stored history, so a small one in it
+/// keeps the history small (#3372).
+#[test]
+fn the_history_budget_fits_every_model_that_can_answer() {
+    use crate::task_runner::history_budget::{
+        DEFAULT_CONV_BUDGET_TOKENS, HOSTED_CONV_BUDGET_TOKENS,
+    };
+    use mur_common::config::RoutingConfig;
+    use mur_common::model::{ModelEntry, ModelRegistry};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut reg = ModelRegistry::default();
+    for (key, provider) in [("big", "claude"), ("big2", "codex"), ("local", "ollama")] {
+        let entry = ModelEntry {
+            provider: provider.into(),
+            model: key.into(),
+            ..Default::default()
+        };
+        reg.models.insert(key.into(), entry);
+    }
+    reg.save_to(&tmp.path().join("models.yaml")).unwrap();
+    let _env = mur_common::test_env::EnvGuard::set([("MUR_HOME", tmp.path())]);
+
+    let budget = |primary: &str, chain: &[&str], cheap: Option<&str>| {
+        let cfg = ModelSwitchConfig {
+            default: Some(primary.into()),
+            fallback_chain: chain.iter().map(|s| s.to_string()).collect(),
+            routing: RoutingConfig {
+                enabled: cheap.is_some(),
+                cheap: cheap.map(Into::into),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fb = FallbackLlmClient::new_routed(
+            AgentProfile::default_for_tests(),
+            cfg,
+            factory_for(Default::default()),
+            retry0(),
+        );
+        crate::llm::keyed::KeyedLlmClient::wrap(
+            crate::llm::switchable::SwitchableLlmClient::new(Arc::new(fb)),
+            "k",
+        )
+        .history_budget()
+    };
+    assert_eq!(
+        budget("big", &["big2"], None),
+        Some(HOSTED_CONV_BUDGET_TOKENS)
+    );
+    let small = Some(DEFAULT_CONV_BUDGET_TOKENS);
+    assert_eq!(budget("big", &["big2", "local"], None), small);
+    assert_eq!(budget("big", &[], Some("local")), small);
+    assert_eq!(budget("local", &["big"], None), small);
+    assert_eq!(budget("gone", &["big"], None), None, "unknown primary");
+}

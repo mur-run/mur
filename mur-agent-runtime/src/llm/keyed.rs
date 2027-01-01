@@ -41,6 +41,10 @@ impl LlmClient for KeyedLlmClient {
         self.inner.output_ceiling()
     }
 
+    fn history_budget(&self) -> Option<u64> {
+        self.inner.history_budget()
+    }
+
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.stamp(self.inner.generate(req).await)
     }

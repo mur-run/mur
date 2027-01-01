@@ -159,7 +159,7 @@ fn is_mcp_server_bin(command: &str) -> bool {
 
 /// Context window assumed for a local model whose registry entry names none:
 /// the smallest still in common use, the same assumption the conversation
-/// budget makes (`DEFAULT_CONV_BUDGET_TOKENS`).
+/// budget makes (`task_runner::history_budget`).
 const UNKNOWN_LOCAL_WINDOW_TOKENS: u64 = 32_000;
 
 /// The context window the compression gate is sized for. A hosted model with

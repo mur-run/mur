@@ -282,10 +282,10 @@ pub fn build_runner(
     ),
     effort: Option<mur_common::llm::Effort>,
     // Where multi-turn memory is persisted so it survives a restart (#1199),
-    // and the model's context window, which sizes the history budget (#1200).
+    // and how many tokens of it one conversation may hold (#1200).
     // `None` dir keeps the store in memory, as the stub runners want.
     conversation_dir: Option<std::path::PathBuf>,
-    context_window: Option<u64>,
+    history_budget: Option<u64>,
     agent_name: String,
     decision_store: Option<Arc<dyn crate::hitl::store::DecisionStore>>,
     // `None` for the stub runners, which have no tools to mask output from.
@@ -333,7 +333,7 @@ pub fn build_runner(
         runner = runner.with_notifier(notif);
     }
     if let Some(dir) = conversation_dir {
-        runner = runner.with_conversation_memory(dir, context_window);
+        runner = runner.with_conversation_memory(dir, history_budget);
     }
     if let Some(s) = decision_store {
         runner = runner.with_decision_store(s);
