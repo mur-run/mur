@@ -21,6 +21,11 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const RATE_LIMIT_DEFAULT_SECS: u64 = 60;
 /// Body bytes kept as evidence — enough to read an error, never a log dump.
 pub const EVIDENCE_MAX_CHARS: usize = 160;
+/// GitHub answers 404, not 401, when an anonymous caller asks about a private
+/// repository, so a bare "not found" hides the one cause the user can fix.
+const ANONYMOUS_NOT_FOUND: &str = "not found (404) with no credential: a private repository needs \
+     `source.credential_ref` (env:NAME, keychain:service/account, file:PATH, or cmd:...); \
+     otherwise the run is not visible yet or was deleted — not proven";
 const USER_AGENT: &str = concat!("mur/", env!("CARGO_PKG_VERSION"));
 
 pub struct GithubActionsAdapter {
@@ -192,6 +197,9 @@ impl GithubActionsAdapter {
                 Err(e) => Observation::unknown(format!("request failed: {e}")),
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    if status == 404 && token.is_none() {
+                        return Observation::unknown(ANONYMOUS_NOT_FOUND);
+                    }
                     let retry_after = resp
                         .headers()
                         .get("retry-after")
@@ -320,6 +328,9 @@ impl SourceAdapter for GithubActionsAdapter {
         GithubActionsAdapter::rerun(self, reference, write_credential_ref)
     }
 }
+
+#[cfg(test)]
+mod not_found_tests;
 
 #[cfg(test)]
 mod tests {
