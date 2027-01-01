@@ -158,6 +158,7 @@ pub fn mcp_add_with_policy(
         installed_at: Some(chrono::Utc::now()),
         timeout_secs: None,
         network,
+        compress_exempt_tools: Vec::new(),
         url: None,
         auth: None,
         requires_programs: Vec::new(),

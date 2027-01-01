@@ -126,6 +126,32 @@ models:
     assert!(r.is_err(), "should reject unknown scheme");
 }
 
+/// A key pasted in place of a ref: the error is logged and shown to agents.
+#[test]
+fn a_malformed_secret_is_located_but_not_quoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.yaml");
+    for secret in ["sk-hunter2", "hunter2:tail", ":hunter2", "keychain:hunter2"] {
+        let yaml = format!(
+            "schema_version: 1\nmodels:\n  bad:\n    provider: x\n    model: y\n    secret: \"{secret}\"\n"
+        );
+        std::fs::write(&path, yaml).unwrap();
+        let e = ModelRegistry::load_from(&path).unwrap_err();
+        for text in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("models.bad") && text.contains("line "),
+            "{text}"
+        );
+        assert!(text.contains("invalid SecretRef syntax"), "{text}");
+        for prefix in ["`env:`", "`keychain:`", "`file:`", "`cmd:`"] {
+            assert!(text.contains(prefix), "{text}");
+        }
+    }
+}
+
 #[test]
 fn test_registry_roundtrip_with_roles() {
     let yaml = r#"
@@ -323,6 +349,20 @@ models:
     assert_eq!(e.input_cost_per_1k, Some(0.005));
     assert_eq!(e.output_cost_per_1k, Some(0.025));
     assert_eq!(e.context_window, Some(200_000));
+}
+
+#[test]
+fn catalog_vendors_name_the_vendor_behind_a_subscription() {
+    let vendors = |provider: &str| {
+        let e = ModelEntry {
+            provider: provider.into(),
+            ..Default::default()
+        };
+        e.catalog_vendors()
+    };
+    assert_eq!(vendors("claude"), ["claude", "anthropic"]);
+    assert_eq!(vendors("codex"), ["codex", "openai"]);
+    assert_eq!(vendors("deepseek"), ["deepseek"]);
 }
 
 #[test]

@@ -4,6 +4,7 @@
 import { useState } from "react";
 import { useT } from "../../i18n";
 import type { InboxItem } from "../home/inbox";
+import { InboxIcon } from "../home/InboxIcon";
 import type { PendingView } from "./browserApi";
 import { BrowserCard } from "./BrowserCard";
 
@@ -23,7 +24,7 @@ export function BrowserInboxCard({
   return (
     <div className="home-card hitl-card">
       <div className="hitl-card__header">
-        <span className="hitl-card__icon">🌐</span>
+        <InboxIcon kind="browser" />
         <span className="hitl-card__title">{item.title}</span>
         <button type="button" className="home-card__peek" onClick={() => onPeekAgent(raw.agent)}>
           {t("peek.viewConversation")}
@@ -31,7 +32,7 @@ export function BrowserInboxCard({
       </div>
       <blockquote className="ssh-reason">{raw.reason}</blockquote>
       <div className="hitl-card__actions">
-        <button type="button" className="hitl-card__btn hitl-card__btn--allow" onClick={() => setOpen(true)}>
+        <button type="button" className="btn btn--primary" onClick={() => setOpen(true)}>
           {t("browser.open")}
         </button>
       </div>

@@ -306,6 +306,38 @@ async fn the_next_turn_offers_the_reloaded_tools_and_its_reply_says_so() {
     r.pool.shutdown().await;
 }
 
+/// A reload appends the re-listed server's tools to the ones it kept, so
+/// without a re-sort the tools a turn offers would follow the reload history,
+/// and a restart would put them in yet another order. The tool definitions
+/// open the cached prompt prefix, so both would miss the cache. The mock
+/// lists `echo` before `connect`.
+#[tokio::test]
+async fn reloaded_tools_are_offered_in_name_order() {
+    let r = rig(&[]).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let approvals: mur_agent_runtime::hitl::HitlApprovals =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let runner = mur_agent_runtime::task_runner::TaskRunner::with_llm(Arc::new(Offered {
+        inner: mur_agent_runtime::llm::stub::SequenceLlm::new(vec![done("one"), done("two")]),
+        seen: seen.clone(),
+    }))
+    .with_tools(r.tools.clone())
+    .with_mcp_refresh(Arc::new(r.refresh))
+    .with_pending_approvals(approvals);
+
+    reply(runner.run_sync(turn("one")).await);
+    *r.served.lock().unwrap() = mock(&["--extra-tool", "snap"]);
+    reply(runner.run_sync(turn("two")).await);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], ["mcp__mock__connect", "mcp__mock__echo"]);
+    assert_eq!(
+        seen[1],
+        ["mcp__mock__connect", "mcp__mock__echo", "mcp__mock__snap"]
+    );
+    r.pool.shutdown().await;
+}
+
 /// Spec §8: an edit only a restart applies carries the restart chip, once
 /// while it stands; a refusal never does (a restart reads the same profile).
 #[tokio::test]

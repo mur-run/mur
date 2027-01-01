@@ -14,7 +14,8 @@
 use mur_common::config::{MemoryConfig, SkillsConfig};
 use mur_common::skill::loader::LoadedSkill;
 use mur_common::skill::types::{Category, HostId, Priority};
-use std::collections::HashSet;
+
+mod memory;
 
 /// Heading of the Required-memory block. Pinned instructions outrank the
 /// persona's defaults; saying so in the prompt is what lets the model resolve
@@ -49,7 +50,6 @@ pub fn inject_layer2(
     cfg: &SkillsConfig,
     mem: &MemoryConfig,
     context_fill_ratio: f64,
-    recently_fired: &HashSet<String>,
     active_fleet: Option<&str>,
     active_project: Option<&str>,
     active_team: Option<&str>,
@@ -113,23 +113,19 @@ pub fn inject_layer2(
     // reader of the policy tag; never match the tag inline here.
     //
     // Required means injection, NOT model compliance (plan invariant 4).
-    let (required, mut notes): (Vec<&LoadedSkill>, Vec<&LoadedSkill>) =
+    let (required, notes): (Vec<&LoadedSkill>, Vec<&LoadedSkill>) =
         all_notes.into_iter().partition(|s| {
             mur_common::skill::lifecycle::injection_policy(&s.manifest)
                 == Some(mur_common::skill::lifecycle::InjectionPolicy::Required)
         });
 
-    // Only BestEffort competes for the capped slots (plan invariant 1).
-    // ponytail: capped by max_in_prompt, same as skills; give notes
-    // their own config knob only if a real memory list starves.
-    notes.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut mem_dropped = notes.len().saturating_sub(mem.max_in_prompt);
-    notes.truncate(mem.max_in_prompt);
-    if budget_skipped {
-        // Disclosed below as "N more not shown" — no silent caps.
-        mem_dropped += notes.len();
-        notes.clear();
-    }
+    // Only BestEffort competes for the limited room (plan invariant 1).
+    let mem_saved = notes.len();
+    let memories = if budget_skipped {
+        memory::Selection::default()
+    } else {
+        memory::select(notes, mem)
+    };
 
     // Filter: must have at least one `SessionStart` trigger that fires here
     // (`workspace_markers` gate it on the session's working directory).
@@ -144,20 +140,17 @@ pub fn inject_layer2(
         })
         .collect();
 
-    // Sort: trust desc, recent-fired boost, then priority asc, then name for determinism.
+    // Sort: trust desc, then priority asc, then name for determinism. Never by
+    // what happened in the conversation: this list is part of the cached prompt
+    // prefix, so a skill that moves, or pushes another one past the cut below,
+    // makes the next turn write the whole history to the cache again (#3290).
     candidates.sort_by(|a, b| {
-        let trust_cmp = b.trust.cmp(&a.trust);
-        if trust_cmp != std::cmp::Ordering::Equal {
-            return trust_cmp;
-        }
-        let a_recent = recently_fired.contains(&a.name);
-        let b_recent = recently_fired.contains(&b.name);
-        if a_recent != b_recent {
-            return b_recent.cmp(&a_recent);
-        }
-        priority_val(&a.manifest.priority)
-            .cmp(&priority_val(&b.manifest.priority))
-            .then(a.name.cmp(&b.name))
+        b.trust
+            .cmp(&a.trust)
+            .then_with(|| {
+                priority_val(&a.manifest.priority).cmp(&priority_val(&b.manifest.priority))
+            })
+            .then_with(|| a.name.cmp(&b.name))
     });
 
     candidates.truncate(cfg.max_skills_in_prompt);
@@ -179,53 +172,32 @@ pub fn inject_layer2(
     let mut spent = 0usize;
     let mut names = Vec::new();
 
-    // Memories draw on their OWN character budget. Sharing the skill budget
-    // would mean saving a memory silently evicts a bound skill.
-    let mut mem_spent = 0usize;
-    let mut mem_lines = Vec::new();
-
-    let note_body = |s: &LoadedSkill| -> String {
-        let body = s
-            .manifest
-            .content
-            .note
-            .as_deref()
-            .unwrap_or(&s.manifest.content.r#abstract);
-        format!("- {}: {}", s.name, body.trim())
-    };
-
     // Required first and unconditionally: no top-K, no char cap, no sort.
-    // Every Required memory is injected or none is (plan invariant 2) — the
-    // `max_chars` `continue` below must never be reachable for Required, or a
-    // permanent instruction would be silently dropped, which is exactly the
-    // failure this split exists to remove.
+    // Every Required memory is injected or none is (plan invariant 2), so
+    // `memory::select` never sees one: a permanent instruction it left out
+    // would be silently dropped, the failure this split exists to remove.
     //
-    // Required is a FIXED reservation: it is spent before BestEffort, so
-    // BestEffort yields to Required and never the reverse (plan §5).
+    // Required is a FIXED reservation with its own limit, checked before a
+    // turn is sent (`mur_compress::memory_budget`). It is not charged to
+    // `memory.max_chars` as well: pinning a few instructions then left no room
+    // for any other memory.
     let mut req_lines = Vec::new();
     for s in &required {
-        let line = note_body(s);
-        mem_spent += line.len() + 1;
-        req_lines.push(line);
+        req_lines.push(memory::full_line(s));
         names.push(s.name.clone());
     }
 
-    for s in notes {
-        let line = note_body(s);
-        if mem_spent + line.len() + 1 > mem.max_chars {
-            mem_dropped += 1;
-            continue;
-        }
-        mem_spent += line.len() + 1;
-        mem_lines.push(line);
-        names.push(s.name.clone());
-    }
+    // Memories have their OWN room. Sharing the skill budget would mean saving
+    // a memory silently evicts a bound skill.
+    let mem_dropped = mem_saved - memories.names.len();
+    let mut mem_lines = memories.lines;
+    names.extend(memories.names);
     // No silent caps: a memory the user saved and cannot see in the prompt is
     // indistinguishable from one that was never saved.
     if mem_dropped > 0 {
         mem_lines.push(format!(
-            "- ({mem_dropped} more memories not shown here — the user can list \
-             them all with /memories)"
+            "- ({mem_dropped} more memories not shown here — `recall` searches them, \
+             if you have that tool; the user can list them all with /memories)"
         ));
     }
 
@@ -284,5 +256,7 @@ pub fn inject_layer2(
     }
 }
 
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod tests;

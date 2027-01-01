@@ -198,6 +198,21 @@ mur model import ~/from-laptop/models.yaml    # merge another machine's registry
                                               #   reports which secret refs need a key here)
 ```
 
+**Models for single features.** Two features take their model from a role in the registry, not from the agent that uses them:
+
+```bash
+mur model role set media <model>      # watching together, explaining the screen, analyzing videos
+mur model role set triage <model>     # the check before a fleet dispatches a task (off by default)
+mur model role list
+```
+
+- `media` accepts only a model that runs on this machine, because it is sent what is on your screen. An address on this machine is not enough: a model gateway listens there too and forwards to the cloud. The entry must be a local provider or vendor (Ollama, MLX, LM Studio), or carry `billing: local`. With `billing: local` you vouch for the server: MUR cannot see whether a program on this machine passes requests on, so do not set it on a gateway. An Ollama model that runs in Ollama's cloud is refused. So is one for which Ollama does not say where it runs, for example because a proxy blocks `/api/show`. A server that answers with an error when asked whether it is Ollama is sent nothing, for example because it is overloaded or needs a key the entry does not have. The exceptions are 404, 405 and 501, which mean that it has no such page: it is then taken for another local server, like one that answers without identifying itself as Ollama, and the entry is trusted. So MUR cannot recognise an Ollama behind a proxy that hides `/api/version`. While watching together, MUR asks again before each picture it sends.
+- Before saving, MUR shows the `media` model, and the fallback if you set one, a red picture and asks for its colour, because a model that cannot see would only fail later. This also loads the model, so it can take a minute. `--no-check` skips this test, but not the check that both run on this machine. If the fallback's server is not running at that moment, the role is saved with a warning; with `--no-check`, the same goes for the model itself. MUR checks again that the model runs on this machine before it sends anything, but does not repeat the picture test.
+- If your local server needs an API key, do not keep the key in a file under `~/.mur/secrets/`: screen explanation and video analysis run inside the agent's sandbox, which cannot read that folder.
+- `triage` accepts models of the providers `ollama`, `openai`, `anthropic`, `openrouter`, `gemini` and `claude`. Others, such as `codex`, are refused. The model is sent the description of the task. To check tasks only with a model on this machine, add `--privacy-local-only`: `triage` then follows the same rule as `media` instead of the list above, when you set the role and again before each task. This covers the check only: the agents that then do the task use their own models, which may be cloud ones. If the model cannot be used, the task is dispatched without the check. Add the option each time you set the role; without it, the role is no longer local-only. It has no effect on other roles, and `media` is always local-only.
+- While `media` is not set, the video and screen features use MUR Hub's built-in model if the Hub is running it.
+- If an agent cannot reach a model you added after it started, restart the agent: its sandbox opens the ports of the models it knew at start.
+
 **Prompt-cache rates.** Beside `input_cost_per_1k` / `output_cost_per_1k`, an entry can carry `cache_read_cost_per_1k` and `cache_write_cost_per_1k` — what the provider charges for prompt tokens served from, and written to, its prompt cache. `mur model add` and `mur model connect` fill them from the models.dev catalog when it lists them. Cost accounting (a fleet's `cost_usd` cap, the conversation cost report) then prices each part of the prompt at its own rate. An entry without them prices cached tokens at the full input rate — an upper bound, never an undercount — so an entry registered before these fields existed keeps that behaviour until you re-add it.
 
 ```yaml
@@ -232,17 +247,25 @@ exactly which refs still need a key on the new machine.
 
 Providers rename and retire model ids constantly. The registry key is the stable name your agents point at, so a rename is **one edit to `models.yaml`** and every agent using that key follows — no per-agent migration. `mur model doctor` reports where that indirection has come apart; it is read-only and never rewrites a model id for you, because which model an agent runs is a cost and behaviour decision that shouldn't change silently.
 
-**Output ceiling per model.** An entry can carry `max_tokens:` — the output-token ceiling sent on every request to that model that does not set its own:
+**Output ceiling per model.** Thinking, tool calls and the visible reply share one token budget per response. MUR sets it from what each model can do, so normally there is nothing to configure. The first of these that applies is used:
+
+1. `max_tokens:` on the model's entry, if you set one.
+2. The model's maximum in the cached models.dev catalog, up to 128,000.
+3. 32,768 for a model the catalog does not list, raised to 128,000 once a reply hits it.
+
+Step 2 applies to Claude and DeepSeek, step 3 only to the Anthropic API, which requires a value. Everything else, such as a DeepSeek model the catalog does not list, is sent no ceiling unless you set `max_tokens:`, so the provider's own default applies. If a provider refuses a value, MUR uses the maximum it names. `mur model show <key>` prints the ceiling and where it comes from.
+
+Set it yourself to limit what one response can cost, or to go past 128,000 on a model that allows it:
 
 ```yaml
 models:
   claude_opus:
     provider: claude
     model: claude-opus-5-5
-    max_tokens: 128000   # thinking + reply share this budget
+    max_tokens: 64000
 ```
 
-Unset, Anthropic-protocol models get the runtime's built-in 32768 and OpenAI-protocol models send no ceiling at all (the server's default applies). Raise it when a thinking model at high `effort` hits `[output truncated: max_tokens reached]` — that budget covers thinking *and* the visible reply, so it can run out before any text appears. A higher ceiling also raises the most one call can cost, so check the agent's `cost_usd` limit (`mur limits <agent>`) alongside it.
+The agent is told its ceiling. When a response is cut off before it is usable, MUR asks the model to redo it in smaller pieces, and ends the turn after three in a row. A final answer that was cut off is kept and marked `[output truncated: max_tokens reached]`.
 
 API keys are stored as `SecretRef`s (`env:`, `keychain:`, `file:`, `cmd:`) — never written to config in plaintext. The **MUR Hub** desktop app has a **Model Library** that connects cloud providers (key saved to the macOS Keychain), auto-detects local runtimes (Ollama / MLX / LM Studio), discovers their models via `/v1/models`, and adds them to the registry — no YAML editing required.
 
@@ -254,7 +277,7 @@ API keys are stored as `SecretRef`s (`env:`, `keychain:`, `file:`, `cmd:`) — n
 
 **A slow model is not a hung one.** Nothing in MUR cuts a model off by a clock. There is no total request timeout: a reply that is still arriving keeps arriving, however long it takes, which matters most for a local model that spends a minute loading weights and evaluating a long prompt before its first token. What *is* bounded is silence — a stream that stops sending for `MUR_LLM_IDLE_TIMEOUT_SECS` (default 120) ends with the partial reply kept and visibly marked `[output truncated: the model stopped sending]`, never as a failure, and the settlement card names the bound that bit. The wait for the *first* chunk has its own, longer bound, `MUR_LLM_FIRST_DELTA_TIMEOUT_SECS` (default 300), because cold start and a dead connection look identical from outside and one number cannot serve both. Raise either for a slow local box; a value of `0` is refused rather than read as "no bound".
 
-**Every writing turn can be undone.** An agent with `bash`, `write_file`, or `edit_file` bound works each turn in a throwaway git worktree of the project (cwd must be a repository root; `MUR_TURN_TRACK=0` opts out). At turn end the changes are promoted back, and the settlement card's `~ changed` comes from that diff, so a `bash` redirect is counted too. Before the promote, the original bytes are saved under `~/.mur/agents/<name>/edits/`. `mur agent turn list <agent>` shows the turns you can undo, and `mur agent turn undo <agent> <turn>` restores them. Undo is last-write-wins: it lists every file you changed after the turn and asks before overwriting it (`--dry-run` only lists, `--yes` skips the prompt), and you can undo a turn only once.
+**Every writing turn can be undone.** An agent with `bash`, `write_file`, or `edit_file` bound works each turn in a throwaway git worktree of the project (cwd must be a repository root; `MUR_TURN_TRACK=0` opts out). At turn end the changes are promoted back, and the settlement card's `~ changed` comes from that diff, so a `bash` redirect is counted too. Before the promote, the original bytes are saved under `~/.mur/agents/<name>/edits/`. `mur agent turn list <agent>` shows the turns you can undo, and `mur agent turn undo <agent> <turn>` restores them. Undo is last-write-wins: it lists every file you changed after the turn and asks before overwriting it (`--dry-run` only lists, `--yes` skips the prompt), and you can undo a turn only once. If the turn replaced a file with a directory and that directory now holds files the turn did not add, undo changes nothing and names one of them, so you can move them away first. It also changes nothing if a folder it has to restore into has since been replaced by a link or a file.
 
 **A report with nothing behind it is marked.** If a turn ran no tools but its reply names external state — a commit hash, a `#1234` PR or issue, `MERGED`, a test tally, a diff — the settlement card adds one row: `⚠ unverified  no tool ran this turn — external state claims above were not checked`. The check is structural (shapes like hashes and numbers, not wording, in any language), so a rephrased claim is still caught. Nothing is refused or rewritten; the row only tells you the claim was not checked this turn.
 

@@ -81,7 +81,7 @@ async fn async_main() -> Result<()> {
 
 /// Parse argv, honoring the `murmur` symlink: `murmur <names…>` is
 /// rewritten to `mur agent cli <names…>`. `murmur` with no agent name
-/// falls back to the concierge agent, or lists agents and exits.
+/// falls back to the concierge agent, or says what to run and exits.
 fn parse_cli() -> Result<Cli> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if cli::murmur::is_murmur_invocation(args.first()) {
@@ -94,9 +94,14 @@ fn parse_cli() -> Result<Cli> {
         return match cli::murmur::map_args(&args[1..], concierge) {
             Some(argv) => Ok(parse_or_exit(Cli::try_parse_from(argv))),
             None => {
-                eprintln!("murmur: no agent name given and no concierge agent installed.");
-                eprintln!("Available agents:");
-                let _ = cmd::agent::cmd_list(false);
+                // `do_list` counts an agent whose profile cannot be read; the
+                // listing then says what is wrong with it.
+                if cmd::agent::lifecycle::do_list().is_ok_and(|agents| agents.is_empty()) {
+                    eprint!("{}", cli::murmur::first_agent_help());
+                } else {
+                    eprintln!("murmur: which agent? Run `murmur <name>` with one of these:");
+                    let _ = cmd::agent::cmd_list(false);
+                }
                 std::process::exit(2);
             }
         };

@@ -32,15 +32,19 @@ Design: `docs/superpowers/specs/2026-06-05-mur-voice-mobile-app-design.md`.
 | `MobileClient::new` | load/create the phone identity keypair |
 | `.set_listener` | register the foreign `MobileEventListener` |
 | `.public_key()` | phone pubkey to encode into the pairing QR |
-| `.connect_lan(host, port, pair_token)` | dial the Mac endpoint + pair |
+| `.enroll_lan(host, port, token, wid, daemon_id)` | pair from the QR; the token is proved, never sent |
+| `.resume_lan(host, port)` | reconnect a paired phone by signing a challenge |
+| `.enroll_relay(…)` / `.resume_relay(…)` | the same two through mur-server |
 | `.send_text(text)` | send a turn; reply arrives as an event |
 | `.disconnect()` | tear down |
 | `MobileEvent` | `Connecting`/`Connected`/`Disconnected`/`Transcript`/`Reply`/`Error` |
 
 ## Wire protocol
 
-See `src/protocol.rs`. Text-frame JSON over WebSocket: a `Hello` pairing
-handshake, then `SignedEnvelope`-wrapped A2A `JsonRpcRequest`s; the server
+See `mur-common/src/mobile.rs`. Text-frame JSON over WebSocket: a `HelloInit`
+(pairing) or `Resume` handshake, then `SignedEnvelope`-wrapped A2A
+`JsonRpcRequest`s, of which the Mac accepts a message and an answer to an
+approval; the server
 mirrors agent activity back as `mobile.*` events (matching the Hub `EventBus`
 names so the desktop shows the same conversation).
 

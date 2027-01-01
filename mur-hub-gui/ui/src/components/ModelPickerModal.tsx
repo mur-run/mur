@@ -254,7 +254,7 @@ export function ModelPickerModal({ isOpen, onClose, dismissible = false }: Props
                       padding: "5px 10px",
                       borderRadius: 6,
                       border: connectKey === prov.key
-                        ? "1px solid var(--accent, #3b82f6)"
+                        ? "1px solid var(--color-brand-strong)"
                         : "1px solid var(--border-line)",
                       background: connectKey === prov.key
                         ? "var(--surface-hover)"
@@ -351,7 +351,7 @@ export function ModelPickerModal({ isOpen, onClose, dismissible = false }: Props
                     </button>
                   </div>
                   {useRefError && (
-                    <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--color-error, #f44336)" }}>
+                    <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--text-danger)" }}>
                       {useRefError}
                     </p>
                   )}
@@ -385,8 +385,8 @@ function TabBtn({
         padding: "8px 12px",
         fontSize: 13,
         fontWeight: active ? 600 : 400,
-        color: active ? "var(--accent, #3b82f6)" : "var(--text-secondary, #888)",
-        borderBottom: active ? "2px solid var(--accent, #3b82f6)" : "2px solid transparent",
+        color: active ? "var(--color-brand-strong)" : "var(--text-secondary, #888)",
+        borderBottom: active ? "2px solid var(--color-brand-strong)" : "2px solid transparent",
         cursor: "pointer",
         marginBottom: -1,
       }}
@@ -455,7 +455,7 @@ function LocalDownloadSection({
                   style={{
                     width: "40%",
                     height: "100%",
-                    background: "var(--accent, #3b82f6)",
+                    background: "var(--color-brand)",
                     animation: "mp-indeterminate 1.4s infinite linear",
                   }}
                 />
@@ -464,7 +464,7 @@ function LocalDownloadSection({
                   style={{
                     width: `${prog.percent}%`,
                     height: "100%",
-                    background: "var(--accent, #3b82f6)",
+                    background: "var(--color-brand)",
                     transition: "width 0.3s ease",
                   }}
                 />
@@ -484,7 +484,7 @@ function LocalDownloadSection({
 
         {downloadError && (
           <div>
-            <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--color-error, #f44336)" }}>
+            <p style={{ margin: "0 0 8px", fontSize: 13, color: "var(--text-danger)" }}>
               {t("modelPicker.local.error", { error: downloadError })}
             </p>
             <button className="btn btn--secondary" onClick={onRetry}>
@@ -494,7 +494,7 @@ function LocalDownloadSection({
         )}
 
         {downloadDone && (
-          <p style={{ margin: 0, fontSize: 13, color: "var(--color-success, #4caf50)" }}>
+          <p style={{ margin: 0, fontSize: 13, color: "var(--text-success)" }}>
             {t("modelPicker.local.done")}
           </p>
         )}

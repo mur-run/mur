@@ -82,7 +82,13 @@
   run keeps the last report, names the unresolved citations and ends as
   `unsourced`, not as converged. `mur fleet set-loop` refuses a
   value that would be silently reinterpreted: a calendar date is not a deadline,
-  a cron expression that can never fire is not a schedule. `mur fleet stop`
+  a cron expression that can never fire is not a schedule. A `cron:` or
+  `interval:` trigger also needs a `done_when` the loop can check itself,
+  `marker:<TEXT>` or `queue-empty`: without one `set-loop` refuses the trigger,
+  the daemon does not start the fleet, and `mur fleet status <name>` gives the
+  reason and the command that fixes it. A fleet that ends on a marker and
+  reports briefly also needs `--min-synthesis-chars 0`, or it can repeat the
+  work until a limit stops it. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.
@@ -157,7 +163,8 @@
   one-line remedy.
 - **A goal for one run, without editing the fleet** — `mur fleet run <name>
   --loop --goal "<text>"` loops toward that goal instead of the standing one
-  in `fleet.yaml`, which is left untouched. An agent's `fleet_run` tool does
+  in `fleet.yaml`, which is left untouched. A `done_when: queue-empty` fleet
+  runs it once, after the queued jobs. An agent's `fleet_run` tool does
   the same with `goal`; its new `job` field is the one-shot task (passing
   `goal` alone used to run it as a one-shot job).
 - **`parallel_jobs` from a sandboxed agent goes through the daemon** — the
@@ -167,6 +174,18 @@
   Only agents in `parallel_jobs.targets` can be named; set
   `parallel_jobs.requesters` in `~/.mur/config.yaml` to limit who may ask
   (empty = any agent). An agent's `yes: true` is ignored: approvals go to you.
+  A batch can carry a `deadline` (`30m`, `2h`): when it passes, jobs still
+  running are cancelled and the rest never start. Set
+  `parallel_jobs.deadline` in `~/.mur/config.yaml` to cap every batch; an agent
+  can ask for less, never for more. There is no built-in cap. Each member's own
+  limit still applies.
+- **`mur job stop <run-id>` stops the run** — for a `parallel_jobs` batch or a
+  workflow, no further step starts and member turns in flight are cancelled,
+  within about a second. The run ends `stopped`, or `failed` if a member
+  refused the cancel, because its turn may still be running. A shell step that
+  is already running finishes first. A fleet's run is stopped with `mur fleet
+  stop <name>`; `mur job stop` says so and changes nothing. A run started by a
+  MUR older than this release only gets its record marked.
 - **One agent can ask another a question** — the `ask` tool posts a signed
   `Ask` to a channel and the other agent answers in a restricted turn: it has
   `read_file` and nothing else, and it can read only the paths **both** agents
@@ -323,7 +342,9 @@
   revoked or re-enrolled ends as `policy_changed` and pushes nothing. Status
   lands in `~/.mur/git-push/status/<agent>/<request_id>.yaml`. Rejections carry
   a `code`: `agent_not_allowlisted` (agent missing from `git_push.agents`),
-  `not_enrolled`, or `enrollment_unavailable`. `mur git-push doctor` warns when
+  `not_enrolled`, `enrollment_unavailable`, or `internal_error` (a bug in the
+  broker; the request was dropped, see the `murmurd` log).
+  `mur git-push doctor` warns when
   the broker is on with an empty `git_push.agents`, or when that list names an
   agent that does not exist. An `https://` endpoint needs a login:
   `--username <user> --secret <path>`, where the token file is `0600`, owned
@@ -429,6 +450,26 @@ mur deep-research setup        # one-time wizard: model, workers, budget, egress
 mur deep-research              # status panel
 mur deep-research "question"   # preflight (start workers, re-pin gateway) + guarded run
 ```
+
+Rerun `mur deep-research setup` after upgrading MUR: it brings existing workers to
+the current settings and tells you which ones need a restart. Workers read whole
+pages in bounded chunks because the gateway's `fetch` results are exempt from
+compression. `mur agent mcp add --force research-gateway` drops that exemption
+until you rerun `setup`.
+
+A long page arrives in parts of 20,000 characters by default. When the result
+carries `next_start_index`, the worker is told to call `fetch` again from there
+and pass the previous `content_digest` as `expect_digest`; `content_changed`
+means the page changed between reads, and the worker is told to start over. `MUR_RESEARCH_MAX_FETCH_CHARS` sets
+the part size (`0` removes the cap). `search` results are not exempt: large ones
+are compressed, and the worker opens them with `mur_retrieve`.
+
+`fetch` also reads PDFs that have a text layer, up to 20 MB and 1,000 pages. A
+scanned or password-protected PDF fails with the reason. When pages gave no
+text, the end of the file is missing, or the PDF has more than 3 MB of text, the
+text starts with a note saying so. A character the PDF's fonts do not identify,
+such as some math symbols, is shown as `�` and counted in that note.
+Numbers from charts and footnotes can appear in the middle of the text.
 
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 

@@ -45,6 +45,11 @@ impl HookChain {
         self.hooks.is_empty()
     }
 
+    /// The offload store of the compress hook in this chain, if any.
+    pub fn retrieve_store(&self) -> Option<(std::path::PathBuf, mur_compress::CompressConfig)> {
+        self.hooks.iter().find_map(|h| h.retrieve_store())
+    }
+
     // ───── Gate ─────
     pub async fn pre_tool_use(
         &self,

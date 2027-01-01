@@ -12,6 +12,7 @@ use std::sync::mpsc::SyncSender;
 
 use crate::cmd::agent::cli::app::App;
 use crate::cmd::agent::cli::call_summary::{ApprovalFrame, approval_summary};
+use crate::cmd::agent::cli::notify::{call_label, notify_about};
 use crate::cmd::agent::cli::stream::HitlRequest;
 use crate::cmd::fleet::review::murmur::bridge::HitlOrigin;
 
@@ -45,12 +46,8 @@ pub fn promote(app: &mut App) -> bool {
     let Some((member, req, reply)) = app.review_gate.queue.pop_front() else {
         return false;
     };
-    if !app.focused {
-        crate::cmd::agent::cli::notify::notify_unfocused(
-            &app.agent,
-            &format!("Review tool approval needed: {member} · {}", req.tool_name),
-        );
-    }
+    let message = format!("Review approval needed: {member} · {}", call_label(&req));
+    notify_about(app, app.channel.as_ref(), &message);
     app.hitl = Some(req);
     app.hitl_origin = HitlOrigin::Review;
     app.review_gate.reply = Some(reply);

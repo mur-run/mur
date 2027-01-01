@@ -67,16 +67,25 @@ cut is named rather than silently dropped.
 - **Voice** — fully on-device TTS (Kokoro 82M) + STT (whisper.cpp); respects
   Do Not Disturb, Focus, and a busy microphone.
 - **iPhone** — the in-repo iOS companion (`mur-mobile-app`) pairs over LAN with
-  `mur agent pair` (QR); off-LAN traffic falls back to a relay that forwards only
-  end-to-end-signed envelopes. All AI stays on your Mac.
+  `mur agent pair` (QR); off-LAN traffic can go through a relay on mur-server.
+  All AI stays on your Mac. The link is not end-to-end encrypted yet: on the LAN
+  it is plain `ws://`, so use it on a network you trust, and through the relay it
+  is TLS that ends at mur-server, which can read it. `mur agent devices` lists
+  paired phones; `mur agent unpair` removes one and ends the session it has open.
 - **Watch together** — agents open videos in VLC, explain the current scene,
   analyze whole videos with timestamps, and (opt-in) comment on scene changes —
-  on a local multimodal model. An agent needs `mur agent perm allow-vlc <agent>`
+  on a local model that accepts pictures. Choose it with
+  `mur model role set media <model>`; until then MUR Hub's built-in model is
+  used. The pictures stay on your machine; the comments and explanations are
+  part of the conversation, so an agent that uses a cloud model sends that text
+  to it. An agent needs `mur agent perm allow-vlc <agent>`
   before it can control VLC (macOS only for now). Comments appear in the
-  conversation where you asked, at least 150 seconds apart by default, and need
-  MUR Hub's local model running. They are in the language you
+  conversation where you asked, at least 150 seconds apart by default. The first
+  one can take a minute or more, while the model loads. They are in the language you
   chat in. Say "shh" (or 「噓」) to mute. The session ends when the
-  agent restarts or after an hour with nothing playing.
+  agent restarts, after an hour with nothing playing, or when the model does not
+  load or fails three times without an answer in between; it then says so in the
+  conversation.
 - **Bridges** — Slack, Telegram, Jira (`@mur implement PROJ-123`), and webhooks.
 
 ## 🎁 Be given away
@@ -121,11 +130,25 @@ nothing qualifies, the file is left untouched. `--project` widens the match from
 the directory name to also include the detected language and the git remote's
 repo name.
 
+These files stay yours. MUR writes only between its `MUR:START` and `MUR:END`
+markers, so keep your own rules outside them. Before it first adds them to a
+file, and before it replaces anything you wrote between them, it saves that file
+in `~/.mur/rules-backups/`. The unmarked list that older versions wrote is
+removed at the same time, but a section you changed or added to stays. MUR does
+not write to a file that is a link to somewhere outside the project.
+
 With cloud sync on (`sync.method: cloud`), `mur sync` also syncs your workflows
 between devices. An edit you have not uploaded yet is kept and then uploaded. If
 the same workflow was also changed elsewhere, the server's version is used and
 yours is saved in `~/.mur/workflow-conflicts/`. To get it back, copy it over the
 file in `~/.mur/workflows/` and run `mur sync` again.
+
+If another device uploaded a newer version in the meantime, the server refuses
+your upload instead of replacing that version. MUR names the workflow and leaves
+your file as it is; run `mur sync` to settle it as described above. A sync cannot
+update a workflow whose name contains `..`, `~` or `\`, or starts with `-`; to
+upload yours, rename its file and change `name:` in it to match. A device with an
+older MUR can still replace a newer version, so update all of them.
 
 ## Dev-discipline skills (built-in)
 
@@ -165,6 +188,22 @@ Synced tools include Claude Code, Gemini CLI, Auggie, Cursor, Copilot CLI,
 OpenClaw, OpenCode, Amp, Codex, Aider, Windsurf, Zed, Junie, Trae, Cline, and
 Amazon Q. The compression tools (`mur_compress` / `mur_retrieve`) shrink large
 payloads 40–80%, reversibly — originals stay retrievable by hash.
+
+**Keeping a tool's output uncompressed.** Large tool output is offloaded and
+replaced by a note with a hash; an agent opens it with `mur_retrieve`. To keep
+a tool's output from being compressed, exempt it in one of two places. The
+tool's own limits still apply: `fetch` still returns long pages in parts.
+
+```yaml
+# ~/.mur/compress.yaml: not tied to one agent; exact tool name as that surface sees it
+auto:
+  exempt_tools: ["mcp__research-gateway__fetch"]
+
+# the agent's profile.yaml: add to the server's existing entry; bare tool name, hot-reloaded
+mcp_servers:
+  - name: research-gateway
+    compress_exempt_tools: ["fetch"]
+```
 
 **Code navigation for agents.** `mur code-nav setup --agent <name>` gives an
 agent structural search with ast-grep; add `--with-serena --project <repo>` for

@@ -167,10 +167,9 @@ pub(super) fn render_status(f: &mut Frame, app: &App, area: Rect) {
         // at-mention C3: the ordinal reads as the `@` address of this
         // conversation (`@mur#3`), so the chip shows `{agent}#{ordinal}`.
         let short = &meta.handle;
-        let chip = if meta.ordinal > 0 {
-            format!(" ⏵ {}#{} · {short} ", app.agent, meta.ordinal)
-        } else {
-            format!(" ⏵ {short} ")
+        let chip = match meta.address(&app.agent) {
+            Some(address) => format!(" ⏵ {address} · {short} "),
+            None => format!(" ⏵ {short} "),
         };
         lead.push(Lead::new(vec![Span::styled(chip, theme.accent)]));
     }

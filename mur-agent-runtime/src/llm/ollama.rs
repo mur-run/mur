@@ -216,6 +216,10 @@ impl LlmClient for OllamaClient {
         let mut stop_reason = StopReason::EndTurn;
         let mut activity = crate::llm::StreamActivity::from_env();
         let mut interrupted = false;
+        // Did the server say the reply was over (`"done": true`)? The body
+        // closing is not that: a proxy restart or a crashed server closes
+        // the socket cleanly part-way through a reply.
+        let mut finished = false;
         loop {
             // Bounded by silence, never by total time (#1287). The bound is
             // applied to the arrival of BYTES, not to anything reaching the
@@ -281,6 +285,7 @@ impl LlmClient for OllamaClient {
                         .await;
                 }
                 if v["done"].as_bool() == Some(true) {
+                    finished = true;
                     input_tokens = v["prompt_eval_count"].as_u64().unwrap_or(input_tokens);
                     output_tokens = v["eval_count"].as_u64().unwrap_or(output_tokens);
                     // `done_reason: "length"` = the `num_predict` ceiling cut
@@ -294,6 +299,17 @@ impl LlmClient for OllamaClient {
                 break;
             }
         }
+        // Ended without `done`, with text: cut off, as if it had gone quiet.
+        // With no text it stays the empty-stream error below, which the task
+        // runner retries; only an idle stream is a `Timeout`.
+        if !finished && !interrupted && !text.is_empty() {
+            tracing::warn!(
+                model = %self.model,
+                text_chars = text.chars().count(),
+                "ollama stream ended without done; the reply is cut off"
+            );
+            stop_reason = StopReason::Interrupted;
+        }
         if interrupted {
             // Nothing assembled means nothing reached the sink either, so a
             // retry cannot duplicate anything. `Timeout` is RetryThenAdvance
@@ -306,7 +322,8 @@ impl LlmClient for OllamaClient {
             // content and it is present. Keep it, marked.
             stop_reason = StopReason::Interrupted;
         }
-        if text.is_empty() {
+        // All thinking, cut off by `num_predict`: the caller handles `MaxTokens`.
+        if text.is_empty() && stop_reason != StopReason::MaxTokens {
             return Err(LlmError::InvalidResponse("empty streamed response".into()));
         }
         Ok(LlmResponse {
@@ -458,5 +475,29 @@ mod tests {
                 .starts_with("<project_instructions")
         );
         assert_eq!(out[2]["content"], "u1");
+    }
+
+    /// Same rule as the OpenAI client: all thinking, cut off, is `MaxTokens`.
+    #[tokio::test]
+    async fn a_reply_cut_off_while_thinking_is_not_an_empty_stream() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        let server = httpmock::MockServer::start_async().await;
+        let line = serde_json::json!({
+            "message": {"content": "", "thinking": "hm"},
+            "done": true,
+            "done_reason": "length",
+        });
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST);
+                then.status(200).body(format!("{line}\n"));
+            })
+            .await;
+        let client = super::OllamaClient::new(server.base_url(), "m".into());
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let resp = crate::llm::LlmClient::generate_stream(&client, Default::default(), tx)
+            .await
+            .unwrap();
+        assert_eq!(resp.stop_reason, crate::llm::StopReason::MaxTokens);
     }
 }

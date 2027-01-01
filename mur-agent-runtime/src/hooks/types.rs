@@ -27,7 +27,12 @@ pub type RunId = String; // ULID or task UUID
 pub struct HookCtx {
     pub agent_name: String,
     pub agent_uuid: String,
+    /// This runtime process: made once at boot, the same for every turn.
     pub run_id: RunId,
+    /// The turn a hook fires for: the id its model calls are reported under.
+    /// Set by the runner where a turn fires a hook; `None` on the boot
+    /// context, which belongs to no turn (startup, shutdown).
+    pub task_id: Option<String>,
     pub clock: Arc<dyn Clock>,
     pub telemetry: Arc<dyn TelemetryEmitter>,
     /// Per-agent home dir, e.g. `~/.mur/agents/<name>`. Empty path until
@@ -90,6 +95,7 @@ impl HookCtx {
             agent_name: "test".into(),
             agent_uuid: "00000000-0000-0000-0000-000000000000".into(),
             run_id: "test-run".into(),
+            task_id: None,
             clock: Arc::new(crate::companion::clock::SystemClock),
             telemetry: Arc::new(NoopTelemetryEmitter),
             agent_home: home,
@@ -110,6 +116,7 @@ impl HookCtx {
             agent_name: "test".into(),
             agent_uuid: "00000000-0000-0000-0000-000000000000".into(),
             run_id: "test-run".into(),
+            task_id: None,
             clock: Arc::new(crate::companion::clock::SystemClock),
             telemetry: Arc::new(NoopTelemetryEmitter),
             agent_home: PathBuf::new(),

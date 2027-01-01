@@ -94,7 +94,13 @@ pub(crate) async fn prepare_runtime(
 
     let telemetry_emitter: Arc<dyn TelemetryEmitter> =
         Arc::new(WriterTelemetryEmitter::new(writer.sender()));
-    let hook_chain = crate::hooks::builder::build_chain(&profile.inner, agent_home, &mur_home);
+    let live = live_profile.clone();
+    let hook_chain = crate::hooks::builder::build_chain(
+        &profile.inner,
+        agent_home,
+        &mur_home,
+        Arc::new(move || live.current()),
+    );
     let mcp_server_binaries = rule11_binaries(
         &profile.inner,
         &crate::sandbox::search_dirs::mcp_child_path(
@@ -138,6 +144,7 @@ pub(crate) async fn prepare_runtime(
         agent_name: profile.inner.name.clone(),
         agent_uuid: profile.inner.id.clone(),
         run_id: format!("supervisor-{}", uuid::Uuid::now_v7()),
+        task_id: None,
         clock: Arc::new(SystemClock),
         telemetry: telemetry_emitter.clone(),
         agent_home: agent_home.to_path_buf(),

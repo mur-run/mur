@@ -121,7 +121,7 @@ pub(super) const PERSIST_RETRY_STEP: Duration = Duration::from_millis(10);
 /// (`ERROR_ACCESS_DENIED`); that is transient. `op` hands its input back on
 /// failure (as `NamedTempFile::persist` does) so the next attempt can reuse
 /// it. `sleep` is injected so tests need not wait.
-pub(super) fn retry_permission_denied<S, T>(
+pub fn retry_permission_denied<S, T>(
     mut state: S,
     mut op: impl FnMut(S) -> Result<T, (std::io::Error, S)>,
     mut sleep: impl FnMut(Duration),

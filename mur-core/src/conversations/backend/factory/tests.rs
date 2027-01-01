@@ -316,9 +316,29 @@ async fn api_key_ref_takes_precedence_over_env() {
     // ref resolves → build succeeds even though api_key_env is unset
     assert!(build(&cfg).is_ok());
     envg.unset_var("MUR_TEST_REF_KEY");
-    // ref no longer resolves → error mentions the ref
+    // ref no longer resolves → error names the field to fix, but not what it
+    // holds: a key can be pasted after `env:`
     let err = format!("{:#}", build(&cfg).err().unwrap());
-    assert!(err.contains("MUR_TEST_REF_KEY"), "err was: {err}");
+    assert!(
+        err.contains("api_key_ref did not resolve"),
+        "err was: {err}"
+    );
+    assert!(!err.contains("MUR_TEST_REF_KEY"), "err was: {err}");
+}
+
+#[test]
+fn a_key_pasted_into_api_key_env_is_not_quoted() {
+    let cfg = BackendConfig {
+        provider: "anthropic".into(),
+        model: "claude-haiku-4-5".into(),
+        endpoint: None,
+        api_key_env: Some("sk-hunter2".into()),
+        api_key_ref: None,
+        timeout_secs: None,
+    };
+    let err = format!("{:#}", resolve_api_key(&cfg).unwrap_err());
+    assert!(!err.contains("hunter2"), "err was: {err}");
+    assert!(err.contains("claude-haiku-4-5"), "err was: {err}");
 }
 
 #[test]
@@ -501,4 +521,21 @@ async fn factory_for_stage_records_one_telemetry_line_after_retry_succeeds() {
     assert_eq!(rec.input_tokens, 3);
     assert_eq!(rec.output_tokens, 1);
     envg.unset_var("MUR_TEST_ANTHROPIC_KEY_I4");
+}
+
+/// The error is shown to the user and to agents; a `cmd:` ref can hold a token.
+#[cfg(unix)]
+#[test]
+fn a_key_ref_that_does_not_resolve_is_not_quoted() {
+    for (key_ref, why) in [
+        ("cmd:false --token=hunter2", "cmd failed with status 1"),
+        ("cmd:/nonexistent/vault --token=hunter2", "could not start"),
+        ("--token=hunter2", "invalid SecretRef syntax"),
+    ] {
+        let mut cfg = ollama_cfg("http://127.0.0.1:1", 1);
+        cfg.api_key_ref = Some(key_ref.into());
+        let e = format!("{:#}", resolve_api_key(&cfg).unwrap_err());
+        assert!(e.contains(why), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+    }
 }

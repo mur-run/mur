@@ -1,5 +1,5 @@
 name: video-analyze
-version: 0.1.0
+version: 0.2.0
 publisher: human:mur
 description: "Analyze a whole video — produce a structured summary, conclusions, or answer a question — from its captions, using the local model."
 category: media
@@ -17,9 +17,11 @@ content:
     - mode=summary (default): overview + key points.
     - mode=conclusions: deeper analysis / takeaways.
     - mode=qa with focus="<question>": answer from the transcript.
-    Cite the timestamps it returns. Analysis runs on the local model; fetching YouTube
-    captions contacts YouTube but uploads none of the user's own content. DRM streaming
-    services (Netflix etc.) cannot be analyzed — decline gracefully.
+    Cite the timestamps it returns. The captions are read by the local model; fetching
+    them for a YouTube link contacts YouTube. The summary becomes part of the
+    conversation, so the agent's own model sees it; if that is a cloud model, say so when
+    the user asks about privacy. DRM streaming services (Netflix etc.) cannot be
+    analyzed — decline gracefully.
 tags: [mur, media, video, analysis, builtin]
 triggers:
   - type: keyword

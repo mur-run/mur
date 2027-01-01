@@ -1,43 +1,322 @@
-//! Per-model default output ceiling from `models.yaml` (`max_tokens:`).
+//! The output-token ceiling each model call is sent with.
 //!
-//! Every task-runner call leaves `LlmRequest::max_tokens` unset, so the
-//! ceiling a model actually gets is whatever its provider client falls back
-//! to — a constant for Anthropic, nothing at all for OpenAI-protocol clients.
-//! That is too small for a thinking model at high effort (thinking and the
-//! reply share the one budget) and it could not be changed without a rebuild.
+//! Thinking and the reply share this one budget, so a ceiling below what the
+//! model can do cuts it off before it has written anything. The ceiling is the
+//! model's own maximum, from the first source that knows it:
 //!
-//! This wrapper fills the registry value into requests that did not choose
-//! their own, so a call site with a real reason for a small cap (a one-line
-//! translation, a short summary) keeps it. It sits in front of the provider
-//! client rather than inside each one: one rule, five providers, and a new
-//! provider inherits it without remembering to.
+//! 1. `max_tokens:` on the model's `models.yaml` entry.
+//! 2. The cached models.dev catalog, up to [`AUTO_CEILING`].
+//! 3. [`GUESSED_CEILING`], raised to [`AUTO_CEILING`] once a reply hits it.
+//!
+//! 2 applies only where sending a value helps, [`CEILING_REQUIRED`] and
+//! [`LOW_DEFAULT_VENDORS`]; 3 only where one must be sent, [`CEILING_REQUIRED`].
+//! Everyone else is left on the provider's own default.
+//! A provider that refuses a value is believed over all three, so a wrong
+//! catalog entry costs one free 400, not the agent.
+//!
+//! A request that names its own `max_tokens` (a one-line translation, a short
+//! summary) keeps it. This sits in front of the provider client rather than
+//! inside each one: one rule, and a new provider inherits it.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use mur_common::model::ModelEntry;
+use mur_model_catalog::{Catalog, CatalogCache};
 
-use super::{LlmClient, LlmError, LlmRequest, LlmResponse, StreamDelta};
+pub(crate) use super::anthropic::DEFAULT_MAX_TOKENS as GUESSED_CEILING;
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, RichMessage, StopReason, StreamDelta};
 
-struct DefaultMaxTokens {
-    inner: Arc<dyn LlmClient>,
-    max_tokens: u32,
+/// The most MUR asks for on its own. A runaway reply is billed up to the
+/// ceiling, so a model that can write more needs `max_tokens:` to do it.
+pub const AUTO_CEILING: u32 = 128_000;
+
+/// Providers whose API rejects a request without the field.
+const CEILING_REQUIRED: &[&str] = &["anthropic", "claude"];
+
+/// Vendors that stop well below the model's maximum when the field is absent.
+const LOW_DEFAULT_VENDORS: &[&str] = &["deepseek"];
+
+/// Bytes per token when checking that prompt and ceiling fit the window. Lower
+/// than the usual 4, so the prompt is over-counted rather than under-counted.
+const BYTES_PER_TOKEN: usize = 3;
+
+/// What one image counts as in that check, in bytes of text.
+const IMAGE_BYTES: usize = 15_000;
+
+/// Refusals one call may learn from: a named maximum, then an unnamed one.
+const MAX_REFUSALS: u32 = 2;
+
+/// In Anthropic's refusal of a prompt that leaves too little room: `input
+/// length and max_tokens exceed context limit: 150000 + 64000 > 200000, …`.
+const OVER_WINDOW: &str = "exceed context limit";
+
+static CATALOG: CatalogCache = CatalogCache::new();
+
+/// What providers' answers taught this process, per model. Process-wide
+/// because a fallback chain builds a new client for every request.
+static LEARNED: Mutex<BTreeMap<String, Learned>> = Mutex::new(BTreeMap::new());
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Learned {
+    /// A reply hit the guessed ceiling, so the guess was too small.
+    raise: bool,
+    /// The maximum the provider named when it refused a larger one.
+    max: Option<u32>,
+    /// The provider refused MUR's own choice without naming a maximum.
+    refused: bool,
 }
 
-impl DefaultMaxTokens {
-    fn fill(&self, mut req: LlmRequest) -> LlmRequest {
-        req.max_tokens.get_or_insert(self.max_tokens);
-        req
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Configured,
+    Catalog,
+    Guess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ceiling {
+    tokens: u32,
+    source: Source,
+    context: Option<u64>,
+}
+
+impl Ceiling {
+    /// The ceiling for this prompt: no more than the window has left, because
+    /// older models refuse a request whose prompt and ceiling exceed it. Never
+    /// less than [`GUESSED_CEILING`], which MUR always sent, and never applied
+    /// to a value the user chose.
+    fn fit(&self, req: &LlmRequest) -> u32 {
+        let Some(context) = self.context.filter(|_| self.source != Source::Configured) else {
+            return self.tokens;
+        };
+        let left = context.saturating_sub(prompt_tokens(req));
+        let left = u32::try_from(left).unwrap_or(u32::MAX);
+        self.tokens.min(left.max(GUESSED_CEILING))
+    }
+}
+
+fn prompt_tokens(req: &LlmRequest) -> u64 {
+    let messages: usize = req
+        .messages
+        .iter()
+        .map(|m| match m {
+            RichMessage::Text { content, .. } | RichMessage::TurnContext { content } => {
+                content.len()
+            }
+            RichMessage::ImageText { text, .. } => text.len() + IMAGE_BYTES,
+            RichMessage::ToolUse { text, calls } => {
+                text.as_deref().map_or(0, str::len)
+                    + calls
+                        .iter()
+                        .map(|c| c.input.to_string().len())
+                        .sum::<usize>()
+            }
+            RichMessage::ToolResults { results } => results
+                .iter()
+                .map(|r| r.content.len() + r.images.len() * IMAGE_BYTES)
+                .sum(),
+            RichMessage::TurnLedger { turn, memory } => {
+                crate::turn_ledger::render_memory(*turn, memory).len()
+            }
+        })
+        .sum();
+    let tools: usize = req
+        .tools
+        .iter()
+        .map(|t| t.description.len() + t.input_schema.to_string().len())
+        .sum();
+    ((messages + tools) / BYTES_PER_TOKEN) as u64
+}
+
+/// Decide the ceiling for `entry`. `None` = send no value.
+fn resolve(entry: &ModelEntry, catalog: Option<&Catalog>, learned: Learned) -> Option<Ceiling> {
+    let vendors = entry.catalog_vendors();
+    let listed = catalog.and_then(|c| vendors.iter().find_map(|v| c.limits(v, &entry.model)));
+    let required = CEILING_REQUIRED.contains(&entry.provider.as_str());
+    // After an unnamed refusal: less, or nothing where the API allows that.
+    let most = if learned.refused {
+        GUESSED_CEILING
+    } else {
+        AUTO_CEILING
+    };
+    let low_default = vendors
+        .iter()
+        .any(|v| LOW_DEFAULT_VENDORS.contains(&v.as_str()));
+    let wanted = required || (low_default && !learned.refused);
+    let maximum = listed.and_then(|l| l.output).filter(|_| wanted);
+    // A zero is a typo no provider accepts, so it counts as unset.
+    let (tokens, source) = if let Some(n) = entry.max_tokens.filter(|n| *n > 0) {
+        (n, Source::Configured)
+    } else if let Some(n) = maximum {
+        (u32::try_from(n).unwrap_or(most).min(most), Source::Catalog)
+    } else if required {
+        let n = if learned.raise { most } else { GUESSED_CEILING };
+        (n, Source::Guess)
+    } else {
+        return None;
+    };
+    Some(Ceiling {
+        tokens: learned.max.map_or(tokens, |m| tokens.min(m)),
+        source,
+        context: entry
+            .context_window
+            .or_else(|| listed.and_then(|l| l.context)),
+    })
+}
+
+fn model_key(entry: &ModelEntry) -> String {
+    let url = entry.base_url.as_deref().unwrap_or_default();
+    format!("{}|{url}|{}", entry.provider, entry.model)
+}
+
+fn learned(entry: &ModelEntry) -> Learned {
+    let all = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&model_key(entry)).copied().unwrap_or_default()
+}
+
+fn learn(entry: &ModelEntry, change: impl FnOnce(&mut Learned)) {
+    let mut all = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    change(all.entry(model_key(entry)).or_default());
+}
+
+fn ceiling_for(entry: &ModelEntry, mur_home: &Path) -> Option<Ceiling> {
+    resolve(entry, CATALOG.get(mur_home).as_deref(), learned(entry))
+}
+
+/// The ceiling MUR sends for `entry`, or `None` when it sends none.
+pub(crate) fn output_ceiling(entry: &ModelEntry, mur_home: &Path) -> Option<u32> {
+    ceiling_for(entry, mur_home).map(|c| c.tokens)
+}
+
+/// One line for `mur model show`: the ceiling and where it comes from.
+pub fn describe(entry: &ModelEntry, mur_home: &Path) -> String {
+    match ceiling_for(entry, mur_home) {
+        None => "the provider's default (MUR sends no limit)".into(),
+        Some(c) => {
+            let from = match c.source {
+                Source::Configured => "max_tokens in models.yaml",
+                Source::Catalog => "models.dev catalog",
+                Source::Guess => "default for an unlisted model, raised when a reply hits it",
+            };
+            format!("{} tokens per response ({from})", c.tokens)
+        }
+    }
+}
+
+/// Read the catalog now, so a sandbox that later hides the file does not matter.
+pub(crate) fn load_catalog(mur_home: &Path) {
+    CATALOG.get(mur_home);
+}
+
+/// The maximum in Anthropic's refusal: `max_tokens: 128001 > 128000, which is
+/// the maximum allowed number of output tokens for …`.
+fn named_maximum(body: &str) -> Option<u32> {
+    let rest = body.split_once("max_tokens: ")?.1.split_once(" > ")?.1;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// Learn from a refused request. Returns the most to ask for instead, or
+/// `None` when the refusal is not about a ceiling MUR may lower.
+fn learn_refusal(entry: &ModelEntry, source: Source, sent: u32, body: &str) -> Option<u32> {
+    if !body.contains("max_tokens") {
+        return None;
+    }
+    if let Some(m) = named_maximum(body).filter(|m| (1..sent).contains(m)) {
+        learn(entry, |l| l.max = Some(m));
+        return Some(m);
+    }
+    if source == Source::Configured {
+        return None;
+    }
+    // A full window is about this prompt. The next one may be shorter.
+    if !body.contains(OVER_WINDOW) {
+        learn(entry, |l| l.refused = true);
+    }
+    Some(GUESSED_CEILING)
+}
+
+struct OutputCeiling {
+    inner: Arc<dyn LlmClient>,
+    entry: ModelEntry,
+    mur_home: PathBuf,
+}
+
+impl OutputCeiling {
+    /// What to send with `req`, at most `most`, and who chose it. `None` when
+    /// the request names its own value or this model is sent none.
+    fn ask(&self, req: &LlmRequest, most: u32) -> Option<(u32, Source)> {
+        let ceiling =
+            ceiling_for(&self.entry, &self.mur_home).filter(|_| req.max_tokens.is_none())?;
+        Some((ceiling.fit(req).min(most), ceiling.source))
+    }
+
+    async fn call(
+        &self,
+        req: LlmRequest,
+        sink: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
+    ) -> Result<LlmResponse, LlmError> {
+        let mut asked = self.ask(&req, u32::MAX);
+        let mut refusals = 0;
+        loop {
+            let mut attempt = req.clone();
+            attempt.max_tokens = req.max_tokens.or(asked.map(|(n, _)| n));
+            tracing::debug!(model = %self.entry.model, max_tokens = attempt.max_tokens, ?asked);
+            let result = match &sink {
+                Some(s) => self.inner.generate_stream(attempt, s.clone()).await,
+                None => self.inner.generate(attempt).await,
+            };
+            let Some((sent, source)) = asked else {
+                return result;
+            };
+            match &result {
+                Err(LlmError::Rejected(_, body)) if refusals < MAX_REFUSALS => {
+                    let next = learn_refusal(&self.entry, source, sent, body)
+                        .map(|most| self.ask(&req, most));
+                    // A refusal is free and arrives before any output, so it is
+                    // safe to send the request again. It only helps with a
+                    // smaller value, or none.
+                    if let Some(next) = next
+                        && next.is_none_or(|(n, _)| n < sent)
+                    {
+                        tracing::warn!(
+                            model = %self.entry.model,
+                            sent,
+                            next = next.map(|(n, _)| n),
+                            "provider refused this output ceiling; trying a smaller one, or none"
+                        );
+                        asked = next;
+                        refusals += 1;
+                        continue;
+                    }
+                }
+                Ok(r) if r.stop_reason == StopReason::MaxTokens && source == Source::Guess => {
+                    learn(&self.entry, |l| l.raise = true);
+                }
+                _ => {}
+            }
+            return result;
+        }
     }
 }
 
 #[async_trait]
-impl LlmClient for DefaultMaxTokens {
+impl LlmClient for OutputCeiling {
     async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.inner.generate(self.fill(req)).await
+        self.call(req, None).await
     }
 
     fn model_name(&self) -> &str {
         self.inner.model_name()
+    }
+
+    fn output_ceiling(&self) -> Option<u32> {
+        output_ceiling(&self.entry, &self.mur_home)
     }
 
     async fn generate_stream(
@@ -45,103 +324,25 @@ impl LlmClient for DefaultMaxTokens {
         req: LlmRequest,
         sink: tokio::sync::mpsc::Sender<StreamDelta>,
     ) -> Result<LlmResponse, LlmError> {
-        self.inner.generate_stream(self.fill(req), sink).await
+        self.call(req, Some(sink)).await
     }
 }
 
-/// Wrap `inner` so requests without their own `max_tokens` get `configured`.
-///
-/// `None` returns `inner` untouched. `Some(0)` is treated as unset: no
-/// provider accepts a zero ceiling (Anthropic answers 400), so honouring it
-/// would turn a typo into an agent that fails every turn.
-pub(crate) fn with_default_max_tokens(
+/// Wrap `inner` so requests without their own `max_tokens` get this model's.
+pub(crate) fn with_output_ceiling(
     inner: Arc<dyn LlmClient>,
-    configured: Option<u32>,
+    entry: &ModelEntry,
+    mur_home: &Path,
 ) -> Arc<dyn LlmClient> {
-    match configured {
-        Some(0) => {
-            tracing::warn!(
-                model = inner.model_name(),
-                "models.yaml max_tokens: 0 ignored — the provider default applies"
-            );
-            inner
-        }
-        Some(max_tokens) => Arc::new(DefaultMaxTokens { inner, max_tokens }),
-        None => inner,
-    }
+    Arc::new(OutputCeiling {
+        inner,
+        entry: entry.clone(),
+        mur_home: mur_home.to_path_buf(),
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::llm::StopReason;
-    use std::sync::Mutex;
-
-    /// Records the `max_tokens` each call arrived with.
-    #[derive(Default)]
-    struct Recorder {
-        seen: Mutex<Vec<Option<u32>>>,
-    }
-
-    #[async_trait]
-    impl LlmClient for Recorder {
-        async fn generate(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-            self.seen.lock().unwrap().push(req.max_tokens);
-            Ok(LlmResponse {
-                text: String::new(),
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                model: "recorder".into(),
-                tool_calls: vec![],
-                stop_reason: StopReason::EndTurn,
-                registry_key: None,
-            })
-        }
-
-        fn model_name(&self) -> &str {
-            "recorder"
-        }
-    }
-
-    fn req(max_tokens: Option<u32>) -> LlmRequest {
-        LlmRequest {
-            max_tokens,
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn fills_an_unset_request_on_both_paths() {
-        let rec = Arc::new(Recorder::default());
-        let client = with_default_max_tokens(rec.clone(), Some(128_000));
-        client.generate(req(None)).await.unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        client.generate_stream(req(None), tx).await.unwrap();
-        assert_eq!(*rec.seen.lock().unwrap(), vec![Some(128_000); 2]);
-    }
-
-    /// A call site that asked for a small cap on purpose keeps it: the
-    /// registry value is a default, not a clamp in either direction.
-    #[tokio::test]
-    async fn an_explicit_request_value_wins() {
-        let rec = Arc::new(Recorder::default());
-        let client = with_default_max_tokens(rec.clone(), Some(128_000));
-        client.generate(req(Some(400))).await.unwrap();
-        assert_eq!(*rec.seen.lock().unwrap(), vec![Some(400)]);
-    }
-
-    #[tokio::test]
-    async fn unset_and_zero_leave_the_request_alone() {
-        for configured in [None, Some(0)] {
-            let rec = Arc::new(Recorder::default());
-            let client = with_default_max_tokens(rec.clone(), configured);
-            client.generate(req(None)).await.unwrap();
-            assert_eq!(*rec.seen.lock().unwrap(), vec![None], "{configured:?}");
-        }
-    }
-}
+mod tests;
 
 /// End to end through the real builder and the real provider clients: what
 /// matters is the JSON on the wire, not what the wrapper hands its inner.
@@ -211,6 +412,7 @@ pub(super) mod wire_tests {
             system_prompt: None,
         };
         let client = build_client_from_entry(&entry, &profile, std::path::Path::new("/tmp"))
+            .await
             .expect("loopback subscription entry builds");
         let server = tokio::spawn(capture_body(listener));
         // The server answers 400 on purpose, so the client's result is not

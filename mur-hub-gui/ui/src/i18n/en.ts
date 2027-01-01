@@ -1,11 +1,13 @@
 import { browserEn } from "./browser";
 import { hitlEn } from "./hitl";
+import { workEn } from "./work";
 import { sshEn } from "./ssh";
 
 export const en = {
   ...sshEn,
   ...browserEn,
   ...hitlEn,
+  ...workEn,
   "app.newAgent": "New Agent",
   "app.importAgent": "Import Agent",
   "app.importAgentTooltip": "Install an agent from a signed .muragent package",
@@ -952,9 +954,9 @@ export const en = {
   "fleet.settings.donePolicyRouter": "Router decides each iteration",
   "fleet.settings.donePolicyQueueEmpty": "Stop when the job queue is empty",
   "fleet.settings.donePolicyHintRouter":
-    "Costs one model call per iteration and can misjudge. The iteration cap, deadline and budget still bound the loop.",
+    "Costs one model call per iteration and can misjudge. Not allowed with a schedule: choose the job queue, or set a marker with `mur fleet set-loop`.",
   "fleet.settings.donePolicyHintQueueEmpty":
-    "Finishes as soon as an iteration finds nothing queued. Free and deterministic — the right choice for a fleet you feed with jobs.",
+    "Finishes as soon as an iteration finds nothing queued. Free and deterministic — the right choice for a fleet you feed with jobs. With nothing queued, a scheduled run does nothing.",
   "fleet.settings.donePolicyHintMarker":
     "Converges when a member emits this text on a line of its own. Set in fleet.yaml, alongside whatever teaches the agent to emit it.",
   "fleet.settings.nextRun": "Next auto-run",

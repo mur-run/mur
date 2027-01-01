@@ -1,5 +1,9 @@
 use super::*;
 
+/// What `mur agent create` runs an agent on when `--model` is not given:
+/// small, and local, so a first agent needs no key.
+pub const DEFAULT_MODEL: &str = "llama3.2:3b";
+
 pub fn cmd_create(
     name: &str,
     _no_interactive: bool,
@@ -27,7 +31,7 @@ pub fn cmd_create(
     );
 
     let display_name = display_name.unwrap_or_else(|| name.to_string());
-    let raw_model = model.unwrap_or_else(|| "llama3.2:3b".to_string());
+    let raw_model = model.unwrap_or_else(|| DEFAULT_MODEL.to_string());
     // E2 fix: support `provider/model` shorthand in --model. Explicit --provider
     // wins. Default provider is `ollama` for backward compatibility.
     //

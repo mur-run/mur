@@ -39,6 +39,14 @@ fn a_cached_secret_survives_its_path_becoming_unreachable() {
         .resolve_blocking()
         .expect("cached value must still resolve");
     assert_eq!(got.expose_secret(), "sk-test-value");
+
+    // The async path the LLM client builder awaits, on the same ref.
+    let got = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(r.resolve_cached())
+        .expect("cached value must still resolve");
+    assert_eq!(got.expose_secret(), "sk-test-value");
 }
 
 /// Negative control for the above: WITHOUT caching, the same ref fails once

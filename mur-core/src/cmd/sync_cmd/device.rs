@@ -1,4 +1,4 @@
-use super::workflow_pull::{HeldBack, apply_pulled};
+use super::workflow_pull::{HeldBack, pull_workflows};
 use super::*;
 
 /// Run device sync (cloud API or git pull/commit/push) based on config.
@@ -245,10 +245,10 @@ async fn device_sync_inner(
                     if !quiet {
                         eprintln!("  ☁ Pulling workflows...");
                     }
-                    match crate::cmd::remote_workflows::fetch_all(&client, server_url, &token).await
+                    match pull_workflows(&mur_dir, &client, server_url, &token, user_id.as_deref())
+                        .await
                     {
-                        Ok(data) => {
-                            let report = apply_pulled(&mur_dir, &data, user_id.as_deref())?;
+                        Ok(report) => {
                             report.print(quiet);
                             *held_back = HeldBack::Names(report.not_applied().collect());
                         }
@@ -437,8 +437,9 @@ async fn device_sync_inner(
                     // Also push unsynced workflows
                     match push_unsynced_workflows(server_url, &token, quiet, held_back).await {
                         // Said even when quiet: these uploads did not happen.
-                        Ok(held) => {
-                            if let Some(notice) = held_back.notice(&held) {
+                        Ok(not_pushed) => {
+                            let held = held_back.notice(&not_pushed.held);
+                            for notice in held.into_iter().chain(not_pushed.refused_notice()) {
                                 eprintln!("{notice}");
                             }
                         }

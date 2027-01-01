@@ -276,7 +276,7 @@ fn an_empty_delegate_reply_is_still_a_failure() {
 /// Every guard the runtime can apply to itself, not just the one observed.
 #[test]
 fn every_guard_stop_reason_fails_the_step() {
-    for reason in ["loop_detected", "stuck", "deadline", "iteration_ceiling"] {
+    for reason in crate::executor::triage_calibration::GUARD_STOPS {
         let task = serde_json::json!({
             "id": "t1",
             "messages": [{"role":"agent","parts":[{"kind":"text","text":"summary"}]}],
@@ -284,7 +284,7 @@ fn every_guard_stop_reason_fails_the_step() {
         });
         let r = delegate_result(&task, "s", 1);
         assert!(!r.success, "{reason} must fail the step");
-        assert!(r.output_text.contains(reason), "{reason} must be named");
+        assert!(r.output_text.contains(*reason), "{reason} must be named");
     }
 }
 

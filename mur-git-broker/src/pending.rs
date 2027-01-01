@@ -634,6 +634,13 @@ impl PendingStore {
         Ok(n as u64)
     }
 
+    /// Test seam: panic with the store locked, which poisons the lock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn panic_while_locked_for_test(&self) -> ! {
+        let _guard = self.lock();
+        panic!("panicked while the pending store was locked");
+    }
+
     /// Test seam: set a state without going through `ALLOWED_EDGES`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn force_state_for_test(&self, key: &RequestKey, s: State) -> Result<(), BrokerError> {

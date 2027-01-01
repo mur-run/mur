@@ -135,12 +135,12 @@ export function PresetImportModal({ isOpen, onClose }: Props) {
           )}
 
           {status && (
-            <p style={{ marginTop: 12, color: "var(--color-success, #4caf50)", fontSize: 13 }}>
+            <p style={{ marginTop: 12, color: "var(--text-success)", fontSize: 13 }}>
               {status}
             </p>
           )}
           {error && (
-            <p style={{ marginTop: 12, color: "var(--color-error, #f44336)", fontSize: 13 }}>
+            <p style={{ marginTop: 12, color: "var(--text-danger)", fontSize: 13 }}>
               {error}
             </p>
           )}

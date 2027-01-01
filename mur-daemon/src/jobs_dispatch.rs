@@ -28,57 +28,45 @@ use mur_track::jobs_dispatch_request::{
 /// describe the daemon handoff, not the kind of run. The heartbeat is written
 /// by the fleet sweep alone; this loop shares its tick period.
 pub fn spawn(mur_dir: PathBuf) {
-    tokio::spawn(async move {
-        let dir = mur_dir.join(JOBS_DISPATCH_REQUEST_DIR);
-        loop {
-            // Re-read every pass: the allowlists are the user's to change at
-            // any time, and a revoked agent must stop launching immediately.
-            let cfg = Config::try_load(&mur_dir.join("config.yaml"));
-            // Same clamped period as the fleet sweep (#2547): it shares the tick.
-            let period = cfg
-                .as_ref()
-                .map(|c| c.fleet_dispatch.effective_poll_secs())
-                .unwrap_or_else(|_| {
-                    mur_common::config::FleetDispatchConfig::default().effective_poll_secs()
-                });
-            match &cfg {
-                Ok(cfg) => {
-                    if let Err(e) = sweep(&mur_dir, &dir, cfg, &crate::fleet_dispatch::mur_bin()) {
-                        tracing::warn!(error = %e, "jobs-dispatch sweep failed");
-                    }
-                }
-                // Unreadable config = no allowlist = nothing may launch. The
-                // requests stay queued and expire on their freshness window.
-                Err(e) => {
-                    tracing::warn!(error = %e, "jobs-dispatch: config unreadable; not sweeping")
+    crate::supervise::spawn("jobs-dispatch", move || run(mur_dir.clone()));
+}
+
+async fn run(mur_dir: PathBuf) {
+    let dir = mur_dir.join(JOBS_DISPATCH_REQUEST_DIR);
+    loop {
+        // Re-read every pass: the allowlists are the user's to change at
+        // any time, and a revoked agent must stop launching immediately.
+        let cfg = Config::try_load(&mur_dir.join("config.yaml"));
+        // Same clamped period as the fleet sweep (#2547): it shares the tick.
+        let period = cfg
+            .as_ref()
+            .map(|c| c.fleet_dispatch.effective_poll_secs())
+            .unwrap_or_else(|_| {
+                mur_common::config::FleetDispatchConfig::default().effective_poll_secs()
+            });
+        match &cfg {
+            Ok(cfg) => {
+                if let Err(e) = sweep(&mur_dir, &dir, cfg, &crate::fleet_dispatch::mur_bin()) {
+                    tracing::warn!(error = %e, "jobs-dispatch sweep failed");
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(period)).await;
+            // Unreadable config = no allowlist = nothing may launch. The
+            // requests stay queued and expire on their freshness window.
+            Err(e) => {
+                tracing::warn!(error = %e, "jobs-dispatch: config unreadable; not sweeping")
+            }
         }
-    });
+        tokio::time::sleep(std::time::Duration::from_secs(period)).await;
+    }
 }
 
 /// One pass over the request inbox. `pub` for the end-to-end test.
 pub fn sweep(mur_dir: &Path, dir: &Path, cfg: &Config, mur_bin: &Path) -> anyhow::Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
-        .collect();
-    paths.sort();
-    for path in paths {
-        // Single-shot either way: a rejected request must not be retried
-        // forever. A launched one lives on as the daemon's own serialized
-        // copy, so the inbox file is never needed again.
-        let verdict = process_one(mur_dir, &path, cfg, mur_bin);
-        let _ = std::fs::remove_file(&path);
-        if let Err(e) = verdict {
-            tracing::warn!(request = %path.display(), error = %format!("{e:#}"), "jobs dispatch request rejected");
-        }
-    }
-    Ok(())
+    // A launched request lives on as the daemon's own serialized copy, so the
+    // inbox file is never needed again.
+    crate::request_inbox::drain(dir, "jobs dispatch", |path| {
+        process_one(mur_dir, path, cfg, mur_bin)
+    })
 }
 
 fn process_one(mur_dir: &Path, path: &Path, cfg: &Config, mur_bin: &Path) -> anyhow::Result<()> {

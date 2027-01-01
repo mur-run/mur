@@ -3,6 +3,10 @@
 
 use crate::llm::{LlmError, LlmResponse, StopReason, StreamDelta, ToolCallResult};
 
+/// The wire `stop_reason` of a reply that filled the context window before it
+/// reached `max_tokens`.
+const CONTEXT_FULL: &str = "model_context_window_exceeded";
+
 /// The wire `stop_reason` of a reply the model declined to give.
 pub(super) const STOP_REASON_REFUSAL: &str = "refusal";
 
@@ -201,6 +205,7 @@ pub(super) fn apply_sse_event(acc: &mut StreamAccum, v: &serde_json::Value) -> O
                 acc.stop_reason = match sr {
                     "tool_use" => StopReason::ToolUse,
                     "max_tokens" => StopReason::MaxTokens,
+                    CONTEXT_FULL => StopReason::ContextFull,
                     _ => StopReason::EndTurn,
                 };
             }
@@ -288,6 +293,16 @@ fn refusal_error(
 /// surfacing a raw protocol error.
 /// `interrupted` = the stream stopped sending rather than ending (#1287).
 ///
+/// A reply with content whose stream ended without a `stop_reason` is cut off
+/// too. The body closing is not the model finishing: a proxy restart or an
+/// upstream crash closes the socket cleanly part-way through a reply, and the
+/// HTTP client reports that as a normal end of body. Only the `stop_reason`
+/// in `message_delta` says the model was done. `message_stop` is not asked
+/// for: it carries nothing, and a reply that has its `stop_reason` is complete
+/// without it. A stream with no content at all is left to the branch below,
+/// whose error text carries the evidence and is what the task runner retries
+/// on.
+///
 /// Nothing special is needed to protect a half-emitted tool call: `cur_tool`
 /// is committed to `acc.tool_calls` only at `content_block_stop`, so a call
 /// interrupted mid-arguments is already absent. The model is then told plainly
@@ -316,8 +331,7 @@ pub(super) fn finish_stream(
             error => Err(error),
         };
     }
-    if acc.text.is_empty() && acc.tool_calls.is_empty() && acc.stop_reason != StopReason::MaxTokens
-    {
+    if acc.text.is_empty() && acc.tool_calls.is_empty() && !acc.stop_reason.hit_limit() {
         // An interruption with nothing assembled is a timeout, not a malformed
         // response: `classify` makes `Timeout` RetryThenAdvance and
         // `InvalidResponse` Stop, and nothing reached the sink to duplicate.
@@ -336,7 +350,20 @@ pub(super) fn finish_stream(
         tracing::debug!(model = %model, "{msg}");
         return Err(LlmError::InvalidResponse(msg));
     }
-    let stop_reason = if interrupted {
+    // `acc.stop_reason` starts as `EndTurn`, so without this a reply the
+    // model never finished would be handed on as a finished one.
+    let unfinished = acc.diag.raw_stop_reason.is_none();
+    if unfinished && !interrupted {
+        tracing::warn!(
+            model = %model,
+            blocks = acc.diag.blocks,
+            text_chars = acc.text.chars().count(),
+            tool_calls = acc.tool_calls.len(),
+            error = acc.diag.error.as_deref().unwrap_or(""),
+            "anthropic stream ended without a stop_reason; the reply is cut off"
+        );
+    }
+    let stop_reason = if interrupted || unfinished {
         StopReason::Interrupted
     } else {
         acc.stop_reason
@@ -398,6 +425,7 @@ pub(super) fn parse_response_body(
     let stop_reason = match v["stop_reason"].as_str() {
         Some("tool_use") => StopReason::ToolUse,
         Some("max_tokens") => StopReason::MaxTokens,
+        Some(CONTEXT_FULL) => StopReason::ContextFull,
         _ => StopReason::EndTurn,
     };
 

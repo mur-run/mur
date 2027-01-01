@@ -43,6 +43,7 @@ impl TaskRunner {
              now without asking. If everything is genuinely done, or the next step needs a \
              decision only the user can make, say so plainly and end the turn.";
         let mut withdrawn_calls = 0usize;
+        let mut cut_offs = 0u32;
         // Seed with prior conversation threaded via `context.task_id` so the
         // model has multi-turn memory; this turn's tool scaffolding is appended
         // below and stays ephemeral (never persisted into chat memory).
@@ -192,11 +193,14 @@ impl TaskRunner {
             // momentary network/proxy blip (sometimes surfacing as a totally
             // blank agent reply), so retry the call ONCE. Any other error type,
             // or a second consecutive empty-stream, propagates as before.
-            let resp = {
+            let (resp, call_took) = {
                 let mut attempt = 0u8;
                 let mut rate_limit_attempt = 0u8;
                 loop {
                     let req_try = req.clone();
+                    // Per attempt: a retried call reports the time of the
+                    // attempt that answered, not the waits before it.
+                    let asked = std::time::Instant::now();
                     let result = match &sink {
                         Some(s) if bubble_has_text => {
                             let (tx, fwd) = separated(s.clone());
@@ -210,7 +214,7 @@ impl TaskRunner {
                         None => crate::llm::generate_unattended(client, req_try).await,
                     };
                     match result {
-                        Ok(r) => break r.with_distinct_call_ids(),
+                        Ok(r) => break (r.with_distinct_call_ids(), asked.elapsed()),
                         // Checked before the blip retry: asking the same
                         // question again only gets the same silence (turn 243).
                         Err(LlmError::InvalidResponse(ref msg))
@@ -294,13 +298,8 @@ impl TaskRunner {
                 bubble_has_text = true;
             }
 
-            self.cumulative_input_tokens
-                .fetch_add(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
-            self.last_input_tokens
-                .store(resp.input_tokens, std::sync::atomic::Ordering::Relaxed);
-            self.cumulative_output_tokens
-                .fetch_add(resp.output_tokens, std::sync::atomic::Ordering::Relaxed);
-            super::turn_models::record(&resp);
+            self.record_llm_call(task_id, &resp, call_took, Vec::new())
+                .await;
 
             // Before anything can run a tool or, under `autonomy: continue`,
             // send the declined request again.
@@ -311,21 +310,11 @@ impl TaskRunner {
                     .await;
             }
 
-            // Truncation guard: a turn that hit the output-token ceiling AND
-            // carries tool_calls was cut off MID-tool_use — the tool_use
-            // `input` JSON is incomplete, so executing it (or appending it to
-            // history and re-looping) just replays a malformed call and trips
-            // the doom-loop guard. The same ceiling can also be hit while the
-            // model is still inside a thinking block, before any text or
-            // tool_use ever started — text and tool_calls both empty. Either
-            // way there's nothing usable to show or execute, so append a
-            // user-role guidance message and continue so the model can recover
-            // with a shorter, well-formed turn. This counts toward the
-            // iteration budget; the iteration cap + doom-loop guard remain the
-            // backstops against a model that truncates forever.
-            if resp.stop_reason == StopReason::MaxTokens
-                && (!resp.tool_calls.is_empty() || resp.text.is_empty())
-            {
+            // Cut off at the output limit with nothing usable: a tool call whose
+            // `input` is incomplete, or thinking alone. Running or replaying the
+            // call would only trip the doom-loop guard, so tell the model.
+            if let Some(guidance) = output_limit::guidance(&resp, client.output_ceiling()) {
+                self.report_cut_off(task_id, &resp, bounds.attended);
                 if !resp.text.is_empty() {
                     history.push(RichMessage::Text {
                         role: "assistant".into(),
@@ -334,15 +323,23 @@ impl TaskRunner {
                 }
                 history.push(RichMessage::Text {
                     role: "user".into(),
-                    content: "Your previous response reached the output token limit \
-                              and was truncated mid tool-call. Produce a shorter \
-                              response, or write large files in smaller pieces \
-                              (append in multiple steps)."
-                        .into(),
+                    content: guidance,
                 });
                 iteration += 1;
-                continue;
+                cut_offs += 1;
+                if cut_offs < output_limit::CUT_OFF_LIMIT {
+                    continue;
+                }
+                let reason = LoopStop::OutputLimit;
+                let msg = self
+                    .graceful_exit(
+                        task_id, client, &history, reason, &ledger, iteration, &progress,
+                    )
+                    .await;
+                let iterations = iteration;
+                return Ok((msg, Some(LoopExit { reason, iterations })));
             }
+            cut_offs = 0;
 
             // A max_tokens stop that reaches this point carries usable text
             // and no tool calls (both other combinations were handled above):
@@ -351,7 +348,7 @@ impl TaskRunner {
             // persisted history — instead of passing truncated text off as a
             // complete answer (#715).
             let mut resp = resp;
-            if resp.truncated_by_max_tokens() {
+            if resp.stop_reason.hit_limit() {
                 self.mark_max_tokens_truncation(task_id, &mut resp);
                 if let Some(s) = &sink {
                     let _ = s
@@ -467,7 +464,9 @@ impl TaskRunner {
                 }
                 ledger.iterations = iteration;
                 ledger.stop = match resp.stop_reason {
-                    StopReason::MaxTokens => crate::turn_ledger::StopKind::MaxTokens,
+                    StopReason::MaxTokens | StopReason::ContextFull => {
+                        crate::turn_ledger::StopKind::MaxTokens
+                    }
                     // Not `EndTurn`: nothing ended the turn, the stream went
                     // quiet. The ledger is a durable audit record and this is
                     // the only place that distinction survives.

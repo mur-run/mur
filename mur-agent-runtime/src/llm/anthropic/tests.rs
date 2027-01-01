@@ -478,10 +478,13 @@ fn finish_stream_allows_empty_text_when_truncated_mid_thinking() {
     // thinking block, before any text or tool_use block starts, must not
     // be treated as a malformed response — it should come back as a
     // (textless) MaxTokens result so task_runner can retry with guidance.
-    let acc = StreamAccum {
-        stop_reason: StopReason::MaxTokens,
-        ..StreamAccum::default()
-    };
+    // Fed as the event the wire carries: a stop reason is known only from
+    // `message_delta`, and a stream that never sent one was cut off.
+    let mut acc = StreamAccum::default();
+    apply_sse_event(
+        &mut acc,
+        &json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}),
+    );
     let resp = finish_stream(acc, "claude-x".into(), false).expect("should not error");
     assert_eq!(resp.text, "");
     assert!(resp.tool_calls.is_empty());
@@ -1222,4 +1225,22 @@ fn pinned_block_is_not_in_system_text() {
     let (sys, _convo, _) = rich_messages_to_anthropic(&msgs);
     let sys = sys.expect("system text");
     assert!(!sys.contains("<project_instructions"), "{sys}");
+}
+
+/// A full context window cuts a reply off as `max_tokens` does, for another
+/// reason.
+#[test]
+fn a_full_context_window_counts_as_cut_off() {
+    let reason = "model_context_window_exceeded";
+    let mut acc = StreamAccum::default();
+    apply_sse_event(
+        &mut acc,
+        &json!({"type": "message_delta", "delta": {"stop_reason": reason}}),
+    );
+    let resp = finish_stream(acc, "claude-x".into(), false).expect("not an empty stream");
+    assert_eq!(resp.stop_reason, StopReason::ContextFull);
+    let mut body = ok_message();
+    body["stop_reason"] = json!(reason);
+    let (_, _, stop_reason) = parse_response_body(&body).unwrap();
+    assert_eq!(stop_reason, StopReason::ContextFull);
 }

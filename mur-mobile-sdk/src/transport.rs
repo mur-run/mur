@@ -211,17 +211,21 @@ async fn run_frame_loop<S, E>(
                             Ok(ServerFrame::Paired { agent, confirm }) => {
                                 // Proof enrollment: authenticate the daemon by
                                 // verifying its confirm MAC before trusting pairing.
-                                if let (Some(ctx), Some((wid, did, nonce))) = (&enroll_ctx, &pending_confirm) {
-                                    let expect = mur_common::mobile::pair_proof(
-                                        ctx.token.as_bytes(),
-                                        &mur_common::mobile::pair_transcript(
-                                            mur_common::mobile::PAIR_ROLE_DAEMON_TO_PHONE,
-                                            ctx.proto, &ctx.agent, wid, did, &ctx.pubkey, nonce));
-                                    if !mur_common::mobile::ct_verify(&expect, &confirm) {
-                                        emit(MobileEvent::Error { message: "daemon confirmation failed — possible MITM".to_string() });
-                                        emit(MobileEvent::Disconnected { reason: "bad confirm".to_string() });
-                                        break;
-                                    }
+                                // One that skipped the challenge has proved nothing.
+                                let confirmed = |ctx: &EnrollCtx| {
+                                    pending_confirm.as_ref().is_some_and(|(wid, did, nonce)| {
+                                        let expect = mur_common::mobile::pair_proof(
+                                            ctx.token.as_bytes(),
+                                            &mur_common::mobile::pair_transcript(
+                                                mur_common::mobile::PAIR_ROLE_DAEMON_TO_PHONE,
+                                                ctx.proto, &ctx.agent, wid, did, &ctx.pubkey, nonce));
+                                        mur_common::mobile::ct_verify(&expect, &confirm)
+                                    })
+                                };
+                                if enroll_ctx.as_ref().is_some_and(|ctx| !confirmed(ctx)) {
+                                    emit(MobileEvent::Error { message: "daemon confirmation failed — possible MITM".to_string() });
+                                    emit(MobileEvent::Disconnected { reason: "bad confirm".to_string() });
+                                    break;
                                 }
                                 paired = true;
                                 emit(MobileEvent::Connected { transport: "lan".to_string(), agent });
@@ -235,6 +239,11 @@ async fn run_frame_loop<S, E>(
                                 // Reconnect challenge: sign the daemon's nonce and
                                 // answer with a ResumeProof. Only valid when resuming.
                                 match &resume_signer {
+                                    Some(_) if !mur_common::mobile::is_resume_nonce(&nonce) => {
+                                        emit(MobileEvent::Error { message: "bad challenge — possible MITM".to_string() });
+                                        emit(MobileEvent::Disconnected { reason: "bad challenge".to_string() });
+                                        break;
+                                    }
                                     Some(sign) => {
                                         let proof = ClientFrame::ResumeProof { envelope: sign(&nonce) };
                                         match serde_json::to_string(&proof) {
@@ -507,6 +516,92 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Run a phone against a server that answers its first frame with `answer`.
+    /// Returns what the phone sent next, and what the app was told.
+    async fn meet(
+        answer: ServerFrame,
+        signer: Option<ResumeSigner>,
+        enroll: Option<EnrollCtx>,
+    ) -> (Option<ClientFrame>, Vec<MobileEvent>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            let text = serde_json::to_string(&answer).unwrap();
+            ws.send(Message::Text(text.into())).await.unwrap();
+            match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str(&t).ok(),
+                _ => None,
+            }
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let (_commands, rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = ClientFrame::Resume {
+            pubkey: "zPHONE".to_string(),
+            agent: "mur".to_string(),
+        };
+        run_lan(
+            "127.0.0.1".to_string(),
+            port,
+            "/".to_string(),
+            hello,
+            signer,
+            enroll,
+            rx,
+            move |e| seen.lock().unwrap().push(e),
+        )
+        .await;
+        let events = events.lock().unwrap().clone();
+        (server.await.unwrap(), events)
+    }
+
+    /// Requests are signed with the same key. A server that could choose the
+    /// bytes would have an approval signed for it.
+    #[tokio::test]
+    async fn a_phone_signs_only_a_resume_nonce() {
+        let id = mur_common::identity::AgentIdentity::generate();
+        let signer: ResumeSigner = Arc::new(move |nonce| {
+            mur_common::bridge::envelope::sign_payload(nonce.as_bytes().to_vec(), &id, 1)
+        });
+        let request = r#"{"jsonrpc":"2.0","method":"channel/hitl_respond"}"#;
+        for (nonce, signed) in [
+            (request.to_string(), false),
+            (uuid::Uuid::new_v4().to_string(), true),
+        ] {
+            let challenge = ServerFrame::Challenge {
+                nonce: nonce.clone(),
+            };
+            let (sent, _) = meet(challenge, Some(signer.clone()), None).await;
+            let proof = matches!(sent, Some(ClientFrame::ResumeProof { .. }));
+            assert_eq!(proof, signed, "{nonce}");
+        }
+    }
+
+    /// A server that says "paired" without the challenge never showed that it
+    /// knows the token from the QR.
+    #[tokio::test]
+    async fn enrolling_needs_the_macs_proof() {
+        let ctx = EnrollCtx {
+            token: "t".to_string(),
+            expected_did: "zMAC".to_string(),
+            proto: 2,
+            agent: "mur".to_string(),
+            pubkey: "zPHONE".to_string(),
+        };
+        let paired = ServerFrame::Paired {
+            agent: "mur".to_string(),
+            confirm: Vec::new(),
+        };
+        let (_, events) = meet(paired, None, Some(ctx)).await;
+        let connected = |e: &MobileEvent| matches!(e, MobileEvent::Connected { .. });
+        assert!(!events.iter().any(connected), "{events:?}");
+    }
 
     fn list(payload: serde_json::Value) -> Vec<crate::ChannelListItem> {
         let out = std::cell::RefCell::new(None);

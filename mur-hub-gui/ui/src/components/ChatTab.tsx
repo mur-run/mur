@@ -12,6 +12,7 @@ import { HitlCard } from "./HitlCard";
 import { Markdown } from "./Markdown";
 import type { AgentDetail, HitlBatchPayload, HitlRequest, PermissionsView } from "../types";
 import { expandBatch, groupBatches } from "./hitlModel";
+import { useChatApprovals } from "./useChatApprovals";
 import { ProposalChip } from "./ProposalChip";
 import { chipReducer, NO_CHIP, PROPOSAL_EVENT, type ProposalChipPayload } from "./proposalChipModel";
 
@@ -270,8 +271,9 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
   // Mirrors `busy` so the `channel-updated` listener can read the live in-flight
   // state without re-subscribing (a stale closure would skip the guard).
   const busyRef = useRef(false);
-  const endRef = useRef<HTMLDivElement>(null);
   const thinkRef = useRef<HTMLDivElement>(null);
+  const chat = `${agentName}/${channelId ?? ""}`;
+  const approvals = useChatApprovals(agentName, chat, hitlRequests, { messages, busy, streaming });
 
   // Keep the busy mirror in sync for the channel-updated listener's guard.
   useEffect(() => {
@@ -365,17 +367,14 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
     };
   }, [agentName]);
 
-  // Keep the latest content in view.
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, busy, streaming]);
-
   async function send() {
     const text = input.trim();
     if (!text || busy) return;
     setInput("");
-    // Sending moves the conversation on; the old proposal no longer applies.
+    // Sending moves the conversation on; the old proposal no longer applies, and
+    // an approval left open by a stopped turn must not hold the log.
     chipDispatch({ type: "dismiss" });
+    approvals.release(chat);
     setMessages((m) => [...m, { role: "user", text }]);
     setBusy(true);
     streamingRef.current = "";
@@ -416,6 +415,8 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
       thinkingRef.current = "";
       currentTaskIdRef.current = null;
       setBusy(false);
+      // Nor may what a finished turn left open, in the conversation it was in.
+      approvals.release(chat);
     }
   }
 
@@ -465,13 +466,18 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
 
   function handleTextareaChange(e: React.ChangeEvent<HTMLTextAreaElement>) {
     setInput(e.target.value);
+    // While the field is measured it is one line high, and the log so much taller.
+    // At its end, WebKit scrolls the log for that moment and leaves it there.
+    const log = approvals.logProps.ref.current;
+    const top = log?.scrollTop ?? 0;
     e.target.style.height = "auto";
     e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
+    if (log && log.scrollTop !== top) log.scrollTop = top;
   }
 
   return (
     <div className="chat">
-      <div className="chat__log">
+      <div className="chat__log" {...approvals.logProps}>
         {idle && (
           <div className="chat__empty-wrap">
             <p className="chat__empty">{t("chat.empty", { name: displayName })}</p>
@@ -532,11 +538,13 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
             {group.map((req) => (
               // A chat is only open against a running agent, so a profile write
               // made from here always needs the restart to land.
-              <HitlCard key={req.hitl_id} request={req} perms={perms} isRunning={true} />
+              <div key={req.hitl_id} data-hitl-id={req.hitl_id}>
+                <HitlCard request={req} perms={perms} isRunning={true} {...approvals.cardProps(req)} />
+              </div>
             ))}
           </div>
         ))}
-        <div ref={endRef} />
+        <div ref={approvals.endRef} />
       </div>
       {aboveCompose}
       <ProposalChip key={chipSeq} agentName={agentName} state={chip} dispatch={chipDispatch} />

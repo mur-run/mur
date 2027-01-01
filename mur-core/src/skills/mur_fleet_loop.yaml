@@ -26,7 +26,8 @@ content:
 
     The loop converges only when a member emits the marker alone on its
     own line during that run. `--done-when queue-empty` converges as soon
-    as an iteration finds the job queue drained, with no LLM call. If
+    as an iteration finds the job queue drained, with no LLM call. A run's
+    own `--goal` is done once, after the queued jobs, before it ends. If
     `--done-when` is unset, the router judges DONE vs CONTINUE each
     iteration, fail-safe defaulting to continue.
 
@@ -47,12 +48,21 @@ content:
 
     ## Unattended autorun
 
-    - `mur fleet set-loop <name> --trigger interval:30m|"cron:0 9 * * 1-5" --budget-usd 3`
+    - `mur fleet set-loop <name> --trigger interval:30m|"cron:0 9 * * 1-5" --done-when "marker:DONE" --budget-usd 3`
 
-    Autorun requires a safety triad: `MUR_FLEET_AUTORUN=1` (or config
-    `fleet.autorun: true`) AND a per-fleet budget greater than 0 AND the
-    fleet not stopped. A `.last_run` stamp tracks intervals; cron fleets
-    are baseline-stamped on first sight so they never fire spuriously the
-    moment autorun is enabled.
+    Autorun requires all of these: `MUR_FLEET_AUTORUN=1` (or config
+    `fleet.autorun: true`), limits that resolve (the built-in deadline is
+    enough), a fleet that is not stopped, and a `done_when` the loop can
+    check itself: `marker:<TEXT>`, or `queue-empty` for a fleet that only
+    runs queued jobs. `set-loop` refuses a schedule without one, and
+    `mur fleet status <name>` says why a schedule does not start a fleet.
+    With a marker, a final report under 200 characters (the default
+    minimum) does not end the run, which can then repeat until a limit
+    stops it: add `--min-synthesis-chars 0` for a fleet whose reports are
+    that short.
+
+    A `.last_run` stamp tracks intervals; cron fleets are baseline-stamped
+    on first sight so they never fire spuriously the moment autorun is
+    enabled.
 
     Ground truth: mur <cmd> --help · Full tutorial: https://app.mur.run/tutorials/mur-daily-jobs-cookbook.html

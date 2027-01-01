@@ -224,7 +224,8 @@ impl StopKind {
             }
             StopKind::StreamInterrupted => {
                 "the model stopped sending mid-reply — ask it again; if this repeats on a slow \
-                 local model, raise MUR_LLM_IDLE_TIMEOUT_SECS for that agent"
+                 local model, raise MUR_LLM_IDLE_TIMEOUT_SECS for that agent; if the connection \
+                 closed instead, the agent log says so"
                     .to_string()
             }
             StopKind::LlmFailedAfterOutput { error }

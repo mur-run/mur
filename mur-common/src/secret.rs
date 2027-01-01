@@ -40,6 +40,12 @@ pub enum SecretError {
     FileMode(String),
     #[error("decrypt {0}")]
     AgeDecrypt(String),
+    #[error("read age identity {path}: {source}")]
+    AgeIdentityRead {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("cmd {cmd} exited with {status}")]
     Cmd { cmd: String, status: i32 },
     /// The command produced no usable exit code or output: it never started,
@@ -52,15 +58,31 @@ pub enum SecretError {
 }
 
 impl SecretError {
-    /// The failure reason, safe to log. `Display` for a `cmd:` failure (and
-    /// for a `cmd:` spec that does not parse) carries the full command line,
-    /// which is where an inline credential lives; those lose the text here.
+    /// The failure reason, safe to log or to put in a conversation. It never
+    /// quotes the reference, which `Display` does: a `cmd:` line can hold a
+    /// token, and a key can be pasted after any prefix (`env:sk-...`). The
+    /// caller says which entry the reference belongs to.
     pub fn log_reason(&self) -> String {
         match self {
             SecretError::Cmd { status, .. } => format!("cmd failed with status {status}"),
             SecretError::CmdFailed { reason, .. } => format!("cmd failed: {reason}"),
             SecretError::Parse(_) => "invalid SecretRef syntax".into(),
-            other => other.to_string(),
+            SecretError::EnvNotSet(_) => {
+                "the environment variable named after `env:` is not set, or is not valid Unicode".into()
+            }
+            SecretError::KeychainNotFound { .. } => "keychain item not found".into(),
+            SecretError::FileRead { source, .. } => {
+                format!("the file named after `file:` could not be read: {source}")
+            }
+            SecretError::FileMode(_) => {
+                "the file named after `file:` is open to its group or to other users; its mode must be 0600"
+                    .into()
+            }
+            SecretError::AgeIdentityRead { source, .. } => {
+                format!("the age identity file could not be read: {source}")
+            }
+            // These carry the backend's own words, not the reference.
+            SecretError::KeychainBackend(_) | SecretError::AgeDecrypt(_) => self.to_string(),
         }
     }
 }
@@ -89,10 +111,11 @@ fn preseal_cache() -> &'static std::sync::Mutex<Vec<(SecretRef, SecretString)>> 
     PRESEAL_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Resolve `r` now and remember it, so a later `resolve_blocking` succeeds even
-/// once the path is unreachable. Call before sealing. Errors are the caller's
-/// to report — a secret that cannot be resolved pre-seal is not cached, and the
-/// later lookup fails exactly as it would have.
+/// Resolve `r` now and remember it, so a later `resolve_cached` or
+/// `resolve_blocking` succeeds even once the path is unreachable. Call before
+/// sealing. Errors are the caller's to report — a secret that cannot be
+/// resolved pre-seal is not cached, and the later lookup fails exactly as it
+/// would have.
 pub fn cache_before_seal(r: &SecretRef) -> Result<(), SecretError> {
     let v = r.resolve_blocking()?;
     let mut c = preseal_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -115,34 +138,8 @@ fn preseal_lookup(r: &SecretRef) -> Option<SecretString> {
     c.iter().find(|(k, _)| k == r).map(|(_, v)| v.clone())
 }
 
-/// A form of this reference that is safe to put in front of a user, a log, or
-/// a model.
-///
-/// [`Display`](std::fmt::Display) prints the reference verbatim, which is right
-/// where the reader is the operator looking at their own config. It is wrong
-/// for `Cmd`: the whole command line is printed, and a command line is exactly
-/// where an inline credential lives (`cmd:vault read --token=…`).
-///
-/// Redaction by pattern does not cover this — `redact_secrets` matches known
-/// key shapes (`sk-`, `AKIA`, `ghp_`, JWT, PEM) and an arbitrary `--token=`
-/// argument is none of them. So the arguments are dropped structurally rather
-/// than filtered: the program name is what identifies the credential, and the
-/// arguments are only where the danger is.
-impl SecretRef {
-    pub fn label(&self) -> String {
-        match self {
-            SecretRef::Cmd(c) => {
-                let program = c.split_whitespace().next().unwrap_or("");
-                if c.split_whitespace().nth(1).is_some() {
-                    format!("cmd:{program} (arguments hidden)")
-                } else {
-                    format!("cmd:{program}")
-                }
-            }
-            other => other.to_string(),
-        }
-    }
-}
+mod label;
+pub use label::env_name_label;
 
 impl std::fmt::Display for SecretRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -190,7 +187,14 @@ impl Serialize for SecretRef {
 impl<'de> Deserialize<'de> for SecretRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        // Not the error itself: it quotes `s`, which may be a key pasted in
+        // place of a ref, and this text reaches logs and conversations.
+        s.parse().map_err(|e: SecretError| {
+            serde::de::Error::custom(format!(
+                "{} (expected `env:`, `keychain:`, `file:` or `cmd:`)",
+                e.log_reason()
+            ))
+        })
     }
 }
 
@@ -270,11 +274,6 @@ impl SecretRef {
             .map(|s| s.expose_secret().to_string())
     }
 
-    /// Synchronous resolve for callers outside an async context (CLI
-    /// factories, config loaders). Inside a multi-thread tokio runtime it
-    /// uses block_in_place; inside a current-thread runtime (where
-    /// block_in_place panics) it hops to a fresh thread; otherwise it spins
-    /// a current-thread runtime.
     /// The pre-seal cached value for this ref, if any — WITHOUT falling back
     /// to the backend.
     ///
@@ -285,11 +284,24 @@ impl SecretRef {
         preseal_lookup(self)
     }
 
+    /// [`Self::resolve`], but a value cached before the sandbox sealed wins.
+    /// Without that, a `file:` ref inside the denied credential store is
+    /// unreadable post-seal and the caller falls through to a per-agent
+    /// Keychain lookup (#866). See `cache_before_seal`.
+    pub async fn resolve_cached(&self) -> Result<SecretString, SecretError> {
+        match preseal_lookup(self) {
+            Some(v) => Ok(v),
+            None => self.resolve().await,
+        }
+    }
+
+    /// Synchronous [`Self::resolve_cached`] for callers outside an async
+    /// context (CLI factories, config loaders). Inside a multi-thread tokio
+    /// runtime it uses block_in_place, which moves the calling task to another
+    /// thread, so async code must await `resolve_cached` instead. Inside a
+    /// current-thread runtime (where block_in_place panics) it hops to a fresh
+    /// thread; otherwise it spins a current-thread runtime.
     pub fn resolve_blocking(&self) -> Result<SecretString, SecretError> {
-        // A value cached before the sandbox sealed wins. Without this, a `file:`
-        // ref inside the denied credential store is unreadable post-seal and the
-        // caller falls through to a per-agent Keychain lookup (#866). See
-        // `cache_before_seal`.
         if let Some(v) = preseal_lookup(self) {
             return Ok(v);
         }
@@ -547,9 +559,12 @@ async fn decrypt_age(bytes: &[u8]) -> Result<String, SecretError> {
             .join("age/identity.txt"),
     };
 
-    let id_str = tokio::fs::read_to_string(&id_path).await.map_err(|e| {
-        SecretError::AgeDecrypt(format!("read identity {}: {}", id_path.display(), e))
-    })?;
+    let id_str = tokio::fs::read_to_string(&id_path)
+        .await
+        .map_err(|source| SecretError::AgeIdentityRead {
+            path: id_path.display().to_string(),
+            source,
+        })?;
     let identity: age::x25519::Identity = id_str
         .trim()
         .parse()
@@ -709,6 +724,34 @@ mod log_reason_tests {
         let reason = err.log_reason();
         assert!(reason.contains("signal: 9"), "{reason}");
         assert!(!reason.contains("hunter2"), "{reason}");
+    }
+
+    #[test]
+    fn a_reference_is_never_quoted_but_the_problem_is_named() {
+        let io = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let cases = [
+            (SecretError::EnvNotSet("hunter2".into()), "is not set"),
+            (
+                SecretError::FileRead {
+                    path: "hunter2".into(),
+                    source: io(),
+                },
+                "`file:` could not be read",
+            ),
+            (SecretError::FileMode("hunter2".into()), "to its group"),
+            (
+                SecretError::AgeIdentityRead {
+                    path: "/home/hunter2/identity.txt".into(),
+                    source: io(),
+                },
+                "age identity file could not be read",
+            ),
+        ];
+        for (e, says) in cases {
+            let reason = e.log_reason();
+            assert!(reason.contains(says), "{reason}");
+            assert!(!reason.contains("hunter2"), "{reason}");
+        }
     }
 
     #[test]
