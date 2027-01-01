@@ -212,7 +212,9 @@ fn a_device_that_lost_its_state_is_not_a_new_one() {
             manifest_path(mur.path(), etype),
         ];
         for (path, text) in paths.iter().zip([version, manifest]) {
-            text.map(|text| fs::write(path, text).unwrap());
+            if let Some(text) = text {
+                fs::write(path, text).unwrap();
+            }
         }
         let case = format!("version {version:?}, manifest {manifest:?}");
         let (_, from) = load_state(mur.path(), etype, false).unwrap();
