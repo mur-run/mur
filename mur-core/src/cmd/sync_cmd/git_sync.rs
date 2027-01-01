@@ -78,6 +78,9 @@ fn pull(mur_dir: &Path, quiet: bool) -> Result<()> {
     }
     match run_git_in(mur_dir, &["pull", "--rebase", "origin", &branch]) {
         Ok(_) => {
+            // Git also reports success when the changes it stashed for the
+            // pull (`rebase.autoStash`) conflict with what it pulled.
+            stop_if_unfinished(mur_dir)?;
             if !quiet {
                 eprintln!("  ✓ Git pull complete.");
             }
@@ -130,19 +133,29 @@ fn push(mur_dir: &Path, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-/// Adding and committing now would record the conflict as resolved, on a
-/// commit that is not on the branch. Only the user can finish or cancel it.
+/// Adding and committing now would record a conflict as resolved, with the
+/// conflict markers in the file or on a commit that is not on the branch. Only
+/// the user can finish or cancel it.
 fn stop_if_unfinished(mur_dir: &Path) -> Result<()> {
     for name in UNFINISHED {
         if git_markers::git_path(mur_dir, name)?.exists() {
             bail!(
-                "git sync stopped: a rebase or merge in {} is not finished. \
-                 Run `git status` there, then finish or cancel it and sync again. \
-                 For a conflict in a `workflows/*.synced*` file, run \
-                 `git rm --cached <file>` and `git rebase --continue`",
+                "git sync stopped: a rebase, merge, cherry-pick or revert in {} is not \
+                 finished. Run `git status` there, then finish or cancel it and sync again. \
+                 If a rebase stopped on `workflows/*.synced*` files, run \
+                 `git rm --cached 'workflows/*.synced*'` and `git rebase --continue`, \
+                 each time it stops",
                 mur_dir.display()
             );
         }
+    }
+    if !run_git_in(mur_dir, &["ls-files", "--unmerged"])?.is_empty() {
+        bail!(
+            "git sync stopped: files in {} have unresolved conflicts. Run `git status` \
+             there, resolve them, `git add` them and sync again. `git stash list` shows \
+             whether git also kept your version",
+            mur_dir.display()
+        );
     }
     Ok(())
 }

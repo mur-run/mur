@@ -160,7 +160,7 @@ async fn a_conflict_stops_every_sync_until_the_user_resolves_it() {
     }
 
     // What the message says.
-    git(&b.dir, &["rm", "-q", "--cached", MARKER]);
+    git(&b.dir, &["rm", "-q", "--cached", "workflows/*.synced*"]);
     git(&b.dir, &["rebase", "--continue"]);
     assert_eq!(b.read(MARKER).as_deref(), Some("new\n"));
     assert_eq!(b.read(WORKFLOW).as_deref(), Some("v2\n"));
@@ -168,6 +168,29 @@ async fn a_conflict_stops_every_sync_until_the_user_resolves_it() {
     b.sync(Push).await.unwrap();
     assert_eq!(b.remote_workflow(), "v3");
     assert!(!b.remote_files().contains("synced"));
+}
+
+/// Git reports success for this pull and leaves no rebase behind.
+#[tokio::test]
+async fn a_conflict_with_stashed_changes_is_not_pushed() {
+    let (_devices, a, b) = Devices::with_committed_marker();
+    a.write(WORKFLOW, "a\n");
+    a.sync(Both).await.unwrap();
+    git(&b.dir, &["config", "rebase.autoStash", "true"]);
+    b.write(WORKFLOW, "b\n");
+
+    let error = b.sync(Both).await.unwrap_err().to_string();
+    assert!(error.contains("unresolved conflicts"), "{error}");
+    let head = b.head();
+    assert!(b.read(WORKFLOW).unwrap().contains("<<<<<<<"));
+    b.sync(Push).await.unwrap_err();
+    assert_eq!(b.head(), head);
+    assert_eq!(b.remote_workflow(), "a");
+
+    b.write(WORKFLOW, "both\n");
+    git(&b.dir, &["add", WORKFLOW]);
+    b.sync(Push).await.unwrap();
+    assert_eq!(b.remote_workflow(), "both");
 }
 
 #[tokio::test]

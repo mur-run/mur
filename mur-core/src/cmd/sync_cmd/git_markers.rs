@@ -50,7 +50,8 @@ pub(super) fn ignore(mur_dir: &Path) -> Result<()> {
 }
 
 /// Replace the file in one step, so an interrupted write cannot lose the
-/// user's own rules. A symlink stays, and its target is replaced.
+/// user's own rules. A symlink to an existing file stays, and its target is
+/// replaced.
 fn replace(path: &Path, body: &str) -> Result<()> {
     let target = match path.canonicalize() {
         Ok(target) => target,
