@@ -158,9 +158,6 @@ mod tests {
         fn diff_files(&self, _t: &Path, _s: &str) -> anyhow::Result<Vec<PathBuf>> {
             Ok(vec![])
         }
-        fn promote(&self, _t: &Path, _g: &Path) -> anyhow::Result<()> {
-            Ok(())
-        }
         fn destroy(&self, track: &Path) -> anyhow::Result<()> {
             self.destroyed.lock().unwrap().push(track.to_path_buf());
             Ok(())
