@@ -44,7 +44,7 @@ use super::{FleetBounds, LoopStop, run_lock};
 use crate::cmd::fleet::{control, store};
 use crate::executor::delegation::cwd::RunCwd;
 use damaged::checked_resume;
-pub(super) use reentry::under_way;
+pub(super) use reentry::{Reentry, under_way};
 
 /// What the loop re-enters with instead of fresh state (design §5.4 step 5).
 #[derive(Debug, Clone)]
@@ -763,3 +763,7 @@ mod damaged_tests;
 #[cfg(test)]
 #[path = "resume_repause_tests.rs"]
 mod repause_tests;
+
+#[cfg(test)]
+#[path = "resume_guard_tests.rs"]
+mod guard_tests;

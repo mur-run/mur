@@ -782,6 +782,7 @@ async fn run_guarded_inner(
         &svc,
         &progress,
         loop_beat,
+        reentry,
         triage_cfg.enabled,
         &start,
         stop,
