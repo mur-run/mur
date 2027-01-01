@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mur_common::model::ModelEntry;
-use mur_model_catalog::{Catalog, CatalogCache};
+use mur_model_catalog::{Catalog, CatalogCache, ModelLimits};
 
 pub(crate) use super::anthropic::DEFAULT_MAX_TOKENS as GUESSED_CEILING;
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, RichMessage, StopReason, StreamDelta};
@@ -131,10 +131,15 @@ fn prompt_tokens(req: &LlmRequest) -> u64 {
     ((messages + tools) / BYTES_PER_TOKEN) as u64
 }
 
+fn listed(entry: &ModelEntry, catalog: &Catalog) -> Option<ModelLimits> {
+    let vendors = entry.catalog_vendors();
+    vendors.iter().find_map(|v| catalog.limits(v, &entry.model))
+}
+
 /// Decide the ceiling for `entry`. `None` = send no value.
 fn resolve(entry: &ModelEntry, catalog: Option<&Catalog>, learned: Learned) -> Option<Ceiling> {
     let vendors = entry.catalog_vendors();
-    let listed = catalog.and_then(|c| vendors.iter().find_map(|v| c.limits(v, &entry.model)));
+    let listed = catalog.and_then(|c| listed(entry, c));
     let required = CEILING_REQUIRED.contains(&entry.provider.as_str());
     // After an unnamed refusal: less, or nothing where the API allows that.
     let most = if learned.refused {
@@ -189,6 +194,12 @@ fn ceiling_for(entry: &ModelEntry, mur_home: &Path) -> Option<Ceiling> {
 /// The ceiling MUR sends for `entry`, or `None` when it sends none.
 pub(crate) fn output_ceiling(entry: &ModelEntry, mur_home: &Path) -> Option<u32> {
     ceiling_for(entry, mur_home).map(|c| c.tokens)
+}
+
+/// The context window the cached catalog lists for `entry`.
+pub(crate) fn listed_context(entry: &ModelEntry, mur_home: &Path) -> Option<u64> {
+    let catalog = CATALOG.get(mur_home)?;
+    listed(entry, &catalog).and_then(|l| l.context)
 }
 
 /// One line for `mur model show`: the ceiling and where it comes from.
@@ -320,6 +331,13 @@ impl LlmClient for OutputCeiling {
 
     fn output_ceiling(&self) -> Option<u32> {
         output_ceiling(&self.entry, &self.mur_home)
+    }
+
+    fn history_budget(&self) -> Option<u64> {
+        Some(crate::task_runner::history_budget::history_budget(
+            &self.entry,
+            &self.mur_home,
+        ))
     }
 
     async fn generate_stream(

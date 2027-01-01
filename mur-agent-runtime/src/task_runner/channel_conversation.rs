@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use super::conversation::{
     conversation_file_stem, estimated_tokens, opens_turn, turn_count, within_limits,
 };
-use super::{DEFAULT_CONV_BUDGET_TOKENS, HISTORY_CUT_DIVISOR, MAX_CHANNEL_CONVERSATIONS};
+use super::history_budget::DEFAULT_CONV_BUDGET_TOKENS;
+use super::{HISTORY_CUT_DIVISOR, MAX_CHANNEL_CONVERSATIONS};
 use crate::llm::RichMessage;
 
 /// Subdirectory of the runtime's conversation dir holding channel histories;

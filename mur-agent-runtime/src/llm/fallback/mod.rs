@@ -445,6 +445,24 @@ impl LlmClient for FallbackLlmClient {
         crate::llm::max_tokens::output_ceiling(entry, &home)
     }
 
+    /// Sized for the whole chain: any of its models can be sent the history.
+    fn history_budget(&self) -> Option<u64> {
+        let CandidateSource::PerRequest { profile, cfg } = &self.source else {
+            return None;
+        };
+        let home = mur_common::home::mur_home_or_err().ok()?;
+        let registry = load_registry()?;
+        let mut refs = resolve_model_refs(profile, cfg, None);
+        let routing = profile.effective_routing(cfg);
+        if routing.enabled {
+            refs.extend(routing.cheap);
+        }
+        // An unregistered primary must not pass its place to the next model.
+        registry.models.get(refs.first()?)?;
+        let chain: Vec<_> = refs.iter().filter_map(|r| registry.models.get(r)).collect();
+        crate::task_runner::history_budget::chain_budget(&chain, &home)
+    }
+
     /// The reason this impl exists (#1298): without it the trait's default
     /// `generate_stream` ran `generate` and emitted the whole answer as one
     /// delta, so every agent with a fallback chain — which, with a global

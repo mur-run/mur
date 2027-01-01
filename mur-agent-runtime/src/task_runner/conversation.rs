@@ -1,3 +1,4 @@
+use super::history_budget::DEFAULT_CONV_BUDGET_TOKENS;
 use super::*;
 
 /// Conversation keys come off the wire as `context.task_id`, so they reach the
@@ -365,11 +366,16 @@ impl TaskRunner {
     /// `channel_prior` is a channel turn's reconciled history (at-mention
     /// §3.4, [`Self::channel_prior`]); when present it replaces the task-id
     /// prior and gets the same send-time trim.
+    ///
+    /// `model_budget` is what the model of this turn can take. The store is
+    /// sized for the agent's own model, and `/model` may have put a smaller
+    /// one in its place.
     pub(super) fn pinned_and_prior(
         &self,
         turn: &str,
         ctx: Option<&str>,
         channel_prior: Option<Vec<crate::llm::RichMessage>>,
+        model_budget: Option<u64>,
     ) -> (Option<String>, Vec<crate::llm::RichMessage>) {
         let (budget_tokens, prior) = {
             let store = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
@@ -377,7 +383,8 @@ impl TaskRunner {
                 Some(p) => p,
                 None => store.prior(ctx),
             };
-            (store.budget_tokens, prior)
+            let budget = model_budget.map_or(store.budget_tokens, |b| b.min(store.budget_tokens));
+            (budget, prior)
         };
         let pinned = match (&self.project_instructions, self.working_dir(Some(turn))) {
             (Some(p), Some(dir)) => p

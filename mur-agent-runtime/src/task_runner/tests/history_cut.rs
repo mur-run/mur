@@ -147,3 +147,82 @@ fn a_history_that_does_not_open_on_a_user_message_is_cut_by_turn() {
     assert_eq!(sent.len(), 4, "only the headless opening goes");
     assert_eq!(first_text(&sent), format!("{:0>200}", 1));
 }
+
+/// Answers anything, keeps what it was sent, and can take `budget` of history.
+struct Sized {
+    budget: Option<u64>,
+    seen: std::sync::Mutex<Vec<crate::llm::LlmRequest>>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmClient for Sized {
+    async fn generate(
+        &self,
+        req: crate::llm::LlmRequest,
+    ) -> Result<crate::llm::LlmResponse, crate::llm::LlmError> {
+        self.seen.lock().unwrap().push(req);
+        Ok(crate::llm::LlmResponse {
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            text: "ok".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            model: "sized".into(),
+            tool_calls: vec![],
+            stop_reason: crate::llm::StopReason::EndTurn,
+            registry_key: None,
+        })
+    }
+    fn model_name(&self) -> &str {
+        "sized"
+    }
+    fn history_budget(&self) -> Option<u64> {
+        self.budget
+    }
+}
+
+/// Estimated tokens one real turn sends, with 60 turns (6,000 tokens) stored
+/// under a store budget of 10,000.
+async fn sent_with(budget: Option<u64>, agentic: bool) -> u64 {
+    let llm = std::sync::Arc::new(Sized {
+        budget,
+        seen: Default::default(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut runner = super::super::TaskRunner::with_llm(llm.clone())
+        .with_conversation_memory(dir.path().to_path_buf(), Some(10_000));
+    if agentic {
+        runner = runner
+            .with_pending_approvals(super::empty_pending_approvals())
+            .with_notifier(tokio::sync::mpsc::channel(16).0);
+    }
+    let history = (0..TURNS).flat_map(turn).collect();
+    runner
+        .conversations
+        .lock()
+        .unwrap()
+        .remember("c".into(), history);
+    let spec = super::super::TaskSpec {
+        context_task_id: Some("c".into()),
+        ..super::loop_spec("go")
+    };
+    std::sync::Arc::new(runner).run_sync(spec).await;
+    let seen = llm.seen.lock().unwrap();
+    let history: Vec<_> = seen[0]
+        .messages
+        .iter()
+        .filter(|m| matches!(m, RichMessage::Text { role, .. } if role != "system"))
+        .cloned()
+        .collect();
+    estimated_tokens(&history)
+}
+
+#[tokio::test]
+async fn a_model_with_less_room_than_the_store_is_sent_less() {
+    for agentic in [false, true] {
+        assert!(sent_with(None, agentic).await >= 6_000);
+        assert!(sent_with(Some(20_000), agentic).await >= 6_000);
+        let small = sent_with(Some(BUDGET), agentic).await;
+        assert!((1..=BUDGET).contains(&small), "{small} tokens were sent");
+    }
+}

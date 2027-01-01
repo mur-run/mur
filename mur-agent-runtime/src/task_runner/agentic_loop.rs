@@ -49,7 +49,12 @@ impl TaskRunner {
         // below and stays ephemeral (never persisted into chat memory).
         // The pinned block is rendered here, once, before the loop: every
         // step resends this same list, so it rides at index 1 throughout.
-        let (pinned, prior) = self.pinned_and_prior(task_id, context_task_id, channel_prior);
+        let (pinned, prior) = self.pinned_and_prior(
+            task_id,
+            context_task_id,
+            channel_prior,
+            client.history_budget(),
+        );
         let mut history: Vec<RichMessage> =
             seed_history(prompt.system, pinned, prior, prompt.turn_context, input);
         // #2175: this turn's untrusted wrappers, just before its message.

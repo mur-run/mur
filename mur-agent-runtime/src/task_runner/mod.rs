@@ -31,6 +31,7 @@ mod conversation;
 pub(crate) mod denial_ledger;
 pub(crate) mod deny_hint;
 mod helpers;
+pub(crate) mod history_budget;
 mod live_task_ids;
 pub(crate) use live_task_ids::EndedTurn;
 mod loop_stop;
@@ -202,7 +203,7 @@ const MAX_CONVERSATIONS: usize = 256;
 const MAX_CHANNEL_CONVERSATIONS: usize = 256;
 /// Hard ceiling on stored messages per conversation, kept only so a pathological
 /// stream of empty turns cannot grow the vector without bound. The real limit is
-/// [`CONV_BUDGET_DIVISOR`] below — a turn count says nothing about how much
+/// [`history_budget`] — a turn count says nothing about how much
 /// context the turns occupy (issue #1200). Applied in whole turns (see
 /// `remember`), so the history always starts on a `user` message (Anthropic
 /// requires that).
@@ -213,22 +214,12 @@ const MAX_CONV_MESSAGES: usize = 400;
 /// send, and the budget leaves enough headroom that a 25% error costs nothing.
 const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 
-/// Share of the model's context window that stored history may occupy: the
-/// window also has to hold the system prompt, injected skills, the tool
-/// inventory, this turn's tool traffic and the reply, so history gets a quarter.
-const CONV_BUDGET_DIVISOR: u64 = 4;
-
 /// Share of its limit a history is cut down to once it goes over: half.
 ///
 /// The prompt cache matches a byte prefix, so a cut writes all that is left
 /// again. Dropping only what no longer fits would cut on nearly every turn;
 /// half leaves room for many turns that share one prefix (#3372).
 const HISTORY_CUT_DIVISOR: u64 = 2;
-
-/// History budget when the model's context window is unknown — an unregistered
-/// model, or a registry entry the catalog never carried a window for. Sized for
-/// the smallest window still in common use (32k) under the same quarter share.
-const DEFAULT_CONV_BUDGET_TOKENS: u64 = 8_000;
 
 /// Where a turn's approval prompt goes, and whether anyone there can answer it.
 ///
