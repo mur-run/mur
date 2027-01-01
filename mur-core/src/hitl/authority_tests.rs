@@ -296,21 +296,26 @@ fn the_request_shown_is_the_one_an_answer_allows() {
     let mut old = request("h2", "OLD");
     old["issued_at"] = serde_json::json!(chrono::Utc::now() - chrono::Duration::days(365));
     signed(old);
+    let check = |events: &[ChannelEvent], log: &str| {
+        let mut shown: Vec<_> = router_requests(tmp.path(), &ch.id, events)
+            .into_iter()
+            .map(|i| {
+                events[i].payload["action_hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        shown.sort();
+        assert_eq!(shown, ["OLD", "REAL"], "{log}");
+        let r = request_to_answer(tmp.path(), &ch.id, events, "h1", true).unwrap();
+        assert_eq!(r.action_hash, "REAL", "{log}");
+        assert!(request_to_answer(tmp.path(), &ch.id, events, "h2", true).is_err());
+    };
+    // Before the replay is added: it would be the newest "h1", and settle that
+    // id before either forged copy is looked at.
     let mut events = svc.load_events(&ch.id).unwrap();
+    check(&events, "a forged copy is the newest");
     events.push(replayed);
-
-    let mut shown: Vec<_> = router_requests(tmp.path(), &ch.id, &events)
-        .into_iter()
-        .map(|i| {
-            events[i].payload["action_hash"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    shown.sort();
-    assert_eq!(shown, ["OLD", "REAL"]);
-    let r = request_to_answer(tmp.path(), &ch.id, &events, "h1", true).unwrap();
-    assert_eq!(r.action_hash, "REAL");
-    assert!(request_to_answer(tmp.path(), &ch.id, &events, "h2", true).is_err());
+    check(&events, "a signed line is replayed");
 }
