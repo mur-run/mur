@@ -1156,6 +1156,7 @@ export const zhTW: Table = {
   "home.upgrade.dismiss": "忽略",
   "home.hitl.approve": "核准",
   "home.hitl.deny": "拒絕",
+  "home.hitl.incomplete": "MUR 有頻道讀不到，這裡可能缺少部分核准，或不是最新狀態。MUR 會繼續重試。",
   "home.inbox.hitlTitle": "{agent}：需要核准",
   "home.inbox.hitlRisk": "風險等級：{risk}",
   "home.inbox.installTitle": "安裝請求：{type}",

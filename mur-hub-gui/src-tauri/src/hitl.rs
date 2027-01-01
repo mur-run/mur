@@ -142,10 +142,21 @@ impl From<mur_core::cmd::channel::PendingHitlGate> for HitlRequestView {
     }
 }
 
+/// The Home inbox's read of every channel.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PendingListView {
+    pub items: Vec<HitlRequestView>,
+    /// Channels that could not be read: `items` says nothing about them.
+    pub unreadable_channels: Vec<String>,
+}
+
 /// Every unresolved HITL gate across all channels.
-fn read_pending() -> Result<Vec<HitlRequestView>, String> {
+fn read_pending() -> Result<PendingListView, String> {
     mur_core::cmd::channel::pending_hitl_gates(&crate::mur_home_path())
-        .map(|gates| gates.into_iter().map(HitlRequestView::from).collect())
+        .map(|found| PendingListView {
+            items: found.gates.into_iter().map(HitlRequestView::from).collect(),
+            unreadable_channels: found.unreadable_channels,
+        })
         .map_err(|e| {
             tracing::warn!("failed to list pending approvals: {e:#}");
             format!("{e:#}")
@@ -156,15 +167,16 @@ fn read_pending() -> Result<Vec<HitlRequestView>, String> {
 /// per-agent chat views remain the authoritative HITL surface; this is a
 /// convenience rollup). For `panel_activities` (Activities tab).
 pub fn pending_views() -> Vec<HitlRequestView> {
-    read_pending().unwrap_or_default()
+    read_pending().unwrap_or_default().items
 }
 
 /// List every unresolved HITL gate across all channels, for the Home unified
 /// inbox. Off the main thread: it reads every channel log, and Home polls it.
 /// A failed read is an error, not an empty list: Home then keeps the cards it
-/// has instead of dropping approvals nobody answered.
+/// has instead of dropping approvals nobody answered. Channels that could not
+/// be read are named, so Home can do the same for theirs.
 #[tauri::command]
-pub async fn hitl_pending_list() -> Result<Vec<HitlRequestView>, String> {
+pub async fn hitl_pending_list() -> Result<PendingListView, String> {
     tokio::task::spawn_blocking(read_pending)
         .await
         .map_err(|e| format!("pending task failed: {e}"))?

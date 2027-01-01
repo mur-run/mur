@@ -25,6 +25,16 @@ pub struct PendingHitlGate {
     pub ts: chrono::DateTime<chrono::Utc>,
 }
 
+/// What [`pending_hitl_gates`] found, and where it could not look.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // consumed by mur-hub-gui (workspace-excluded Home inbox)
+pub struct PendingHitlGates {
+    pub gates: Vec<PendingHitlGate>,
+    /// Ids of the channels that could not be read. A gate missing from `gates`
+    /// may still be waiting in one of these, so its absence is not an answer.
+    pub unreadable_channels: Vec<String>,
+}
+
 /// Fold every channel's events and return the gates still waiting on a human
 /// that a human can actually answer: no closing `HitlResponse`, and
 /// [`answerable_request`](crate::hitl::authority::answerable_request) accepts the request — the same rule `mur channel
@@ -32,17 +42,18 @@ pub struct PendingHitlGate {
 /// fail (#2836).
 /// Read errors on an individual channel are skipped (fail-open: a corrupt or
 /// unreadable channel must not hide gates in every other channel) but they are
-/// WARNED: `load_events` already answers `Ok(vec![])` for a channel that does
-/// not exist, so an `Err` here is a genuine fault, and dropping an entry from
-/// a LISTING is worse than dropping one from a lookup — nothing else prompts
-/// the operator to go looking for the approval that vanished.
+/// NAMED in `unreadable_channels` and WARNED: `load_events` already answers
+/// `Ok(vec![])` for a channel that does not exist, so an `Err` here is a
+/// genuine fault, and dropping an entry from a LISTING is worse than dropping
+/// one from a lookup — nothing else prompts the operator to go looking for the
+/// approval that vanished.
 #[allow(dead_code)] // consumed by mur-hub-gui (workspace-excluded Home inbox)
-pub fn pending_hitl_gates(mur_home: &Path) -> Result<Vec<PendingHitlGate>> {
+pub fn pending_hitl_gates(mur_home: &Path) -> Result<PendingHitlGates> {
     let svc = ChannelService::open(mur_home)?;
     let ids = svc.store().list_ids()?;
     let now = chrono::Utc::now();
 
-    let mut out = Vec::new();
+    let mut out = PendingHitlGates::default();
     for channel_id in ids {
         let loaded = svc
             .load_events(&channel_id)
@@ -55,10 +66,12 @@ pub fn pending_hitl_gates(mur_home: &Path) -> Result<Vec<PendingHitlGate>> {
                     %error,
                     "unreadable channel — any approval gate waiting in it is not listed"
                 );
+                out.unreadable_channels.push(channel_id);
                 continue;
             }
         };
-        out.extend(unresolved_gates_in(&ctx, &channel_id, &events, now));
+        out.gates
+            .extend(unresolved_gates_in(&ctx, &channel_id, &events, now));
     }
     Ok(out)
 }

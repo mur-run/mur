@@ -15,6 +15,8 @@ interface Props {
   runtimeStatuses: AgentRuntimeStatus[];
   /** Unified inbox items (owned by DashboardApp so the badge stays in sync). */
   items: InboxItem[];
+  /** Some approvals could not be read, so `items` may miss some. */
+  incomplete: boolean;
   onRefresh: () => void;
   /** Dismiss an inbox item for this session (single source of truth lives in DashboardApp). */
   onDismiss: (item: InboxItem) => void;
@@ -33,6 +35,7 @@ export function HomePage({
   agents,
   runtimeStatuses,
   items,
+  incomplete,
   onRefresh,
   onDismiss,
   onNavigate,
@@ -63,7 +66,7 @@ export function HomePage({
 
   return (
     <div className="home-page">
-      <NeedsYou items={items} onRefresh={onRefresh} onDismiss={onDismiss} onPeekAgent={peekAgent} />
+      <NeedsYou items={items} incomplete={incomplete} onRefresh={onRefresh} onDismiss={onDismiss} onPeekAgent={peekAgent} />
 
       {showEmpty ? (
         <div className="home-empty">

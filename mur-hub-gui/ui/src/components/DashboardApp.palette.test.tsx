@@ -8,6 +8,7 @@ const invoke = vi.fn((cmd: string): Promise<unknown> => {
   if (cmd === "check_first_launch") return Promise.resolve({ is_first_launch: true, in_applications: true });
   if (cmd === "model_setup_status") return Promise.resolve({ needs_setup: true });
   if (cmd === "model_setup_preview") return Promise.resolve({ summary: "Ollama", has_plan: true });
+  if (cmd === "hitl_pending_list") return Promise.resolve({ items: [], unreadable_channels: [] });
   if (cmd === "nudge_status") return Promise.resolve({ dismissed: true, model: null, stock_brain: false });
   if (cmd === "cli_version_skew") return Promise.resolve(null);
   return Promise.resolve([]);

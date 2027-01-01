@@ -79,7 +79,7 @@ export function DashboardApp() {
   const [page, setPage] = useState<PageId>("home");
   // Unified inbox — owned here so the sidebar + Dock badges stay in sync with
   // what HomePage renders.
-  const { items: inboxItems, refresh: refreshInbox } = useInbox();
+  const { items: inboxItems, hitlIncomplete, refresh: refreshInbox } = useInbox();
   // Session-local dismissal (e.g. "keep" on a blocked-upgrade card). Lifted
   // here — the single source of truth — so the sidebar/Dock badge and the
   // NeedsYou list are always computed from the same filtered array.
@@ -584,6 +584,7 @@ export function DashboardApp() {
               agents={agents}
               runtimeStatuses={runtimeStatuses}
               items={visibleInbox}
+              incomplete={hitlIncomplete}
               onRefresh={refreshInbox}
               onDismiss={dismissInboxItem}
               onNavigate={(id) => setPage(id)}
