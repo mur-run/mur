@@ -478,3 +478,15 @@ async fn an_agent_name_cannot_leave_the_agents_folder() {
     }
     drop(tmp);
 }
+
+/// "Done" is said only for an answer that was recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_was_not_recorded_is_not_acknowledged() {
+    let (addr, tmp) = start_server().await;
+    let (mut ws, id) = enroll_via_proof(addr, tmp.path()).await;
+    let params = json!({ "channel_id": "no-such-channel", "hitl_id": "h1", "allow": true });
+    let call = signed_call(&id, mur_common::mobile::HITL_RESPOND_METHOD, params);
+    send_frame(&mut ws, &call).await;
+    let got = recv_server(&mut ws).await;
+    assert!(matches!(got, ServerFrame::Rejected { .. }), "{got:?}");
+}

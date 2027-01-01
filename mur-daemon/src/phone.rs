@@ -181,6 +181,18 @@ pub fn read_call(phone: &Phone, envelope: &SignedEnvelope) -> Result<PhoneReques
     PhoneRequest::parse(&envelope.payload)
 }
 
+/// Record a phone's answer to an approval. The phone hears "done" only when the
+/// answer was recorded, and otherwise why it was not.
+pub fn hitl_reply(home: &Path, params: &serde_json::Value) -> ServerFrame {
+    match mobile::respond_hitl_from_params(home, params) {
+        Ok((channel_id, hitl_id)) => ServerFrame::Event {
+            name: "hitl.ack".to_string(),
+            payload: serde_json::json!({ "hitl_id": hitl_id, "channel_id": channel_id }),
+        },
+        Err(why) => reject(&why),
+    }
+}
+
 pub fn reject(reason: &str) -> ServerFrame {
     ServerFrame::Rejected {
         reason: reason.to_string(),

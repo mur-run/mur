@@ -25,7 +25,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-use crate::phone::{Session, is_sign_in, read_call, reject};
+use crate::phone::{Session, hitl_reply, is_sign_in, read_call, reject};
 
 /// Announced to the relay when connecting. `mobile_conn` promises that a
 /// session ends when the phone connection's name changes; the relay links no
@@ -263,15 +263,8 @@ async fn handle_frame(
             // v4c: an authoritative HITL approval rides a signed envelope, so the
             // gate-releasing write only fires for a signature-checked frame.
             Ok(PhoneRequest::AnswerHitl(params)) => {
-                if let Some((channel_id, hitl_id)) =
-                    mur_core::mobile::respond_hitl_from_params(home, &params)
-                {
-                    let ack = ServerFrame::Event {
-                        name: "hitl.ack".to_string(),
-                        payload: json!({ "hitl_id": hitl_id, "channel_id": channel_id }),
-                    };
-                    deliver(home, write, line, &ack).await?;
-                }
+                let reply = hitl_reply(home, &params);
+                deliver(home, write, line, &reply).await?;
             }
             Ok(PhoneRequest::Say { text, channel_id }) => {
                 agent_turn(home, write, line, &phone.agent, &text, channel_id).await?;
