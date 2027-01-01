@@ -630,7 +630,7 @@ pub fn pick_cheap_model(
 }
 
 mod io;
-pub use io::{RegistryLock, lock_path as registry_lock_path};
+pub use io::{RegistryLock, lock_path as registry_lock_path, retry_permission_denied};
 
 #[cfg(test)]
 mod tests;

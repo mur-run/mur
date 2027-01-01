@@ -7,14 +7,26 @@ mod charset;
 mod config;
 mod fetcher;
 mod jsonrpc;
+mod mem_cap;
 mod net_guard;
 mod server;
 mod tags;
 mod thin;
 mod tools;
 
+#[global_allocator]
+static ALLOC: mem_cap::CappedAlloc = mem_cap::CappedAlloc;
+
+fn main() {
+    // Before the runtime, the logs and the config: the reader needs none of it.
+    if std::env::args().nth(1).as_deref() == Some(fetcher::pdf::READ_PDF_FLAG) {
+        fetcher::pdf::reader_main();
+    }
+    serve();
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),

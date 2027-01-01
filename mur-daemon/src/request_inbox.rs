@@ -39,7 +39,17 @@ pub(crate) struct RemoveOnDrop<'a>(pub(crate) &'a Path);
 
 impl Drop for RemoveOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
+        if let Err(e) = remove(self.0) {
+            tracing::warn!(file = %self.0.display(), error = %e, "request file not removed; a request left behind is served again");
+        }
+    }
+}
+
+/// Already gone counts as removed.
+fn remove(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -91,6 +101,16 @@ mod tests {
             .map(|e| name(&e.unwrap().path()))
             .collect();
         assert_eq!(left, ["half-written.tmp"]);
+    }
+
+    #[test]
+    fn only_a_file_that_is_still_there_counts_as_not_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        remove(&tmp.path().join("absent")).unwrap();
+        // `remove_file` refuses a directory on every platform.
+        let stuck = tmp.path().join("stuck.yaml");
+        std::fs::create_dir(&stuck).unwrap();
+        assert!(remove(&stuck).is_err());
     }
 
     #[test]

@@ -316,9 +316,29 @@ async fn api_key_ref_takes_precedence_over_env() {
     // ref resolves → build succeeds even though api_key_env is unset
     assert!(build(&cfg).is_ok());
     envg.unset_var("MUR_TEST_REF_KEY");
-    // ref no longer resolves → error mentions the ref
+    // ref no longer resolves → error names the field to fix, but not what it
+    // holds: a key can be pasted after `env:`
     let err = format!("{:#}", build(&cfg).err().unwrap());
-    assert!(err.contains("MUR_TEST_REF_KEY"), "err was: {err}");
+    assert!(
+        err.contains("api_key_ref did not resolve"),
+        "err was: {err}"
+    );
+    assert!(!err.contains("MUR_TEST_REF_KEY"), "err was: {err}");
+}
+
+#[test]
+fn a_key_pasted_into_api_key_env_is_not_quoted() {
+    let cfg = BackendConfig {
+        provider: "anthropic".into(),
+        model: "claude-haiku-4-5".into(),
+        endpoint: None,
+        api_key_env: Some("sk-hunter2".into()),
+        api_key_ref: None,
+        timeout_secs: None,
+    };
+    let err = format!("{:#}", resolve_api_key(&cfg).unwrap_err());
+    assert!(!err.contains("hunter2"), "err was: {err}");
+    assert!(err.contains("claude-haiku-4-5"), "err was: {err}");
 }
 
 #[test]

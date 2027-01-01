@@ -215,8 +215,22 @@ impl TaskRunner {
     }
 
     pub fn with_tools(self, tools: Vec<Arc<dyn crate::tools::ToolExecutor>>) -> Self {
-        *self.tools.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
+        self.set_tools(tools);
         self
+    }
+
+    /// Replace the tool set. Every write goes through here, because this is
+    /// where the tools get their order: by name.
+    ///
+    /// The tool definitions open the cached prompt prefix (tools, then system,
+    /// then messages) and the cache matches bytes, so the same tools must be
+    /// sent in the same order by every process and after every reload. Boot
+    /// collects them out of a `HashMap`, whose order differs in each process,
+    /// and a reload appends the re-listed server's tools to the ones it kept.
+    /// Sorting here covers both, and any caller added later.
+    pub(super) fn set_tools(&self, mut tools: Vec<Arc<dyn crate::tools::ToolExecutor>>) {
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        *self.tools.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
     }
 
     /// Re-list hot-reloaded MCP servers at turn start (spec §5).
@@ -225,8 +239,9 @@ impl TaskRunner {
         self
     }
 
-    /// The tool set now. A turn takes it once and keeps it, so a refresh
-    /// for a later turn never changes the tools of one in flight.
+    /// The tool set now, in name order ([`Self::set_tools`]). A turn takes it
+    /// once and keeps it, so a refresh for a later turn never changes the
+    /// tools of one in flight.
     pub(crate) fn tools(&self) -> Arc<Vec<Arc<dyn crate::tools::ToolExecutor>>> {
         self.tools.read().unwrap_or_else(|e| e.into_inner()).clone()
     }

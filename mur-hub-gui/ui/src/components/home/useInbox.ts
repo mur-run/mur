@@ -9,7 +9,7 @@ import { pendingToItem } from "../ssh/sshModel";
 import { BROWSER_REQUEST_EVENT, type PendingView as BrowserPending, browserApi } from "../browser/browserApi";
 import { pendingToItem as browserPendingToItem } from "../browser/browserModel";
 
-const POLL_INTERVAL_MS = 30_000;
+export const POLL_INTERVAL_MS = 30_000;
 
 /** Raw shape of `hitl_pending_list()` items (`HitlRequestView`, hitl.rs). */
 export interface RawHitl {
@@ -181,9 +181,18 @@ export function useInbox(): { items: InboxItem[]; refresh: () => void } {
   const agentNamesRef = useRef<string[]>([]);
   agentNamesRef.current = agents.map((a) => a.name);
 
+  const hitlScan = useRef({ started: 0, shown: 0 });
   const refreshHitl = useCallback(() => {
+    // Scans overlap and can finish out of order. One that started before the
+    // scan on screen is older news: it would hide a new gate or bring back an
+    // answered one.
+    const scan = ++hitlScan.current.started;
     invoke<RawHitl[]>("hitl_pending_list")
-      .then((raw) => setHitlItems(filterNulls(raw.map((r) => hitlToItem(r, lang)))))
+      .then((raw) => {
+        if (scan < hitlScan.current.shown) return;
+        hitlScan.current.shown = scan;
+        setHitlItems(filterNulls(raw.map((r) => hitlToItem(r, lang))));
+      })
       .catch(() => {});
   }, [lang]);
 
@@ -247,6 +256,8 @@ export function useInbox(): { items: InboxItem[]; refresh: () => void } {
     const unlistenSsh = listen(SSH_REQUEST_EVENT, () => refreshSsh());
     const unlistenBrowser = listen(BROWSER_REQUEST_EVENT, () => refreshBrowser());
     const interval = setInterval(() => {
+      // A gate parked by another process (a CLI workflow run) emits no Hub event.
+      refreshHitl();
       refreshInstall();
       refreshBlocked();
       refreshSsh();

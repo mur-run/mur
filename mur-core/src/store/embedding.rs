@@ -84,7 +84,10 @@ fn resolve_api_key(cfg: &mur_common::config::Config) -> (String, Option<String>)
                 }
                 return (v, None);
             }
-            _ => misses.push(format!("api_key_env `{name}` is unset in this process")),
+            _ => misses.push(format!(
+                "api_key_env `{}` is unset in this process",
+                mur_common::secret::env_name_label(name)
+            )),
         }
     }
 
@@ -541,6 +544,23 @@ mod tests {
             assert!(key.is_empty());
             assert!(hint.contains(why), "{hint}");
             assert!(!hint.contains("hunter2"), "{hint}");
+        }
+    }
+
+    /// The hint ends up in the HTTP error, so a key pasted into either field
+    /// must not be in it.
+    #[test]
+    fn a_key_pasted_into_a_key_field_is_not_in_the_hint() {
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("OPENAI_API_KEY", "");
+        for pasted in ["env:sk-hunter2", "file:sk-hunter2", "sk-hunter2"] {
+            let mut cfg = mur_common::config::Config::default();
+            cfg.embedding.api_key_ref = Some(pasted.into());
+            cfg.embedding.api_key_env = Some("sk-hunter2".into());
+            let hint = resolve_api_key(&cfg).1.expect("a hint");
+            assert!(!hint.contains("hunter2"), "{hint}");
+            assert!(hint.contains("api_key_ref"), "{hint}");
+            assert!(hint.contains("api_key_env"), "{hint}");
         }
     }
 

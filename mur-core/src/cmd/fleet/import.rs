@@ -395,15 +395,7 @@ pub fn cmd_fleet_import(
         install_bundled_members(mur_home, &manifest, &files, opts.force, opts.yes)?;
     }
     let missing = missing_members(mur_home, &fleet.members);
-    if missing.is_empty() {
-        println!("Imported fleet '{}'. All members present.", fleet.name);
-    } else {
-        println!(
-            "Imported fleet '{}'. Missing members: {} — create them or import a --with-members bundle before running.",
-            fleet.name,
-            missing.join(", ")
-        );
-    }
+    print!("{}", import_summary(&fleet, &missing));
 
     // Best-effort program-deps preflight — informational only, never fails
     // the import (the fleet + skills are already installed above).
@@ -428,6 +420,25 @@ pub fn cmd_fleet_import(
         derived_fp.clone(),
         signature_verified,
     ))
+}
+
+/// What the user is told once the fleet is saved: the members it still needs,
+/// and a schedule that will not start it.
+fn import_summary(fleet: &Fleet, missing: &[String]) -> String {
+    let mut out = if missing.is_empty() {
+        format!("Imported fleet '{}'. All members present.\n", fleet.name)
+    } else {
+        format!(
+            "Imported fleet '{}'. Missing members: {} — create them or import a --with-members bundle before running.\n",
+            fleet.name,
+            missing.join(", ")
+        )
+    };
+    if let Some(warning) = super::done_policy::schedule_warning(fleet) {
+        out.push_str(&warning);
+        out.push('\n');
+    }
+    out
 }
 
 /// Install each bundled member profile. Skips members that already exist locally

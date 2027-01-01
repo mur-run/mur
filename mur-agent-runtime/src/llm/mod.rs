@@ -158,12 +158,16 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The context window was full before the reply reached its ceiling. Cut
+    /// off like `MaxTokens`, but a larger ceiling would not have helped.
+    ContextFull,
     /// The stream stopped sending and the partial reply was kept.
     ///
     /// Distinct from `MaxTokens`, which is the provider deciding to stop at a
-    /// ceiling it told us about. This one is the connection going quiet: no
-    /// final frame arrived, so token usage is unknown and any tool call that
-    /// was mid-arguments is gone. Truncated for every purpose `MaxTokens` is
+    /// ceiling it told us about. This one is a reply the model never finished:
+    /// the connection went quiet, or closed before the frame that says the
+    /// reply is over. Token usage may be incomplete and any tool call that was
+    /// mid-arguments is gone. Truncated for every purpose `MaxTokens` is
     /// truncated for. See `StreamActivity` and spec
     /// docs/superpowers/specs/2026-09-13-llm-idle-not-total-design.md D6.
     Interrupted,
@@ -175,6 +179,13 @@ pub enum StopReason {
     /// dropped with an `Err`. Every other refusal is that error. The reply's
     /// tool calls are never included.
     Refused(String),
+}
+
+impl StopReason {
+    /// The provider stopped the reply at a limit, so it is not complete.
+    pub fn hit_limit(&self) -> bool {
+        matches!(self, Self::MaxTokens | Self::ContextFull)
+    }
 }
 
 /// Visible marker appended to assistant text when the provider cut the
@@ -335,12 +346,6 @@ pub struct LlmResponse {
 }
 
 impl LlmResponse {
-    /// True when the provider stopped this generation because it hit the
-    /// output-token ceiling — i.e. the text is truncated, not complete.
-    pub fn truncated_by_max_tokens(&self) -> bool {
-        self.stop_reason == StopReason::MaxTokens
-    }
-
     /// Give a call its own id where an earlier one has the same. Some servers
     /// send no ids, or one twice, and the gate keeps its answers by id: a yes
     /// to one call would also run another that was refused.
@@ -717,6 +722,9 @@ mod error_secrets_tests;
 
 #[cfg(test)]
 mod stream_idle_tests;
+
+#[cfg(test)]
+mod stream_closed_tests;
 
 #[cfg(test)]
 mod builder_clock_tests;

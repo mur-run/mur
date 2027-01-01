@@ -573,23 +573,6 @@ public protocol MobileClientProtocol: AnyObject, Sendable {
     func beginAudioStream(sampleRate: UInt32) 
     
     /**
-     * Connect to the Mac endpoint over LAN and pair. `pair_token` is the
-     * one-time token from the QR code. Progress arrives via the listener.
-     */
-    func connectLan(host: String, port: UInt16, pairToken: String) 
-    
-    /**
-     * Connect via the mur-server relay using a JWT or API key.
-     * `relay_ws_url` should be the full WSS path, e.g.
-     * `"wss://relay.mur.run/api/v1/relay/mobile/ws"`.
-     * `pair_token` is still required — it is sent in the initial `Hello` so
-     * the Mac daemon can verify the phone's identity on first relay connection.
-     *
-     * Reconnects automatically with exponential backoff on drops.
-     */
-    func connectRelay(relayWsUrl: String, jwt: String, pairToken: String) 
-    
-    /**
      * Tear down the current connection.
      */
     func disconnect() 
@@ -650,7 +633,8 @@ public protocol MobileClientProtocol: AnyObject, Sendable {
     /**
      * Reconnect over relay by paired KEY — no token — for a device already
      * paired. Reconnect loop sends a `Resume` and answers the daemon's challenge
-     * with a signed proof.
+     * with a signed proof. `relay_ws_url` is the full `wss://` path and `jwt` a
+     * JWT or API key. Reconnects with exponential backoff on drops.
      */
     func resumeRelay(relayWsUrl: String, jwt: String) 
     
@@ -748,39 +732,6 @@ open func beginAudioStream(sampleRate: UInt32)  {try! rustCall() {
     uniffi_mur_mobile_sdk_fn_method_mobileclient_begin_audio_stream(
             self.uniffiCloneHandle(),
         FfiConverterUInt32.lower(sampleRate),$0
-    )
-}
-}
-    
-    /**
-     * Connect to the Mac endpoint over LAN and pair. `pair_token` is the
-     * one-time token from the QR code. Progress arrives via the listener.
-     */
-open func connectLan(host: String, port: UInt16, pairToken: String)  {try! rustCall() {
-    uniffi_mur_mobile_sdk_fn_method_mobileclient_connect_lan(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(host),
-        FfiConverterUInt16.lower(port),
-        FfiConverterString.lower(pairToken),$0
-    )
-}
-}
-    
-    /**
-     * Connect via the mur-server relay using a JWT or API key.
-     * `relay_ws_url` should be the full WSS path, e.g.
-     * `"wss://relay.mur.run/api/v1/relay/mobile/ws"`.
-     * `pair_token` is still required — it is sent in the initial `Hello` so
-     * the Mac daemon can verify the phone's identity on first relay connection.
-     *
-     * Reconnects automatically with exponential backoff on drops.
-     */
-open func connectRelay(relayWsUrl: String, jwt: String, pairToken: String)  {try! rustCall() {
-    uniffi_mur_mobile_sdk_fn_method_mobileclient_connect_relay(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(relayWsUrl),
-        FfiConverterString.lower(jwt),
-        FfiConverterString.lower(pairToken),$0
     )
 }
 }
@@ -910,7 +861,8 @@ open func resumeLan(host: String, port: UInt16)  {try! rustCall() {
     /**
      * Reconnect over relay by paired KEY — no token — for a device already
      * paired. Reconnect loop sends a `Resume` and answers the daemon's challenge
-     * with a signed proof.
+     * with a signed proof. `relay_ws_url` is the full `wss://` path and `jwt` a
+     * JWT or API key. Reconnects with exponential backoff on drops.
      */
 open func resumeRelay(relayWsUrl: String, jwt: String)  {try! rustCall() {
     uniffi_mur_mobile_sdk_fn_method_mobileclient_resume_relay(
@@ -1854,12 +1806,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_begin_audio_stream() != 37524) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_connect_lan() != 42570) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_connect_relay() != 12779) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_disconnect() != 27364) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1887,7 +1833,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_resume_lan() != 45709) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_resume_relay() != 17443) {
+    if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_resume_relay() != 54778) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mur_mobile_sdk_checksum_method_mobileclient_send_audio_frame() != 33293) {

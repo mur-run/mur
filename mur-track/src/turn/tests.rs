@@ -494,3 +494,220 @@ fn promote_allows_a_small_repo_to_delete_most_of_itself() {
     }
     assert_eq!(track.promote().unwrap().promoted.len(), 3);
 }
+
+/// A turn track that has replaced the committed file `gone.txt`.
+fn replaced(td: &tempfile::TempDir, with: impl FnOnce(&Path)) -> TurnTrack {
+    let track = TurnTrack::create(&root(td), "turn-swap", TreeClone::Copy).unwrap();
+    let at = track.path().join("gone.txt");
+    std::fs::remove_file(&at).unwrap();
+    with(&at);
+    track
+}
+
+fn swap_and_undo(with: impl FnOnce(&Path), after: impl FnOnce(&Path)) {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = replaced(&td, with);
+    let agent = tempfile::tempdir().unwrap();
+    let store = crate::UndoStore::new(agent.path());
+    let files = track.diff_files().unwrap();
+    let mut m = store.snapshot("t", &project, track.path(), &files).unwrap();
+    let out = track.promote().unwrap();
+    assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
+    after(&project);
+    assert_eq!(store.drift(&m).unwrap(), []);
+    store.undo(&mut m).unwrap();
+    assert_eq!(read(&project.join("gone.txt")), "gone");
+    assert_eq!(read(&project.join("keep.txt")), "keep-dirty");
+}
+
+#[test]
+fn a_file_replaced_by_a_directory_is_promoted_and_undone() {
+    swap_and_undo(
+        |at| {
+            std::fs::create_dir_all(at.join("deep")).unwrap();
+            std::fs::write(at.join("deep/n"), "n").unwrap();
+        },
+        |project| assert_eq!(read(&project.join("gone.txt/deep/n")), "n"),
+    );
+    swap_and_undo(
+        |at| std::fs::create_dir(at).unwrap(),
+        |project| assert!(project.join("gone.txt").is_dir()),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_symlink_is_promoted_and_undone() {
+    swap_and_undo(
+        |at| std::os::unix::fs::symlink("keep.txt", at).unwrap(),
+        |project| assert!(project.join("gone.txt").is_symlink()),
+    );
+}
+
+/// The refusal must come before the project's file is removed.
+#[test]
+fn promote_refuses_a_nested_repository_and_keeps_the_file() {
+    let td = dirty_repo();
+    let track = replaced(&td, |at| {
+        let repo = at.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("f"), "f").unwrap();
+    });
+    let err = track.promote().unwrap_err();
+    assert!(format!("{err:#}").contains("nested"), "{err:#}");
+    assert_eq!(read(&root(&td).join("gone.txt")), "gone");
+}
+
+#[test]
+fn a_conflict_covers_what_the_turn_put_below_it() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = replaced(&td, |at| {
+        std::fs::create_dir(at).unwrap();
+        std::fs::write(at.join("n"), "n").unwrap();
+    });
+    std::fs::write(project.join("gone.txt"), "user edit").unwrap();
+    let out = track.promote().unwrap();
+    assert_eq!(out.conflicts, ["gone.txt", "gone.txt/n"].map(PathBuf::from));
+    assert_eq!(read(&project.join("gone.txt")), "user edit");
+}
+
+/// Turn replaces the committed directory `src` using `with`.
+fn replaced_dir(td: &tempfile::TempDir, with: impl FnOnce(&Path)) -> TurnTrack {
+    let track = TurnTrack::create(&root(td), "turn-dir", TreeClone::Copy).unwrap();
+    let at = track.path().join("src");
+    std::fs::remove_dir_all(&at).unwrap();
+    with(&at);
+    track
+}
+
+fn snapshot(track: &TurnTrack, agent: &Path) -> (crate::UndoStore, crate::TurnManifest) {
+    let store = crate::UndoStore::new(agent);
+    let files = track.diff_files().unwrap();
+    let m = store
+        .snapshot("t", track.project(), track.path(), &files)
+        .unwrap();
+    (store, m)
+}
+
+#[test]
+fn a_directory_replaced_by_a_file_is_promoted_and_undone() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let track = replaced_dir(&td, |at| std::fs::write(at, "file").unwrap());
+    let agent = tempfile::tempdir().unwrap();
+    let (store, mut m) = snapshot(&track, agent.path());
+    assert!(track.promote().unwrap().conflicts.is_empty());
+    assert_eq!(read(&project.join("src")), "file");
+    assert_eq!(store.drift(&m).unwrap(), []);
+    store.undo(&mut m).unwrap();
+    assert_eq!(read(&project.join("src/lib.rs")), "fn a() {}");
+}
+
+/// The link's target holds a file of the same name as one in the directory.
+#[cfg(unix)]
+#[test]
+fn a_directory_replaced_by_a_symlink_never_touches_the_target() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("lib.rs"), "outside").unwrap();
+    let track = replaced_dir(&td, |at| {
+        std::os::unix::fs::symlink(outside.path(), at).unwrap()
+    });
+    let agent = tempfile::tempdir().unwrap();
+    let (store, mut m) = snapshot(&track, agent.path());
+    assert!(track.promote().unwrap().conflicts.is_empty());
+    assert!(project.join("src").is_symlink());
+    assert_eq!(read(&outside.path().join("lib.rs")), "outside");
+    assert_eq!(store.drift(&m).unwrap(), []);
+
+    store.undo(&mut m).unwrap();
+    assert!(!project.join("src").is_symlink());
+    assert_eq!(read(&project.join("src/lib.rs")), "fn a() {}");
+    assert_eq!(read(&outside.path().join("lib.rs")), "outside");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+}
+
+/// Neither an ignored file nor an edit made during the turn is in the undo.
+#[test]
+fn promote_keeps_a_directory_holding_files_the_turn_did_not_see() {
+    for (file, bytes) in [("src/x.o", "ignored"), ("src/lib.rs", "user edit")] {
+        let td = dirty_repo();
+        let project = root(&td);
+        std::fs::write(project.join(".git/info/exclude"), "*.o\n").unwrap();
+        let track = replaced_dir(&td, |at| std::fs::write(at, "file").unwrap());
+        std::fs::write(project.join(file), bytes).unwrap();
+        let out = track.promote().unwrap();
+        assert_eq!(out.conflicts, ["src", "src/lib.rs"].map(PathBuf::from));
+        assert_eq!(read(&project.join(file)), bytes);
+    }
+}
+
+/// The user put the link there while the turn ran.
+#[cfg(unix)]
+#[test]
+fn promote_does_not_write_through_a_symlink_in_the_project() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let outside = tempfile::tempdir().unwrap();
+    let track = TurnTrack::create(&project, "turn-new", TreeClone::Copy).unwrap();
+    std::fs::create_dir(track.path().join("new")).unwrap();
+    std::fs::write(track.path().join("new/f"), "f").unwrap();
+    std::os::unix::fs::symlink(outside.path(), project.join("new")).unwrap();
+    let out = track.promote().unwrap();
+    assert_eq!(out.conflicts, [PathBuf::from("new/f")]);
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_refuses_to_restore_through_a_symlink_made_after_the_turn() {
+    let td = dirty_repo();
+    let project = root(&td);
+    let outside = tempfile::tempdir().unwrap();
+    let track = TurnTrack::create(&project, "turn-late", TreeClone::Copy).unwrap();
+    std::fs::write(track.path().join("gone.txt"), "edited").unwrap();
+    std::fs::write(track.path().join("src/lib.rs"), "edited").unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let (store, mut m) = snapshot(&track, agent.path());
+    track.promote().unwrap();
+    std::fs::rename(project.join("src"), project.join("moved")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), project.join("src")).unwrap();
+
+    let err = store.undo(&mut m).unwrap_err().to_string();
+    assert!(err.contains("src is not a directory now"), "{err}");
+    assert_eq!(read(&project.join("gone.txt")), "edited", "nothing undone");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+/// Files below a directory the turn replaced with a symlink are deletions,
+/// even when the link's target has files of the same names.
+#[cfg(unix)]
+#[test]
+fn mass_delete_guard_counts_files_behind_a_symlinked_parent() {
+    let n = MASS_DELETE_MIN * 2;
+    let td = dirty_repo();
+    let project = root(&td);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.join("many")).unwrap();
+    for i in 0..n {
+        std::fs::write(project.join(format!("many/f{i}")), "in").unwrap();
+        std::fs::write(outside.path().join(format!("f{i}")), "out").unwrap();
+    }
+    git(&project, &["add", "many"]);
+    git(&project, &["commit", "-q", "-m", "many"]);
+
+    let track = TurnTrack::create(&project, "turn-link", TreeClone::Copy).unwrap();
+    std::fs::remove_dir_all(track.path().join("many")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), track.path().join("many")).unwrap();
+
+    let err = track.promote().unwrap_err().to_string();
+    assert!(err.contains("looks emptied"), "{err}");
+    for i in 0..n {
+        assert_eq!(read(&project.join(format!("many/f{i}"))), "in");
+        assert_eq!(read(&outside.path().join(format!("f{i}"))), "out");
+    }
+}

@@ -53,6 +53,23 @@ pub fn map_args(rest: &[OsString], concierge_exists: bool) -> Option<Vec<OsStrin
     Some(argv)
 }
 
+/// The name the first-run commands use, as in the README.
+const FIRST_AGENT: &str = "coach";
+
+/// What bare `murmur` says on a machine with no agent yet: the commands that
+/// lead to a first conversation, ready to paste.
+pub fn first_agent_help() -> String {
+    let model = crate::cmd::agent::lifecycle::DEFAULT_MODEL;
+    format!(
+        "You have no agents yet. This creates one that runs on this machine (needs Ollama):\n\n  \
+         ollama pull {model}\n  \
+         mur agent create {FIRST_AGENT} --model {model}\n  \
+         murmur {FIRST_AGENT}\n\n\
+         To use Claude, GPT or another cloud model, run `mur model connect anthropic` (or openai, …)\n\
+         and give `--model` one of the names it adds.\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

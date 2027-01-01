@@ -28,7 +28,7 @@ path = "tests/support/askpass_probe.rs"
 required-features = ["test-support"]
 
 [features]
-# Exposes `PendingStore::force_state_for_test`, which bypasses the edge table.
+# Exposes the `*_for_test` seams, e.g. `PendingStore::force_state_for_test`, which bypasses the edge table.
 test-support = []
 
 [dev-dependencies]

@@ -129,6 +129,15 @@ impl OpenAiClient {
         }
     }
 
+    /// The same for text from the server that is not an error yet.
+    fn mask_text(&self, text: &str) -> String {
+        let secrets: &[&str] = match &self.auth {
+            OpenAiAuth::Bearer(key) => &[key],
+            OpenAiAuth::None => &[],
+        };
+        crate::sandbox::reqwest_guard::error_body(text, &self.base_url, secrets)
+    }
+
     /// Convenience constructor reading API key from `OPENAI_API_KEY` and base
     /// URL from `OPENAI_BASE_URL` (defaults to api.openai.com/v1).
     pub fn from_env(model: String) -> Result<Self, LlmError> {
@@ -543,6 +552,16 @@ impl LlmClient for OpenAiClient {
         let mut partial: std::collections::BTreeMap<u64, PartialToolCall> = Default::default();
         let mut activity = crate::llm::StreamActivity::from_env();
         let mut interrupted = false;
+        // Did the server say the reply was over? `[DONE]` or a
+        // `finish_reason`, whichever it sends: some send only one. The body
+        // closing is not that: a proxy restart or an upstream crash closes
+        // the socket cleanly part-way through a reply.
+        let mut finished = false;
+        // An `error` object the server sent in place of a delta. Kept apart
+        // from `finished`: a gateway writes `[DONE]` at the end of every
+        // stream, after an error as well, and that must not make the reply
+        // look complete.
+        let mut failed: Option<String> = None;
         loop {
             // Bounded by silence, never by total time (#1287). The bound is
             // applied to the arrival of BYTES, not to anything reaching the
@@ -568,12 +587,20 @@ impl LlmClient for OpenAiClient {
                     continue;
                 };
                 let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data == "[DONE]" {
+                    finished = true;
+                    continue;
+                }
+                if data.is_empty() {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                     continue;
                 };
+                if let Some(error) = stream_error(&v) {
+                    failed = Some(self.mask_text(&error));
+                    continue;
+                }
                 let delta = &v["choices"][0]["delta"];
                 // Reasoning models (DeepSeek-R1 etc.) put thinking in a separate
                 // field — forward it so the UI can show a "thinking" trace.
@@ -627,6 +654,7 @@ impl LlmClient for OpenAiClient {
                 // max_tokens cut (`"length"`) so the caller can mark the reply
                 // as truncated instead of passing it off as complete.
                 if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                    finished = true;
                     stop_reason = match fr {
                         "length" => StopReason::MaxTokens,
                         "tool_calls" => StopReason::ToolUse,
@@ -644,6 +672,25 @@ impl LlmClient for OpenAiClient {
                 }
             }
         }
+        // Ended without either terminator, or with an error: cut off. Decided
+        // before the calls are assembled, so a call whose arguments stopped
+        // mid-JSON is dropped rather than run with `{}`.
+        let unfinished = (!finished || failed.is_some()) && !interrupted;
+        if unfinished {
+            tracing::warn!(
+                model = %self.model,
+                text_chars = text.chars().count(),
+                open_tool_calls = partial.len(),
+                error = failed.as_deref().unwrap_or(""),
+                "openai stream ended with an error, or without finish_reason or [DONE]; \
+                 the reply is cut off"
+            );
+        }
+        // An idle interruption with nothing assembled is a `Timeout` below.
+        // A closed stream with nothing assembled is not: it keeps the
+        // empty-stream error it always had, which the task runner retries.
+        let idle = interrupted;
+        let interrupted = interrupted || unfinished;
         // A fragment set with no name never became a usable call (a server that
         // opened an index and then said nothing more about it); dropping it is
         // safer than inventing a nameless tool.
@@ -678,9 +725,12 @@ impl LlmClient for OpenAiClient {
             .collect();
         if interrupted {
             if text.is_empty() && tool_calls.is_empty() {
-                return Err(LlmError::Timeout);
+                if idle {
+                    return Err(LlmError::Timeout);
+                }
+            } else {
+                stop_reason = StopReason::Interrupted;
             }
-            stop_reason = StopReason::Interrupted;
         }
         // A turn that goes straight to a tool call carries no text at all, and
         // that is a complete, correct response — only a turn with neither text
@@ -688,7 +738,11 @@ impl LlmClient for OpenAiClient {
         // the whole output limit on thinking is not blank either: the caller has
         // to see `MaxTokens` to handle it.
         if text.is_empty() && tool_calls.is_empty() && stop_reason != StopReason::MaxTokens {
-            return Err(LlmError::InvalidResponse("empty streamed response".into()));
+            // The start of the text is what the task runner retries on.
+            return Err(LlmError::InvalidResponse(match failed {
+                Some(error) => format!("empty streamed response (error={error})"),
+                None => "empty streamed response".into(),
+            }));
         }
         Ok(LlmResponse {
             cache_creation_input_tokens: 0,
@@ -715,6 +769,23 @@ fn cached_prompt_tokens(usage: &serde_json::Value) -> Option<u64> {
     usage["prompt_tokens_details"]["cached_tokens"]
         .as_u64()
         .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
+}
+
+/// The message of an `error` object sent inside a stream, if `chunk` is one.
+/// This is how an OpenAI-compatible server reports a failure once it has
+/// answered 200. A `null` or empty `error` member says nothing and is not one:
+/// taking it for a failure would mark a good reply as cut off.
+fn stream_error(chunk: &serde_json::Value) -> Option<String> {
+    match chunk.get("error")? {
+        serde_json::Value::Object(error) if !error.is_empty() => Some(
+            match error.get("message").and_then(serde_json::Value::as_str) {
+                Some(message) => message.to_string(),
+                None => serde_json::Value::Object(error.clone()).to_string(),
+            },
+        ),
+        serde_json::Value::String(message) if !message.is_empty() => Some(message.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

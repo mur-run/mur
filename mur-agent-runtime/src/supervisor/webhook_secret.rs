@@ -139,6 +139,9 @@ fn report(e: SecretError, shown: &str) -> anyhow::Error {
         }
         SecretError::FileMode(_) => "the file's mode is not 0600".to_string(),
         SecretError::AgeDecrypt(_) => "the file could not be decrypted".to_string(),
+        SecretError::AgeIdentityRead { source, .. } => {
+            format!("cannot read the age identity file ({})", source.kind())
+        }
         _ => return anyhow::Error::new(e).context(format!("read webhook HMAC secret {shown}")),
     };
     anyhow::anyhow!("read webhook HMAC secret {shown}: {kind}")

@@ -80,14 +80,19 @@ pub(crate) fn resolve_api_key(cfg: &BackendConfig) -> Result<String> {
         use mur_common::secret::{SecretError, SecretRef};
         let sref: SecretRef = r.parse().map_err(|e: SecretError| {
             let why = e.log_reason();
-            anyhow::anyhow!("{} backend api_key_ref invalid: {why}", cfg.provider)
+            anyhow::anyhow!(
+                "{} backend (model `{}`) api_key_ref invalid: {why}",
+                cfg.provider,
+                cfg.model
+            )
         })?;
         // Not the ref itself: a `cmd:` one is a whole command line, where a
         // token can be.
         return sref.try_resolve_to_string_blocking().map_err(|e| {
             anyhow::anyhow!(
-                "{} backend api_key_ref did not resolve: {} (and no usable api_key_env fallback was attempted — fix or remove api_key_ref)",
+                "{} backend (model `{}`) api_key_ref did not resolve: {} (and no usable api_key_env fallback was attempted — fix or remove api_key_ref)",
                 cfg.provider,
+                cfg.model,
                 e.log_reason()
             )
         });
@@ -98,8 +103,10 @@ pub(crate) fn resolve_api_key(cfg: &BackendConfig) -> Result<String> {
         .unwrap_or_else(|| default_key_env(&cfg.provider));
     std::env::var(env_var).map_err(|_| {
         anyhow::anyhow!(
-            "{} backend env var {env_var} is not set or not readable",
-            cfg.provider
+            "{} backend (model `{}`) env var {} is not set or not readable",
+            cfg.provider,
+            cfg.model,
+            mur_common::secret::env_name_label(env_var)
         )
     })
 }

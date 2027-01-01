@@ -180,8 +180,8 @@ impl Gate {
             let (out, _) = runner.gate_response("t", std::slice::from_ref(&call)).await;
             out.get("c").map(|d| d.allow)
         });
-        // Wait for the gate itself, not a clock: it cannot finish while a
-        // question is open, and a slow disk must not read as "did not ask".
+        // Wait for the gate itself, not a clock: a slow disk must not read as
+        // "did not ask".
         let answered = tokio::select! {
             Some(n) = self.asked.recv() => {
                 let why = &n["params"]["calls"][0]["prompt"];
@@ -190,7 +190,7 @@ impl Gate {
                 self.why = why.as_str().unwrap_or_default().to_owned();
                 let id = n["params"]["hitl_id"].as_str().unwrap().to_string();
                 let tx = self.approvals.lock().await.remove(&id).unwrap();
-                let _ = tx.send(HitlDecision {
+                let sent = tx.send(HitlDecision {
                     release: None,
                     allow,
                     reason: None,
@@ -198,9 +198,13 @@ impl Gate {
                     awaiting_human: false,
                     refusal_code: None,
                 });
+                assert!(sent.is_ok(), "{cmd}: asked without waiting for the answer");
                 Some(n["params"]["risk"].as_str().unwrap_or("none").to_string())
             }
             done = &mut gate => {
+                // A gate that asks and does not wait can finish first.
+                let missed = self.asked.try_recv();
+                assert!(missed.is_err(), "{cmd}: asked without waiting: {missed:?}");
                 // No decision means the policy lets it run.
                 self.ran_unasked = done.unwrap().unwrap_or(true);
                 return None;
@@ -213,9 +217,10 @@ impl Gate {
     /// Run the `mur agent hitl <agent> forget <hash>` the last question names.
     fn forget_as_told(&self) {
         let agent = &self.runner.agent_name;
-        let start = format!("`mur agent hitl {agent} forget ");
-        let (_, rest) = self.why.split_once(&start).expect(&self.why);
-        let (prefix, _) = rest.split_once('`').unwrap();
+        let start = format!("mur agent hitl {agent} forget ");
+        // Found the way the approval panel finds it.
+        let told = mur_common::hitl::forget::command_in(&self.why).expect(&self.why);
+        let prefix = told.strip_prefix(&start).expect(told);
         let gone = self.store.real.forget(Some(prefix)).expect(&self.why);
         assert_eq!(gone.len(), 1, "{}", self.why);
     }
@@ -451,6 +456,7 @@ async fn a_remembered_no_says_how_to_be_asked_again() {
     g.call("rm -rf /srv/x", false).await;
     assert!(!g.runs_unasked("rm -rf /srv/x").await);
     assert_eq!(g.call(&ls, true).await.as_deref(), Some("destructive"));
+    assert!(g.why.contains("for 7 days"), "{}", g.why);
 
     g.forget_as_told();
     // Forgetting is no yes: it only brings the question back.
@@ -476,8 +482,12 @@ async fn a_hook_refusal_does_not_hide_a_remembered_no() {
         g.call(&ls, true).await;
         assert!(g.why.contains(says), "{}", g.why);
         assert!(g.why.contains("for 7 days"), "{}", g.why);
+        let limit = "does not get past a safety rule or a failed check";
+        assert!(g.why.contains(limit), "{}", g.why);
 
         g.forget_as_told();
+        // The rule or the check still stands, so nobody is asked yet.
+        assert!(!g.runs_unasked("rm -rf /srv/x").await);
         refuses.store(false, Ordering::Relaxed);
         assert!(g.call("rm -rf /srv/x", true).await.is_some());
         let tier = g.call(&ls, true).await;

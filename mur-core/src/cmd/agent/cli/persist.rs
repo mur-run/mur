@@ -41,6 +41,14 @@ pub struct ChannelMeta {
     pub handle: String,
 }
 
+impl ChannelMeta {
+    /// `{agent}#{ordinal}`, the `@` address of this conversation. `None` while
+    /// it has no number.
+    pub fn address(&self, agent: &str) -> Option<String> {
+        (self.ordinal > 0).then(|| format!("{agent}#{}", self.ordinal))
+    }
+}
+
 /// Listing entry; `id` is the channel id (was the session file stem).
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
