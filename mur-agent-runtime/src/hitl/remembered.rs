@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use mur_common::channel::{ChannelEvent, EventKind};
-use mur_common::hitl::{HitlResponse, HitlRevocation, check_fresh};
+use mur_common::hitl::{HitlResponse, HitlRevocation, TimeFault, check_fresh};
 use serde::Serialize;
 
 use super::store::Settled;
@@ -51,51 +51,86 @@ pub fn live_decisions(
     pubkey: &[u8; 32],
     now: DateTime<Utc>,
 ) -> HashMap<String, LiveDecision> {
-    // require_sig = true: this channel is only ever written signed, so an
-    // unsigned line is not ours — it neither decides nor revokes.
-    let verified = |e: &ChannelEvent| mur_channel::sign::verify_one(channel_id, e, pubkey, true);
-
-    let revocations: Vec<HitlRevocation> = events
-        .iter()
-        .filter(|e| e.kind == EventKind::Note)
-        .filter_map(|e| HitlRevocation::from_payload(&e.payload).filter(|_| verified(e)))
-        .collect();
-    let revoked = |hash: &str, at: DateTime<Utc>| {
-        revocations
-            .iter()
-            .any(|r| r.covers(hash) && at <= r.issued_at)
-    };
-
-    let mut live: HashMap<String, LiveDecision> = HashMap::new();
-    for e in events.iter().filter(|e| e.kind == EventKind::HitlResponse) {
-        let Ok(r) = serde_json::from_value::<HitlResponse>(e.payload.clone()) else {
-            continue;
-        };
-        if !counts_as_human(&r.surface) {
-            continue;
-        }
-        let Some(at) = r.issued_at else { continue };
-        if check_fresh(at, now).is_err() || revoked(&r.action_hash, at) || !verified(e) {
-            continue;
-        }
-        let newer = live
-            .get(&r.action_hash)
-            .is_none_or(|cur| at > cur.issued_at || (at == cur.issued_at && cur.allow && !r.allow));
-        if newer {
-            live.insert(
-                r.action_hash.clone(),
-                LiveDecision {
-                    expires_at: at + chrono::Duration::seconds(mur_common::hitl::APPROVAL_TTL_SECS),
-                    action_hash: r.action_hash,
-                    allow: r.allow,
-                    issued_at: at,
-                    label: r.label,
-                    surface: r.surface,
-                },
-            );
-        }
+    let mut rows = Rows::default();
+    for e in events {
+        rows.push(channel_id, e, pubkey, now);
     }
-    live
+    rows.live(now)
+}
+
+/// The rows of a decision log that can still settle a call, in log order.
+#[derive(Default)]
+pub(super) struct Rows {
+    revocations: Vec<HitlRevocation>,
+    decisions: Vec<LiveDecision>,
+}
+
+impl Rows {
+    /// Fold in the log's next event.
+    pub(super) fn push(
+        &mut self,
+        channel_id: &str,
+        e: &ChannelEvent,
+        pubkey: &[u8; 32],
+        now: DateTime<Utc>,
+    ) {
+        // require_sig = true: this channel is only ever written signed, so an
+        // unsigned line is not ours — it neither decides nor revokes.
+        let verified = || mur_channel::sign::verify_one(channel_id, e, pubkey, true);
+        if e.kind == EventKind::Note {
+            let revocation = HitlRevocation::from_payload(&e.payload).filter(|_| verified());
+            self.revocations.extend(revocation);
+        }
+        if e.kind != EventKind::HitlResponse {
+            return;
+        }
+        let Ok(r) = serde_json::from_value::<HitlResponse>(e.payload.clone()) else {
+            return;
+        };
+        let Some(at) = r.issued_at else { return };
+        if !counts_as_human(&r.surface) || expired(at, now) || !verified() {
+            return;
+        }
+        // A time too late to have an expiry never comes into force.
+        let ttl = chrono::Duration::seconds(mur_common::hitl::APPROVAL_TTL_SECS);
+        let Some(expires_at) = at.checked_add_signed(ttl) else {
+            return;
+        };
+        self.decisions.push(LiveDecision {
+            expires_at,
+            action_hash: r.action_hash,
+            allow: r.allow,
+            issued_at: at,
+            label: r.label,
+            surface: r.surface,
+        });
+    }
+
+    /// The decisions in force at `now`.
+    pub(super) fn live(&mut self, now: DateTime<Utc>) -> HashMap<String, LiveDecision> {
+        self.decisions.retain(|d| !expired(d.issued_at, now));
+        let mut live: HashMap<String, LiveDecision> = HashMap::new();
+        for d in &self.decisions {
+            let (hash, at) = (&d.action_hash, d.issued_at);
+            let revoked = |r: &HitlRevocation| r.covers(hash) && at <= r.issued_at;
+            if check_fresh(at, now).is_err() || self.revocations.iter().any(revoked) {
+                continue;
+            }
+            let newer = live.get(hash).is_none_or(|cur| {
+                at > cur.issued_at || (at == cur.issued_at && cur.allow && !d.allow)
+            });
+            if newer {
+                live.insert(hash.clone(), d.clone());
+            }
+        }
+        live
+    }
+}
+
+/// Past its lifetime for good. A row stamped in the future is not: it may
+/// still come into force.
+fn expired(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    check_fresh(at, now) == Err(TimeFault::AfterExpiry)
 }
 
 /// Every signed allow ever recorded, as `(action_hash, issued_at)`, ignoring
