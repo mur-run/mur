@@ -49,7 +49,11 @@ pub fn check_answer_time(
     if asked > now + skew || answered > now + skew {
         return Err(TimeFault::FromTheFuture);
     }
-    if answered < asked - skew {
+    // Subtract the two times, never `asked - skew`: callers check the time
+    // before the signature, so `asked` can be any value the log holds, and
+    // moving one near `DateTime::MIN_UTC` overflows and panics. The distance
+    // between any two `DateTime`s always fits a `Duration`.
+    if asked - answered > skew {
         return Err(TimeFault::BeforeRequest);
     }
     if answered - asked > Duration::seconds(APPROVAL_TTL_SECS) + skew {
@@ -85,6 +89,34 @@ mod tests {
         assert_eq!(
             check_answer_time(asked, asked - secs(SKEW + 1), now),
             Err(TimeFault::BeforeRequest)
+        );
+    }
+
+    /// The times are read from a log before their signature is checked, so
+    /// the ends of chrono's range must be refused, not panic.
+    #[test]
+    fn times_at_the_ends_of_the_range_are_refused() {
+        let now = Utc::now();
+        let (min, max) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        let line = serde_json::to_string(&min).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DateTime<Utc>>(&line).unwrap(),
+            min,
+            "a log line can carry it"
+        );
+        assert_eq!(check_fresh(min, now), Err(TimeFault::AfterExpiry));
+        assert_eq!(
+            check_fresh(min + secs(SKEW - 1), now),
+            Err(TimeFault::AfterExpiry)
+        );
+        assert_eq!(check_fresh(max, now), Err(TimeFault::FromTheFuture));
+        assert_eq!(
+            check_answer_time(now, min, now),
+            Err(TimeFault::BeforeRequest)
+        );
+        assert_eq!(
+            check_answer_time(min, max, now),
+            Err(TimeFault::FromTheFuture)
         );
     }
 
