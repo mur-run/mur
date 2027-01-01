@@ -52,7 +52,7 @@ mod tests;
 
 /// Where tracks live, under the project root. Shared with the fleet backend
 /// so one `.gitignore` line covers both.
-pub const WORKTREES_DIR: &str = ".worktrees";
+pub use mur_common::worktree::WORKTREES_DIR;
 
 /// Name prefix of every runtime-created turn track. Reclaim relies on it to
 /// tell a half-created turn track (no base file yet) from a hand-made

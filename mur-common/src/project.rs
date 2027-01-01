@@ -38,6 +38,38 @@ pub fn project_id(start: &Path) -> Option<String> {
     canon.to_str().map(str::to_owned)
 }
 
+/// Does the project id stamped on a skill name the `active` project?
+///
+/// Normally plain equality. Skills stamped before worktrees shared their main
+/// checkout's id carry a `<main>/.worktrees/<name>` path; once that worktree is
+/// removed the stamp can never equal any active id, so it is read as `<main>`.
+/// The skill file itself is never rewritten.
+pub fn stamp_matches(stamp: &str, active: &str) -> bool {
+    stamp == active || removed_worktree_project_id(Path::new(stamp)).as_deref() == Some(active)
+}
+
+/// Project id of the checkout that held the removed worktree `stamp`. `None`
+/// unless `stamp` is directly inside a [`WORKTREES_DIR`], is confirmed gone,
+/// and the directory above is still a repo root. A worktree that lived
+/// anywhere else left nothing in its path to recover the checkout from.
+///
+/// [`WORKTREES_DIR`]: crate::worktree::WORKTREES_DIR
+fn removed_worktree_project_id(stamp: &Path) -> Option<String> {
+    let dir = stamp.parent()?;
+    if dir.file_name()? != crate::worktree::WORKTREES_DIR {
+        return None;
+    }
+    // An unreadable path is not a removed one.
+    if !matches!(stamp.try_exists(), Ok(false)) {
+        return None;
+    }
+    let main = dir.parent()?;
+    main.join(".git")
+        .exists()
+        .then(|| project_id(main))
+        .flatten()
+}
+
 /// The active project id for scope matching: `MUR_ACTIVE_PROJECT` env override,
 /// else the current working dir's repo root. `None` when neither resolves
 /// (→ only user/enterprise skills inject). Single source used by both the CLI
@@ -201,5 +233,64 @@ mod tests {
         add_worktree(&main, &wt, "w");
         fs::remove_dir_all(main.join(".git")).unwrap();
         assert_eq!(project_id(&wt).unwrap(), canon_id(&wt));
+    }
+
+    /// A stamp left by a removed `.worktrees/<name>` names its main checkout,
+    /// and only that one.
+    #[test]
+    fn stamp_of_removed_worktree_matches_only_its_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = init_repo(tmp.path(), "main");
+        let other = init_repo(tmp.path(), "other");
+        let wt = main.join(crate::worktree::WORKTREES_DIR).join("turn-1");
+        add_worktree(&main, &wt, "w");
+        let stamp = canon_id(&wt);
+        fs::remove_dir_all(&wt).unwrap();
+
+        assert!(stamp_matches(&stamp, &canon_id(&main)));
+        assert!(!stamp_matches(&stamp, &canon_id(&other)));
+        // The same rule reaches injection.
+        let visible = |active: Option<&str>| {
+            crate::skill::manifest::scope_visible(
+                crate::skill::manifest::SkillScope::Project,
+                None,
+                Some(&stamp),
+                None,
+                None,
+                active,
+                None,
+            )
+        };
+        assert!(visible(Some(&canon_id(&main))));
+        assert!(!visible(Some(&canon_id(&other))));
+        assert!(!visible(None));
+    }
+
+    /// Cases that must stay unmatched: the directory still exists, it was not
+    /// under `.worktrees/`, or the directory above is no longer a repo root.
+    #[test]
+    fn stamp_is_not_remapped_without_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = init_repo(tmp.path(), "main");
+        let id = canon_id(&main);
+        let root = PathBuf::from(&id);
+        let gone = |p: PathBuf| p.to_str().unwrap().to_owned();
+
+        let live = root.join(crate::worktree::WORKTREES_DIR).join("live");
+        fs::create_dir_all(&live).unwrap();
+        assert!(!stamp_matches(&gone(live), &id));
+        assert!(!stamp_matches(&gone(root.join("sub").join("turn-1")), &id));
+
+        // `<main>/sub` is inside the repo but is not its root.
+        let nested = root
+            .join("sub")
+            .join(crate::worktree::WORKTREES_DIR)
+            .join("turn-1");
+        assert!(!stamp_matches(&gone(nested), &id));
+
+        let removed = gone(root.join(crate::worktree::WORKTREES_DIR).join("turn-1"));
+        assert!(stamp_matches(&removed, &id));
+        fs::remove_dir_all(main.join(".git")).unwrap();
+        assert!(!stamp_matches(&removed, &id));
     }
 }
