@@ -88,7 +88,9 @@ pub fn scope_visible(
     match scope {
         SkillScope::User => true,
         SkillScope::Enterprise => true,
-        SkillScope::Project => skill_project.is_some() && active_project == skill_project,
+        SkillScope::Project => skill_project
+            .zip(active_project)
+            .is_some_and(|(stamp, active)| crate::project::stamp_matches(stamp, active)),
         SkillScope::Fleet => skill_fleet.is_some() && active_fleet == skill_fleet,
         SkillScope::Team => skill_team.is_some() && active_team == skill_team,
     }

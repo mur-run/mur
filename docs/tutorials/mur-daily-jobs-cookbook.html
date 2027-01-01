@@ -1074,16 +1074,17 @@ content:
 
 <span class="c"># KILL-SWITCH: stop everything now / 緊急停止：立即全面停止</span>
 <span class="p">$</span> mur fleet stop devteam
-<span class="o">✋ a running --loop bails next iteration; the daemon skips it; manual run refuses</span>
+<span class="o">✋ a running loop starts no further step and cancels turns in flight;
+   the daemon skips the fleet; a manual run refuses</span>
 
-<span class="c"># Resume when ready / 恢復</span>
+<span class="c"># Allow runs again / 重新允許執行</span>
 <span class="p">$</span> mur fleet start devteam</code></pre></div>
   <div class="explain">
     <ul>
       <li><span class="en"><b>Spend is real, not projected:</b> each turn's actual input+output tokens flow back through the task usage into the loop's ledger; a 0-token iteration falls back to projection so spend can never silently under-count.</span>
           <span class="tw"><b>花費是真實值，不是預估：</b>每回合實際的輸入＋輸出 token 會經由任務用量回流到迴圈帳本；0 token 的迭代退回預估值，花費絕不會被靜默低估。</span><span class="cn"><b>花费是真实值，不是预估：</b>每回合实际的输入＋输出 token 会经由任务用量回流到循环账本；0 token 的迭代回退到预估值，花费绝不会被静默低估。</span><span class="ja"><b>支出は実測値であり、見積もりではありません：</b>各ターンの実際の入力＋出力 token がタスクの使用量経由でループの帳簿に還流します。0 token のイテレーションは見積もり値にフォールバックするため、支出が静かに過小計上されることは決してありません。</span><span class="ko"><b>지출은 실제 값이지 추정치가 아닙니다:</b> 매 턴의 실제 입력＋출력 token이 작업 사용량을 통해 루프 장부로 되돌아옵니다. 0 token 반복은 추정치로 폴백하므로 지출이 조용히 과소 계상되는 일은 절대 없습니다.</span></li>
-      <li><span class="en"><code>stop</code> writes a <code>.stopped</code> sentinel in <code>~/.mur/fleets/devteam/</code>; <code>start</code> clears it. Simple, inspectable, and honored by every execution path.</span>
-          <span class="tw"><code>stop</code> 會在 <code>~/.mur/fleets/devteam/</code> 寫入 <code>.stopped</code> 哨兵檔；<code>start</code> 清除它。簡單、可檢視，且所有執行路徑都遵守。</span><span class="cn"><code>stop</code> 会在 <code>~/.mur/fleets/devteam/</code> 写入 <code>.stopped</code> 哨兵文件；<code>start</code> 清除它。简单、可查看，且所有执行路径都遵守。</span><span class="ja"><code>stop</code> は <code>~/.mur/fleets/devteam/</code> に <code>.stopped</code> センチネルファイルを書き込み、<code>start</code> がそれを消去します。シンプルで、目視確認でき、すべての実行経路がこれに従います。</span><span class="ko"><code>stop</code>은 <code>~/.mur/fleets/devteam/</code>에 <code>.stopped</code> 센티널 파일을 기록하고, <code>start</code>는 이를 지웁니다. 단순하고 들여다볼 수 있으며, 모든 실행 경로가 이를 지킵니다.</span></li>
+      <li><span class="en"><code>stop</code> writes a <code>.stopped</code> sentinel in <code>~/.mur/fleets/devteam/</code>; <code>start</code> clears it. Simple, inspectable, and honored by every execution path. A stop does not wait for the iteration to end, but work already done (file edits, commits, pushes) is not rolled back, and <code>start</code> does not continue the stopped run. To continue later, use <code>mur fleet pause</code> and <code>mur fleet resume</code>.</span>
+          <span class="tw"><code>stop</code> 會在 <code>~/.mur/fleets/devteam/</code> 寫入 <code>.stopped</code> 哨兵檔；<code>start</code> 清除它。簡單、可檢視，且所有執行路徑都遵守。停止不會等這一輪跑完，但已完成的工作（檔案修改、commit、push）不會復原，<code>start</code> 也不會接續被停止的執行。想之後接著跑，請用 <code>mur fleet pause</code> 和 <code>mur fleet resume</code>。</span><span class="cn"><code>stop</code> 会在 <code>~/.mur/fleets/devteam/</code> 写入 <code>.stopped</code> 哨兵文件；<code>start</code> 清除它。简单、可查看，且所有执行路径都遵守。停止不会等这一轮跑完，但已完成的工作（文件修改、commit、push）不会还原，<code>start</code> 也不会接续被停止的运行。想之后接着跑，请用 <code>mur fleet pause</code> 和 <code>mur fleet resume</code>。</span><span class="ja"><code>stop</code> は <code>~/.mur/fleets/devteam/</code> に <code>.stopped</code> センチネルファイルを書き込み、<code>start</code> がそれを消去します。シンプルで、目視確認でき、すべての実行経路がこれに従います。停止はイテレーションの終わりを待ちませんが、完了済みの作業（ファイル編集、commit、push）は元に戻らず、<code>start</code> は停止した実行を再開しません。後で続きから実行したい場合は <code>mur fleet pause</code> と <code>mur fleet resume</code> を使います。</span><span class="ko"><code>stop</code>은 <code>~/.mur/fleets/devteam/</code>에 <code>.stopped</code> 센티널 파일을 기록하고, <code>start</code>는 이를 지웁니다. 단순하고 들여다볼 수 있으며, 모든 실행 경로가 이를 지킵니다. 정지는 반복이 끝나기를 기다리지 않지만, 이미 완료된 작업(파일 수정, commit, push)은 되돌리지 않으며 <code>start</code>는 정지된 실행을 이어서 진행하지 않습니다. 나중에 이어서 실행하려면 <code>mur fleet pause</code>와 <code>mur fleet resume</code>을 사용하세요.</span></li>
     </ul>
   </div>
 </article>
