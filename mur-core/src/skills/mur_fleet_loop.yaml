@@ -56,9 +56,13 @@ content:
     ## Kill-switch
 
     - `mur fleet stop <name>` writes `~/.mur/fleets/<name>/.stopped` — a
-      running loop bails at its next iteration, the daemon skips the
-      fleet, and a manual `run` refuses to start.
-    - `mur fleet start <name>` clears the kill-switch.
+      running loop does not wait for its next iteration: it starts no
+      further step and cancels the member turns in flight. The daemon
+      skips the fleet, and a manual `run` refuses to start. Work already
+      done (file edits, commits, pushes) is not rolled back.
+    - `mur fleet start <name>` clears the kill-switch. It does not
+      continue the stopped run; to halt a loop and continue it later, use
+      `mur fleet pause` and `mur fleet resume`.
 
     ## Unattended autorun
 
