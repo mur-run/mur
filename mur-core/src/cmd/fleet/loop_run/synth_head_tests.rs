@@ -516,6 +516,112 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
     );
 }
 
+/// A fake agent that answers one request per turn: (thinking, streamed text,
+/// the finished task).
+#[cfg(unix)]
+fn serve_turns(sock: &Path, turns: Vec<(&'static str, &'static str, serde_json::Value)>) {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        for (thinking, streamed, task) in turns {
+            let (conn, _) = listener.accept().unwrap();
+            let mut w = conn.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(conn).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            for (text, is_thinking) in [(thinking, true), (streamed, false)] {
+                let delta = json!({
+                    "jsonrpc": "2.0", "method": "message/delta",
+                    "params": { "text": text, "thinking": is_thinking },
+                });
+                writeln!(w, "{delta}").unwrap();
+            }
+            let reply = json!({ "jsonrpc": "2.0", "id": req["id"], "result": task });
+            writeln!(w, "{reply}").unwrap();
+        }
+    });
+}
+
+/// A synthesis the runtime marks as cut off must not end a marker run, not
+/// even when it is long enough and the model had already written the marker.
+#[cfg(unix)]
+#[test]
+fn a_cut_off_synthesis_is_recorded_without_the_marker() {
+    use crate::cmd::fleet::done_policy::RESEARCH_MARKER;
+    use mur_agent_runtime::turn_ledger::{MIME, StopKind, TurnLedger};
+    use serde_json::json;
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping a_cut_off_synthesis_is_recorded: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let turn = |text: &str, stop: StopKind| {
+        let ledger = TurnLedger {
+            stop,
+            ..Default::default()
+        };
+        let task = json!({
+            "state": "completed",
+            "usage": { "input_tokens": TURN_TOKENS, "output_tokens": TURN_TOKENS },
+            "messages": [{ "role": "agent", "parts": [
+                { "kind": "text", "text": format!("{text}\n{RESEARCH_MARKER}") },
+                { "kind": "data", "mimeType": MIME, "data": ledger },
+            ]}],
+        });
+        ("", "", task)
+    };
+    // (the router's turns, the recorded report, does it end the run?)
+    let cases = [
+        (vec![turn(REPORT, StopKind::EndTurn)], REPORT, true),
+        (
+            vec![turn(REPORT, StopKind::StreamInterrupted)],
+            REPORT,
+            false,
+        ),
+        // Cut off while it was listing the missing source.
+        (
+            vec![
+                turn(UNSOURCED_REPORT, StopKind::EndTurn),
+                turn(REPORT, StopKind::StreamInterrupted),
+            ],
+            UNSOURCED_REPORT,
+            false,
+        ),
+    ];
+    for (turns, report, ends) in cases {
+        let what = format!("{turns:?}");
+        let tokens = 2 * TURN_TOKENS * turns.len() as u64;
+        let h = Home::new();
+        // The first line has seq 0, which "after 0" does not cover.
+        h.system_note("delegated").unwrap();
+        let sock = h.path().join("r.sock");
+        running_lock(h.path(), FLEET_ROUTER, &sock);
+        serve_turns(&sock, turns);
+        let synthesis = synth::synthesize_via_router(
+            h.path(),
+            &fleet(Some(FLEET_ROUTER)),
+            "goal",
+            RESEARCH_MARKER,
+            "findings",
+            &|| true,
+            &|_| {},
+        )
+        .unwrap();
+        let events = ChannelService::open(h.path())
+            .unwrap()
+            .load_events(CHANNEL)
+            .unwrap();
+        let text = events.last().unwrap().payload["text"].as_str().unwrap();
+        assert!(text.starts_with(report), "{what}: {text}");
+        assert_eq!(
+            channel_has_marker(&events, RESEARCH_MARKER, 0),
+            ends,
+            "{what}: {text}"
+        );
+        assert_eq!(synthesis.usage.total(), tokens, "{what}");
+    }
+}
+
 /// Which router turns end the run. Its thinking is no answer, and the finished
 /// task's reply wins over the text that was streamed, which only stands in for
 /// a reply the task does not carry. A turn that failed, was cancelled or was
@@ -525,7 +631,6 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
 fn only_a_whole_reply_is_the_routers_verdict() {
     use mur_agent_runtime::turn_ledger::{Action, MIME, Outcome, StopKind, TurnLedger, render};
     use serde_json::{Value, json};
-    use std::io::{BufRead, BufReader, Write};
     if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
         eprintln!("skipping only_a_whole_reply_is_the_routers_verdict: set MUR_TEST_SOCKETS=1");
         return;
@@ -605,29 +710,11 @@ fn only_a_whole_reply_is_the_routers_verdict() {
         ("", "DONE", ended("failed", json!([])), false),
         ("", "DONE", ended("cancelled", json!([])), false),
     ];
-    let served = cases.clone();
     let h = Home::new();
     let sock = h.path().join("r.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     running_lock(h.path(), FLEET_ROUTER, &sock);
-    std::thread::spawn(move || {
-        for (thinking, streamed, task, _) in served {
-            let (conn, _) = listener.accept().unwrap();
-            let mut w = conn.try_clone().unwrap();
-            let mut line = String::new();
-            BufReader::new(conn).read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            for (text, is_thinking) in [(thinking, true), (streamed, false)] {
-                let delta = json!({
-                    "jsonrpc": "2.0", "method": "message/delta",
-                    "params": { "text": text, "thinking": is_thinking },
-                });
-                writeln!(w, "{delta}").unwrap();
-            }
-            let reply = json!({ "jsonrpc": "2.0", "id": req["id"], "result": task });
-            writeln!(w, "{reply}").unwrap();
-        }
-    });
+    let turns = cases.iter().cloned();
+    serve_turns(&sock, turns.map(|(a, b, task, _)| (a, b, task)).collect());
     for case in cases {
         let done = synth::ask_router_done(h.path(), &fleet(Some(FLEET_ROUTER)), &[]).unwrap();
         assert_eq!(done, case.3, "{case:?}");

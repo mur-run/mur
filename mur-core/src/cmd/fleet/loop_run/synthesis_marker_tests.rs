@@ -104,13 +104,16 @@ fn a_thin_synthesis_is_not_a_report() {
 /// right but short, and only a fleet with the length check off ends on it.
 #[test]
 fn a_short_report_ends_the_run_only_with_the_length_check_off() {
-    use super::synth::{compose_report, min_synthesis_chars};
+    use super::synth::{Reply, compose_report, min_synthesis_chars};
     let ends = |min: &str| {
         let fleet: Fleet = serde_yaml_ng::from_str(&format!(
             "name: f\nchannel_id: c\nloop: {{done_when: 'marker:DONE'{min}}}\n"
         ))
         .unwrap();
-        let mut ask = |_: &str| Ok(("All tests pass.\nDONE".to_string(), Default::default()));
+        let mut ask = |_: &str| {
+            let reply = Reply::Whole("All tests pass.\nDONE".to_string());
+            Ok((reply, Default::default()))
+        };
         let (report, _) = compose_report(
             &mut ask,
             "goal",

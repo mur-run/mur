@@ -216,8 +216,9 @@ pub fn check_guards(
 /// (markup or quotes that open and close around it, one closing mark and one
 /// check mark aside), and only when none of CONTINUE, NOT and INCOMPLETE
 /// appears in the reply. Lines below the verdict may explain it. A closed
-/// `<think>` block above it is the model thinking aloud, not the reply. This
-/// fails SAFE: any other reply returns false ("keep going"), even a yes with
+/// `<think>` block above it is the model thinking aloud, not the reply; with a
+/// second tag in the reply nothing says where the thinking ends. This fails
+/// SAFE: any other reply returns false ("keep going"), even a yes with
 /// its reason on the same line ("DONE: all tests passed"), which cannot be
 /// told apart from "DONE: step 1". The cap/deadline/stuck guards still bound
 /// the loop. Stopping early on a false positive is worse than one extra
@@ -240,6 +241,7 @@ pub fn is_converged(reply: &str) -> bool {
     let reply = reply
         .strip_prefix("<think>")
         .and_then(|rest| rest.split_once("</think>"))
+        .filter(|(thought, answer)| !thought.contains("<think>") && !answer.contains("</think>"))
         .map_or(reply, |(_, answer)| answer.trim_start());
     let first = reply.lines().next().unwrap_or_default().trim_end();
     let first = first.strip_suffix('✅').unwrap_or(first).trim_end();

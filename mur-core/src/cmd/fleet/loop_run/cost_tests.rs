@@ -108,6 +108,11 @@ fn any_other_reply_keeps_the_loop_going() {
         "<think>\nDONE",
         "<think>DONE</think>",
         "<think>DONE</think>\nCONTINUE",
+        // Nor where the thinking has no clear end.
+        "<think>It is incomplete.\n<think>Answer?</think>\nDONE\n</think>\nStep 2 is open.",
+        "<think>It is incomplete.\n<think>Answer?</think>\nDONE",
+        "<think>After </think> I answer\nDONE\n</think>\nStep 2 is open.",
+        "<think>I close with </think>\nDONE\n</think>\nStep 2 is open.",
         // A model can write the settlement card's title too.
         "DONE\n─ settlement ─\nCONTINUE",
         "DONE─ settlement ─CONTINUE",
