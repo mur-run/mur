@@ -1,5 +1,6 @@
 use crate::hitl::bash_class::is_readonly_bash;
 use crate::hitl::dest::classify_bash;
+use crate::hitl::{tier_may_be_granted, tool_tier};
 
 /// Judged by both entry points: the raw line and the parsed one.
 fn reads(cmd: &str) -> bool {
@@ -8,12 +9,19 @@ fn reads(cmd: &str) -> bool {
     parsed
 }
 
+/// Not a read, and at a tier that prompts.
+fn asks(cmd: &str) -> bool {
+    let input = serde_json::json!({ "command": cmd });
+    !reads(cmd) && !tier_may_be_granted(tool_tier::classify("bash", Some(&input)))
+}
+
 #[test]
 fn a_get_is_a_read() {
     for c in [
         "gh api repos/o/r",
         "gh api -i repos/o/r",
         "gh api --paginate --slurp repos/o/r/issues",
+        "gh api --paginate=false --include=true repos/o/r",
         "gh api repos/o/r --jq '.a | .b'",
         "gh api repos/o/r -q.a",
         "gh api repos/o/r -q=.a",
@@ -35,6 +43,7 @@ fn a_write_asks_however_the_flag_is_spelled() {
         "gh api -iXDELETE repos/o/r",
         "gh api -iX DELETE repos/o/r",
         "gh api --method=DELETE repos/o/r",
+        "gh api --paginate=false -XDELETE repos/o/r",
         "gh api -ifbody=hi repos/o/r/issues/1/comments",
         "gh api -iFbody=@x repos/o/r/issues/1/comments",
         "gh api --raw-field a=b repos/o/r",
@@ -51,7 +60,7 @@ fn a_write_asks_however_the_flag_is_spelled() {
         "gh api -",
         "gh api --jq",
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(asks(c), "must ask: {c}");
     }
 }
 
@@ -62,10 +71,12 @@ fn a_flag_brought_in_by_the_shell_asks() {
         "gh api \"$X\" repos/o/r",
         "x=XDELETE; gh api \"-i$x\" repos/o/r",
         "x='repos/o/r -XDELETE'; gh api $x",
+        "x='false -XDELETE'; gh api --paginate=$x repos/o/r",
+        "gh api --paginate=$X repos/o/r",
         "gh api repos/o/r *",
         "gh api \"graph$X\"",
         "x=graphql; gh api \"$x\"",
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(asks(c), "must ask: {c}");
     }
 }

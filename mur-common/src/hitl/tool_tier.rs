@@ -324,12 +324,16 @@ fn leaf(name: &str) -> &str {
 /// (`--force`) or `opaque_shell`. `None` = the `Write` fallback.
 fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
     let cmd = cmd.trim();
-    let scanned = scan_text(cmd);
+    judge_text(cmd, &scan_text(cmd))
+}
+
+/// The tier of `cmd` when the deny-lists read `scanned`.
+fn judge_text(cmd: &str, scanned: &str) -> (RiskTier, Option<String>) {
     // #2362: a mode change on the agent's own files is not a privilege
     // change; those segments are left out of the privileged scan only.
-    let privileged = self_chmod::without_self_scoped(cmd, &scanned);
-    let found = deny_lists(&scanned, &privileged, cmd);
-    match pty::send_tier(cmd, &scanned) {
+    let privileged = self_chmod::without_self_scoped(cmd, scanned);
+    let found = deny_lists(scanned, &privileged, cmd);
+    match pty::send_tier(cmd, scanned) {
         Some(send) if send.0 > found.0 => send,
         _ => found,
     }
@@ -347,8 +351,12 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
 /// see `variables`.
 fn scan_text(cmd: &str) -> String {
     let commands = super::heredoc_data::scan_text(cmd);
-    let text = dest::unproven_text(cmd).unwrap_or_else(|| commands.to_string());
-    variables::with_values(&text, &commands)
+    variables::with_values(&text_as_written(cmd, &commands), &commands)
+}
+
+/// [`scan_text`] before any variable is written out.
+fn text_as_written(cmd: &str, commands: &str) -> String {
+    dest::unproven_text(cmd).unwrap_or_else(|| commands.to_string())
 }
 
 /// The highest tier any deny-list gives, with the first match at that tier.
