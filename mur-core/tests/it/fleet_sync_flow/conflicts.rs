@@ -507,6 +507,36 @@ async fn a_new_agent_does_not_get_the_key_an_older_one_left_behind() {
     assert_ne!(key("x").unwrap(), own);
 }
 
+/// Its agent was renamed by an older build and purged after that, or the key is
+/// damaged. Either way nothing shows whose it is.
+#[tokio::test]
+async fn a_new_agent_does_not_get_a_key_without_an_owner() {
+    use mur_common::identity::{AgentIdentity, private_key_dir};
+    for damaged in [false, true] {
+        let (server, _store, _a, b) = two_devices().await;
+        let c = Device::new(&server, FleetEntityType::AgentProfile);
+        let [from, to] = [&b, &c].map(|d| private_key_dir(&d.home().join("agents/x")));
+        std::fs::create_dir_all(&to).unwrap();
+        let mut left = std::fs::read(from.join("identity.key")).unwrap();
+        if damaged {
+            left.truncate(5);
+        }
+        std::fs::write(to.join("identity.key"), &left).unwrap();
+
+        c.pull().await;
+        assert_eq!(c.held(), ["id-x"], "damaged: {damaged}");
+        assert!(!c.home().join("agents/x/profile.yaml").exists());
+        assert_eq!(std::fs::read(to.join("identity.key")).unwrap(), left);
+
+        // The way out that the message names.
+        std::fs::rename(&to, c.home().join("moved-away")).unwrap();
+        c.pull().await;
+        assert_eq!(c.held(), [""; 0]);
+        assert_eq!(c.read("x"), profile("x", "old"));
+        AgentIdentity::load(&c.home().join("agents/x")).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_command_fails_until_every_conflict_is_settled() {
     let (server, _store, a, b) = two_devices().await;

@@ -268,20 +268,26 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
     });
     if let Err(e) = renamed {
         // Or it could not start: the profile names another agent, and has no key.
-        let mut undone = write_atomic(&profile_path, yaml.as_bytes());
+        let mut failed = Vec::new();
+        if let Err(undo) = write_atomic(&profile_path, yaml.as_bytes()) {
+            failed.push(format!("{}: {undo:#}", profile_path.display()));
+        }
         if key_moved {
             // Not `rename_private_key`, which looks for the public key in `new_home`.
-            let dir = mur_common::identity::private_key_dir;
-            let back = fs::rename(dir(&new_home), dir(&old_home)).context("move the key back");
-            undone = undone.and(back);
+            let [from, to] =
+                [&new_home, &old_home].map(|h| mur_common::identity::private_key_dir(h));
+            if let Err(undo) = fs::rename(&from, &to) {
+                failed.push(format!("{} -> {}: {undo}", from.display(), to.display()));
+            }
         }
-        return Err(match undone {
-            Ok(()) => e,
-            Err(undo) => e.context(format!(
-                "'{old}' is only partly renamed, and undoing that failed too ({undo:#}). Run \
-                 `mur agent rename {old} {new}` again to finish it"
-            )),
-        });
+        if failed.is_empty() {
+            return Err(e);
+        }
+        return Err(e.context(format!(
+            "'{old}' is only partly renamed, and undoing that failed too ({}). Run `mur agent \
+             rename {old} {new}` again to finish it",
+            failed.join("; ")
+        )));
     }
     if let Err(e) = mur_common::entitlements_pin::rename_pin(&mur_home, old, new) {
         eprintln!(

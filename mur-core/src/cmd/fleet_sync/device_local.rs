@@ -172,24 +172,42 @@ fn id_at(mur_dir: &Path, name: &str) -> Option<String> {
     profile_logical_id(&std::fs::read_to_string(path).ok()?)
 }
 
-/// The agent whose private key is where one called `name` would look for its own.
-/// Older builds left it there when they renamed an agent.
-pub(super) fn owner_of_key_at(mur_dir: &Path, name: &str) -> Option<String> {
+/// Why the private key under `name` is not one for the agent that a pull writes
+/// there. Older builds left keys behind when they renamed an agent.
+pub(super) fn foreign_key(mur_dir: &Path, name: &str) -> Option<String> {
+    use mur_common::identity::{AgentIdentity, IdentityError, private_key_dir};
     let agents = mur_dir.join("agents");
     let dir = agents.join(name);
     // With a public key of its own, an agent does not accept another one's.
     if dir.join("identity.pub").exists() {
         return None;
     }
-    let key = mur_common::identity::AgentIdentity::load(&dir)
-        .ok()?
-        .pubkey_text();
-    let has_key = |other: &std::fs::DirEntry| {
-        std::fs::read_to_string(other.path().join("identity.pub"))
-            .is_ok_and(|public| public.trim() == key)
+    let key = match AgentIdentity::load(&dir) {
+        Ok(key) => Some(key.pubkey_text()),
+        Err(IdentityError::NotFound) => return None,
+        Err(_) => None,
     };
-    let owner = std::fs::read_dir(agents).ok()?.flatten().find(has_key)?;
-    Some(owner.file_name().to_string_lossy().into_owned())
+    let has_key = |other: &std::fs::DirEntry| {
+        let public = std::fs::read_to_string(other.path().join("identity.pub"));
+        public.is_ok_and(|public| Some(public.trim()) == key.as_deref())
+    };
+    let others = std::fs::read_dir(agents).into_iter().flatten().flatten();
+    if let Some(owner) = others.into_iter().find(has_key) {
+        let owner = owner.file_name();
+        let owner = owner.to_string_lossy();
+        return Some(format!(
+            "the signing key of `{owner}` is still under the name `{name}`. Run `mur agent rename \
+             {owner} {name}` and `mur agent rename {name} {owner}`, then sync again"
+        ));
+    }
+    // An agent that is here already may have lost only its public key.
+    (!dir.join("profile.yaml").exists()).then(|| {
+        format!(
+            "{} has a signing key of an agent that is not here any more. Move that directory \
+             away, then sync again",
+            private_key_dir(&dir).display()
+        )
+    })
 }
 
 /// Why the pulled `e`, an agent called `name`, does not belong in the directory of

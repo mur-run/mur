@@ -98,11 +98,8 @@ fn apply_profile(
     }
     let dir = resolver.mur_dir.join("agents").join(&name);
     let path = dir.join("profile.yaml");
-    if let Some(owner) = device_local::owner_of_key_at(resolver.mur_dir, &name) {
-        bail!(
-            "the signing key of `{owner}` is still under the name `{name}`. Run `mur agent rename \
-             {owner} {name}` and `mur agent rename {name} {owner}`, then sync again"
-        );
+    if let Some(reason) = device_local::foreign_key(resolver.mur_dir, &name) {
+        bail!(reason);
     }
     let _lock = entitlements_pin::lock_for_profile(&path)?;
     let mut decision = Decision::Apply(None);
