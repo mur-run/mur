@@ -378,6 +378,7 @@ async fn drain_stays_within_budget_when_jobs_ignore_sigterm() {
                     spool_dir: dir.path(),
                     vault: None,
                     slot: None,
+                    sccache: None,
                 })
             })
             .await

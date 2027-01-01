@@ -440,6 +440,7 @@ async fn cancel_kills_the_tasks_jobs() {
                 spool_dir: &base,
                 vault: None,
                 slot: None,
+                sccache: None,
             })
         })
         .await

@@ -716,7 +716,8 @@ fn ensure_write_grant_dirs(mur_home: &Path) {
     let _ = std::fs::create_dir_all(crate::tools::bash_cargo_slot::slot_dir(mur_home));
 }
 
-/// Create the agent's scratch dir and drop entries past `scratch.retention_days`.
+/// Create the agent's scratch dir, cut off the sccache server of an earlier run
+/// and drop entries past `scratch.retention_days`.
 /// Skipped (already-logged helper error) when the path cannot be derived.
 fn prune_agent_scratch(agent_home: &Path, mur_home: &Path) {
     let Ok(dir) = crate::agent_paths::agent_scratch_dir(agent_home) else {
@@ -726,6 +727,7 @@ fn prune_agent_scratch(agent_home: &Path, mur_home: &Path) {
         tracing::warn!(dir = %dir.display(), error = %e, "scratch dir not created; prune skipped");
         return;
     }
+    crate::agent_paths::sccache_server::cut_off_previous(&dir);
     let days = mur_common::config::Config::load_or_default(&mur_home.join("config.yaml"))
         .scratch
         .retention_days;
