@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../../i18n";
 import type { InboxItem } from "./inbox";
@@ -10,7 +10,7 @@ import type {
 } from "./useInbox";
 import { InboxIcon } from "./InboxIcon";
 import { isHighRisk, riskLabel } from "./risk";
-import { useSwapGuard } from "../useSwapGuard";
+import { useMoveGuard } from "./useMoveGuard";
 import { SshInboxCard } from "../ssh/SshInboxCard";
 import { BrowserInboxCard } from "../browser/BrowserInboxCard";
 import type { PendingView as BrowserPendingView } from "../browser/browserApi";
@@ -35,16 +35,9 @@ interface Props {
  */
 export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
   const { t } = useT();
-  const { moved, onClickCapture } = useSwapGuard();
-  // An answered card leaves the list and the next ones take its place; a new one
-  // pushes those below it down. A card that stayed where it is keeps working.
-  const listRef = useRef<HTMLDivElement>(null);
-  const tops = useRef<Map<Element, number> | null>(null);
-  useLayoutEffect(() => {
-    const now = new Map([...(listRef.current?.children ?? [])].map((el) => [el, (el as HTMLElement).offsetTop]));
-    for (const [el, top] of now) if (tops.current && tops.current.get(el) !== top) moved(el);
-    tops.current = now;
-  }, [moved, items]);
+  // An answered card leaves the list, a new one comes in, or a card changes its
+  // size: the others move. A card that stayed where it is keeps working.
+  const { listRef, onClickCapture } = useMoveGuard(items);
 
   if (items.length === 0) return null;
 
