@@ -613,6 +613,8 @@ fn a_cut_off_synthesis_is_recorded_without_the_marker() {
             .unwrap();
         let text = events.last().unwrap().payload["text"].as_str().unwrap();
         assert!(text.starts_with(report), "{what}: {text}");
+        let marked = text.lines().any(|line| line.trim() == RESEARCH_MARKER);
+        assert_eq!(marked, ends, "{what}: {text}");
         assert_eq!(
             channel_has_marker(&events, RESEARCH_MARKER, 0),
             ends,

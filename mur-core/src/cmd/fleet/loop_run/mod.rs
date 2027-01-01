@@ -240,8 +240,8 @@ pub fn is_converged(reply: &str) -> bool {
     let reply = reply.trim();
     let reply = reply
         .strip_prefix("<think>")
+        .filter(|rest| !rest.contains("<think>") && rest.matches("</think>").count() == 1)
         .and_then(|rest| rest.split_once("</think>"))
-        .filter(|(thought, answer)| !thought.contains("<think>") && !answer.contains("</think>"))
         .map_or(reply, |(_, answer)| answer.trim_start());
     let first = reply.lines().next().unwrap_or_default().trim_end();
     let first = first.strip_suffix('✅').unwrap_or(first).trim_end();
