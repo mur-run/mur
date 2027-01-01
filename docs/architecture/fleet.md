@@ -28,7 +28,8 @@ channels (blackboard), `channel/delegate` (supervisor edge), the DAG executor, s
   sentinel; the router writes a final report after each successful iteration and the loop appends
   the marker if it is missing),
   `done_when: queue-empty` (stops once an iteration finds nothing queued; a run's own `--goal` is
-  done once, after the queued jobs), or router DONE/CONTINUE. Queued jobs always run before `--goal`.
+  done once, after the queued jobs), or router DONE/CONTINUE. Queued jobs always run before `--goal`;
+  with a marker or router judgment, the run can end before it reaches the goal.
   Save bounds with `mur fleet limits`; once a fleet has a `limits:` block, the legacy
   `loop.deadline` / `loop.budget_usd` that `set-loop` writes are ignored.
 - **daemon auto-run** — `fleet_tick` fires any fleet whose `loop.trigger` is due (`interval:<dur>`
