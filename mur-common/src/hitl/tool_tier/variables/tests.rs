@@ -1,7 +1,9 @@
 //! A command's tier must not depend on whether its words come from variables.
 
 use super::{UNREADABLE, with_values};
-use crate::hitl::tool_tier::{classify, classify_with_trigger};
+use crate::hitl::tool_tier::{
+    classify, classify_bash_trigger, classify_with_trigger, judge_text, text_as_written,
+};
 use crate::hitl::{RiskTier, tier_may_be_granted};
 
 fn tier(cmd: &str) -> RiskTier {
@@ -214,4 +216,61 @@ fn a_line_full_of_variables_is_read_quickly() {
         with_values(&line, &line);
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// Pieces of a line, joined in every order: values, quotes left open, and
+/// commands that one more word can make harmless or harmful.
+const PIECES: &[&str] = &[
+    "x=rm;",
+    "x=-n;",
+    "x='a b'",
+    "x=log",
+    "$x",
+    "\"$x\"",
+    "git $x",
+    "git clean",
+    "git restore --staged $x f",
+    "git push",
+    "chmod +x $x",
+    "chmod 777 f",
+    "service $x restart",
+    "find . $x",
+    "-delete",
+    "mur pty $x a",
+    "r${y}m f",
+    ";",
+    "|",
+    "> f",
+    "'",
+    "\"",
+    "\\",
+    "# ",
+    "<<E\n",
+];
+
+/// Writing the variables out only adds to what the deny-lists read, so no
+/// line may get a lower tier from it than from its text alone.
+#[test]
+fn writing_out_the_values_only_raises_the_tier() {
+    let (mut raised, mut lowered) = (0, Vec::new());
+    for a in PIECES {
+        for b in PIECES {
+            for c in PIECES {
+                let line = format!("{a} {b} {c}");
+                let cmd = line.trim();
+                let commands = crate::hitl::heredoc_data::scan_text(cmd);
+                let alone = judge_text(cmd, &text_as_written(cmd, &commands)).0;
+                let got = classify_bash_trigger(cmd).0;
+                raised += usize::from(got > alone);
+                if got < alone {
+                    lowered.push(format!("{cmd:?}: {alone:?} became {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(lowered.is_empty(), "{}", lowered.join("\n"));
+    assert!(
+        raised > 0,
+        "no line used its values, so nothing was compared"
+    );
 }

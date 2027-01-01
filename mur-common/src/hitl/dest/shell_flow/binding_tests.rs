@@ -2,6 +2,9 @@
 
 use crate::hitl::dest::classify_bash;
 
+/// These tests are about the read proof only. A command that is not proved a
+/// read gets its tier from the deny-lists, and that may be `Write`, which does
+/// not ask.
 fn reads(cmd: &str) -> bool {
     classify_bash(cmd).is_some()
 }
@@ -21,7 +24,7 @@ fn a_value_bound_before_the_command_is_used() {
 }
 
 #[test]
-fn a_command_that_runs_before_or_without_the_binding_asks() {
+fn a_command_that_runs_before_or_without_the_binding_is_not_a_read() {
     for c in [
         "$x rm -rf y; x=echo",
         "gh pr $x merge 1; x=view",
@@ -34,12 +37,12 @@ fn a_command_that_runs_before_or_without_the_binding_asks() {
         "_=view; echo merge; gh pr $_ 1",
         "echo secrets; kubectl get \"$_\" -o yaml",
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(!reads(c), "not a read: {c}");
     }
 }
 
 #[test]
-fn a_value_another_command_may_change_asks() {
+fn a_value_another_command_may_change_is_not_a_read() {
     for c in [
         "x=view; x=\"merge\"; gh pr $x 1",
         "x=view; declare x=merge; gh pr \"$x\" 1",
@@ -48,7 +51,7 @@ fn a_value_another_command_may_change_asks() {
         "x=view; read x; gh pr \"$x\" 1",
         "x=view; . ./f; gh pr \"$x\" 1",
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(!reads(c), "not a read: {c}");
     }
 }
 
@@ -66,6 +69,6 @@ fn a_value_is_judged_as_the_words_bash_makes_of_it() {
         "rg --p\"re\"=sh pat",
         "rg pat *",
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(!reads(c), "not a read: {c}");
     }
 }
