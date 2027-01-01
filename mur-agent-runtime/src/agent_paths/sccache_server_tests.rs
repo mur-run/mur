@@ -207,6 +207,9 @@ async fn a_held_server_outlives_its_idle_timeout() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(!s.is_up(), "the server was kept up after the build");
+    // What it left on the socket is not in the way of the next one.
+    let _next = hold_for("cargo build", &s.env).await;
+    assert!(s.is_up(), "no server after the idle exit");
 }
 
 /// A server that was there before the command is held too, whoever started it.
@@ -339,10 +342,12 @@ impl SlowStart {
              [ -e '{refuse}' ] && exit 2\n\
              printf %s \"$SCCACHE_SERVER_UDS\" > '{asked}.tmp'; mv '{asked}.tmp' '{asked}'\n\
              while [ ! -e '{go}' ]; do sleep 0.05; done\n\
-             else echo \"$1\" >> '{log}'; fi",
+             [ ! -e '{fail}' ]\n\
+             else echo \"$1 $SCCACHE_SERVER_UDS\" >> '{log}'; fi",
             refuse = at("refuse"),
             asked = at("asked"),
             go = at("go"),
+            fail = at("fail"),
             log = at("log"),
         ));
         let path = format!(
@@ -369,29 +374,142 @@ impl SlowStart {
         self.dir.path().join(name)
     }
 
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.at("log")).unwrap_or_default()
+    }
+
     fn requests(&self) -> usize {
-        let log = std::fs::read_to_string(self.at("log")).unwrap_or_default();
-        log.matches("--show-stats").count()
+        self.log().matches("--show-stats").count()
+    }
+
+    /// The path the last start was given.
+    fn asked(&self) -> std::path::PathBuf {
+        std::fs::read_to_string(self.at("asked")).unwrap().into()
     }
 
     /// Let the next start begin, and make the server it asks for.
     async fn serve_start(&self) -> std::os::unix::net::UnixListener {
-        std::fs::remove_file(self.at("refuse")).unwrap();
+        let _ = std::fs::remove_file(self.at("refuse"));
         let t0 = std::time::Instant::now();
         while !self.at("asked").exists() {
             assert!(t0.elapsed() < START_TIMEOUT, "no start");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let socket = std::fs::read_to_string(self.at("asked")).unwrap();
-        // As sccache does.
-        let _ = std::fs::remove_file(&socket);
-        std::os::unix::net::UnixListener::bind(&socket).unwrap()
+        // Fails when something is there: every start has a path of its own.
+        std::os::unix::net::UnixListener::bind(self.asked()).unwrap()
     }
 
     /// Replace what is on the command's socket, as a compile's start would.
     fn compile_starts_a_server(&self) -> std::os::unix::net::UnixListener {
         let _ = std::fs::remove_file(self.at(SOCKET_FILE));
         std::os::unix::net::UnixListener::bind(self.at(SOCKET_FILE)).unwrap()
+    }
+}
+
+/// Wait until nothing is at `path`.
+async fn gone(path: &std::path::Path) {
+    let t0 = std::time::Instant::now();
+    while path.exists() {
+        assert!(t0.elapsed() < START_TIMEOUT, "{} is left", path.display());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A command that ends during the start must not leave a server on a path that
+/// nothing uses or cleans up.
+#[tokio::test]
+async fn a_start_goes_on_when_its_command_ends() {
+    let s = SlowStart::new();
+    let hold = hold_for("cargo build", &s.env).await;
+    let _ours = s.serve_start().await;
+    drop(hold);
+    // Time for the abort to take effect.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(s.at("go"), "").unwrap();
+    gone(&s.asked()).await;
+    assert!(comes_up(&s.at(SOCKET_FILE), Duration::ZERO).await);
+}
+
+/// A start that fails with its server up, as on a timeout: the server is
+/// stopped, and is not in the way of the next start even if it stays.
+#[tokio::test]
+async fn a_failed_start_does_not_block_the_next_one() {
+    let s = SlowStart::new();
+    let _hold = hold_for("cargo build", &s.env).await;
+    std::fs::write(s.at("fail"), "").unwrap();
+    let _stays = s.serve_start().await;
+    let first = s.asked();
+    std::fs::write(s.at("refuse"), "").unwrap();
+    std::fs::write(s.at("go"), "").unwrap();
+    gone(&first).await;
+    let stop = format!("--stop-server {}", first.display());
+    assert!(s.log().contains(&stop), "not stopped: {}", s.log());
+
+    // `go` too: the next start must wait until its server is there.
+    for name in ["asked", "fail", "go"] {
+        std::fs::remove_file(s.at(name)).unwrap();
+    }
+    let _ours = s.serve_start().await;
+    assert_ne!(s.asked(), first, "the path was used again");
+    std::fs::write(s.at("go"), "").unwrap();
+    assert!(comes_up(&s.at(SOCKET_FILE), START_TIMEOUT).await);
+}
+
+/// Our server is stopped when one of a compile was first. Without an idle
+/// timeout it would run forever.
+#[tokio::test]
+async fn a_server_that_lost_the_race_is_stopped() {
+    let Some(mut s) = RealSccache::new(&[("SCCACHE_IDLE_TIMEOUT", "0")]) else {
+        return;
+    };
+    let at = |name: &str| s.dir.path().join(name);
+    let (theirs, kept, ready) = (at(SOCKET_FILE), at("kept"), at("ready"));
+    // The compile's server appears while ours starts. The second name of our
+    // socket shows whether ours still runs after the first one is removed.
+    let _theirs = std::os::unix::net::UnixListener::bind(&ready).unwrap();
+    let _bin = s.wrap(&format!(
+        "if [ \"$1\" = --start-server ]; then\n\
+         \"$real\" \"$@\" || exit\n\
+         ln \"$SCCACHE_SERVER_UDS\" '{}' && mv '{}' '{}'\n\
+         exit\n\
+         fi",
+        kept.display(),
+        ready.display(),
+        theirs.display()
+    ));
+    let _hold = hold_for("cargo build", &s.env).await;
+    assert!(kept.exists(), "ours was not started");
+    let t0 = std::time::Instant::now();
+    let runs = || std::os::unix::net::UnixStream::connect(&kept).is_ok();
+    while runs() && t0.elapsed() < START_TIMEOUT {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left = runs();
+    let _ = std::process::Command::new("sccache")
+        .arg("--stop-server")
+        .env(SOCKET_KEY, &kept)
+        .output();
+    assert!(!left, "ours still runs");
+}
+
+/// A run that ended during a start leaves a server on the path of that start.
+#[test]
+fn a_boot_cuts_off_an_interrupted_start() {
+    let d = tempfile::tempdir().unwrap();
+    let name = new_socket_name();
+    assert!(name.len() <= SOCKET_FILE.len(), "{name}");
+    let socket = d.path().join(&name);
+    let lock = d.path().join(format!("{name}{LOCK_SUFFIX}"));
+    let _old = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let others = ["scc-notes", "scc-1234567", "scc-123456789", "x.lock"].map(|n| d.path().join(n));
+    for f in others.iter().chain([&lock]) {
+        std::fs::write(f, "").unwrap();
+    }
+    cut_off_previous(d.path());
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    assert!(!lock.exists());
+    for f in &others {
+        assert!(f.exists(), "{} was removed", f.display());
     }
 }
 
@@ -404,6 +522,7 @@ async fn a_start_that_succeeds_does_not_claim_the_server_of_a_compile() {
     let _ours = s.serve_start().await;
     let _theirs = s.compile_starts_a_server();
     std::fs::write(s.at("go"), "").unwrap();
+    gone(&s.asked()).await;
     tokio::time::sleep(FIRST_RETRY * 4).await;
     assert_eq!(s.requests(), 0, "the server of the compile was kept up");
 }

@@ -25,7 +25,11 @@
 
 use std::path::Path;
 #[cfg(unix)]
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// Words that mark a command as one that may compile through sccache.
 const BUILD_COMMAND_WORDS: &[&str] = &["cargo", "sccache"];
@@ -70,6 +74,31 @@ const IDLE_TIMEOUT_KEY: &str = "SCCACHE_IDLE_TIMEOUT";
 
 /// Name of the server's socket in the agent's scratch dir.
 pub(crate) const SOCKET_FILE: &str = "sccache.sock";
+
+/// Start of the name a server has until it is moved to the real socket; eight
+/// hex digits follow. No longer than [`SOCKET_FILE`], because the length of a
+/// socket path is limited.
+const NEW_SOCKET_PREFIX: &str = "scc-";
+
+/// sccache 0.23 makes a file with this ending next to a socket.
+const LOCK_SUFFIX: &str = ".lock";
+
+/// A name that no other start uses, so that a server left on the name of an
+/// interrupted one cannot be in the way.
+#[cfg(unix)]
+fn new_socket_name() -> String {
+    // The last bits of a v7 UUID are random; the first are the time.
+    let id = uuid::Uuid::now_v7().as_u128() as u32;
+    format!("{NEW_SOCKET_PREFIX}{id:08x}")
+}
+
+/// Whether [`new_socket_name`] made `name`, or sccache its lock file.
+fn is_new_socket_name(name: &str) -> bool {
+    name.strip_suffix(LOCK_SUFFIX)
+        .unwrap_or(name)
+        .strip_prefix(NEW_SOCKET_PREFIX)
+        .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// Whether `command` runs one of [`BUILD_COMMAND_WORDS`] as a program.
 pub fn wants_server(command: &str) -> bool {
@@ -135,15 +164,13 @@ struct SocketState {
     ours: Option<ServerId>,
     /// The last other server seen, and whether to keep it up.
     other: Option<(ServerId, bool)>,
+    /// Held while a server is started, so that commands which begin together
+    /// start one and not one each.
+    starting: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[cfg(unix)]
 static SOCKETS: Mutex<Option<HashMap<String, SocketState>>> = Mutex::new(None);
-
-/// Held while a server is started, so that commands which begin together start
-/// one and not one each.
-#[cfg(unix)]
-static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(unix)]
 fn with_state<T>(socket: &str, f: impl FnOnce(&mut SocketState) -> T) -> T {
@@ -326,40 +353,62 @@ async fn start_or_touch(socket: &str, env: &[(String, String)]) -> Check {
     check
 }
 
+/// [`start_and_publish`] in a task of its own. The caller is aborted when its
+/// command ends, and a start that is cut short can leave a server running that
+/// nothing uses or stops. The task is bounded by the timeouts of its calls.
+#[cfg(unix)]
+async fn start(socket: &str, env: &[(String, String)]) -> Check {
+    let (socket, env) = (socket.to_owned(), env.to_vec());
+    tokio::spawn(async move { start_and_publish(&socket, &env).await })
+        .await
+        .unwrap_or(Check::Failed)
+}
+
 /// Start a server and put it on `socket`. It starts on a path that only we use:
 /// sccache replaces a socket that is there, so after a start on `socket` itself
 /// the server there could be the one of a compile that started at that moment.
 #[cfg(unix)]
-async fn start(socket: &str, env: &[(String, String)]) -> Check {
-    let _starting = STARTING.lock().await;
+async fn start_and_publish(socket: &str, env: &[(String, String)]) -> Check {
+    let starting = with_state(socket, |state| state.starting.clone());
+    let _starting = starting.lock().await;
     if is_listening(socket).await {
         // Another command was first, or a compile. The next check, which is
         // soon, tells which.
         return Check::NotOurs;
     }
-    // In the same directory for the rename, and short: the length of a socket
-    // path is limited.
-    let own = Path::new(socket).with_file_name(format!("n{}", std::process::id()));
+    // In the same directory for the rename.
+    let own = Path::new(socket).with_file_name(new_socket_name());
     let Some(own) = own.to_str() else {
         return Check::Failed;
     };
-    let check = call_sccache("--start-server", START_TIMEOUT, own, env).await;
-    if check != Check::Up {
-        return check;
+    let mut check = call_sccache("--start-server", START_TIMEOUT, own, env).await;
+    if check == Check::Up {
+        check = publish(own, socket).await;
     }
+    if check != Check::Up && is_listening(own).await {
+        // Not left to its idle timeout, which the user may have turned off. A
+        // server that gets here later exits: nobody waits for its start.
+        call_sccache("--stop-server", REQUEST_TIMEOUT, own, env).await;
+    }
+    // The socket is gone already when it was moved.
+    let _ = std::fs::remove_file(own);
+    let _ = std::fs::remove_file(format!("{own}{LOCK_SUFFIX}"));
+    check
+}
+
+/// Move our new server from `own` to `socket`, unless one is there by now.
+#[cfg(unix)]
+async fn publish(own: &str, socket: &str) -> Check {
     let Some(id) = ServerId::at(own) else {
         return Check::Failed;
     };
     if is_listening(socket).await {
-        // Without its socket ours is out of reach and exits when idle.
-        let _ = std::fs::remove_file(own);
         return Check::NotOurs;
     }
     // Before the rename, so that no other command takes it for a foreign one.
     with_state(socket, |state| state.ours = Some(id));
     if let Err(e) = std::fs::rename(own, socket) {
         tracing::warn!(socket, error = %e, "sccache socket not moved into place");
-        let _ = std::fs::remove_file(own);
         return Check::Failed;
     }
     Check::Up
@@ -397,13 +446,21 @@ async fn call_sccache(arg: &str, limit: Duration, socket: &str, env: &[(String, 
 /// server runs the compilers itself, in the sandbox of the run that started
 /// it, so grants that changed since then would not apply to a build. Without
 /// its socket nothing can reach it: the next build starts a new server and the
-/// old one exits on its idle timeout.
+/// old one exits on its idle timeout, if the user did not turn that off. The
+/// same for a server whose start the end of that run interrupted.
 pub fn cut_off_previous(scratch: &Path) {
-    let socket = scratch.join(SOCKET_FILE);
-    if let Err(e) = std::fs::remove_file(&socket)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(socket = %socket.display(), error = %e, "old sccache socket not removed");
+    let interrupted = std::fs::read_dir(scratch)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_new_socket_name))
+        .map(|e| e.path());
+    for path in interrupted.chain([scratch.join(SOCKET_FILE)]) {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(socket = %path.display(), error = %e, "old sccache socket not removed");
+        }
     }
 }
 
