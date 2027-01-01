@@ -184,7 +184,16 @@ pub enum StopReason {
 impl StopReason {
     /// The provider stopped the reply at a limit, so it is not complete.
     pub fn hit_limit(&self) -> bool {
-        matches!(self, Self::MaxTokens | Self::ContextFull)
+        self.limit_marker().is_some()
+    }
+
+    /// The marker for a reply cut off at a limit, naming the limit it hit.
+    pub fn limit_marker(&self) -> Option<&'static str> {
+        match self {
+            Self::MaxTokens => Some(MAX_TOKENS_TRUNCATION_MARKER),
+            Self::ContextFull => Some(CONTEXT_FULL_TRUNCATION_MARKER),
+            _ => None,
+        }
     }
 }
 
@@ -195,6 +204,10 @@ impl StopReason {
 /// users, delegating agents, and channel history all read this text, and a
 /// silent mid-word cut is how issue #715's corrupted artifact happened.
 pub const MAX_TOKENS_TRUNCATION_MARKER: &str = "\n\n[output truncated: max_tokens reached]";
+
+/// The same for a reply that filled the context window
+/// ([`StopReason::ContextFull`]). A larger `max_tokens` would not help.
+pub const CONTEXT_FULL_TRUNCATION_MARKER: &str = "\n\n[output truncated: context window full]";
 
 /// Visible marker appended when a stream stopped sending and the partial reply
 /// was kept ([`StopReason::Interrupted`]). Same rule as

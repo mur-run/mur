@@ -120,6 +120,8 @@ pub enum StopKind {
     LoopDetected,
     /// Output hit `max_tokens` mid-thought.
     MaxTokens,
+    /// The context window filled up before the output limit was reached.
+    ContextFull,
     /// The model's stream stopped sending and the partial reply was kept
     /// (`StopReason::Interrupted`). Distinct from `MaxTokens`: nothing decided
     /// to stop, the connection went quiet, so token usage for the turn is
@@ -184,6 +186,7 @@ impl StopKind {
             StopKind::TokenBudget => "token budget",
             StopKind::LoopDetected => "loop detected",
             StopKind::MaxTokens => "max_tokens",
+            StopKind::ContextFull => "context window full",
             StopKind::StreamInterrupted => "stream interrupted",
             StopKind::LlmFailedAfterOutput { .. } => "model call failed",
             StopKind::Deadline => "deadline",
@@ -221,6 +224,11 @@ impl StopKind {
             }
             StopKind::MaxTokens => {
                 "the model's output limit — ask it to continue from where it stopped".to_string()
+            }
+            StopKind::ContextFull => {
+                "the conversation no longer fits the model's context window — start a new one, or \
+                 use a model with a larger window"
+                    .to_string()
             }
             StopKind::StreamInterrupted => {
                 "the model stopped sending mid-reply — ask it again; if this repeats on a slow \

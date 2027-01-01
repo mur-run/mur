@@ -70,12 +70,12 @@ impl TaskRunner {
         };
         match llm_result {
             Ok(mut resp) => {
-                if resp.stop_reason.hit_limit() {
-                    self.mark_max_tokens_truncation(task_id, &mut resp);
+                if let Some(marker) = resp.stop_reason.limit_marker() {
+                    self.mark_limit_truncation(task_id, &mut resp, marker);
                     if let Some(s) = &sink {
                         let _ = s
                             .send(crate::llm::StreamDelta {
-                                text: crate::llm::MAX_TOKENS_TRUNCATION_MARKER.to_string(),
+                                text: marker.to_string(),
                                 thinking: false,
                             })
                             .await;
@@ -262,18 +262,20 @@ impl TaskRunner {
         self.tools()
     }
 
-    /// Handle a final answer the provider cut off at the max_tokens ceiling:
+    /// Handle a final answer the provider cut off at a limit:
     /// warn loudly, flag the turn for `Task.usage` (`"truncated": true`), and
     /// append the visible truncation marker so every downstream consumer —
     /// user, delegating agent, channel history — can see the cut instead of a
     /// silent mid-word seam (#715). The effective ceiling is the model's
     /// `models.yaml` `max_tokens:` when set, else the provider default
     /// (requests leave `max_tokens` unset), so the warning reports the
-    /// actual `output_tokens`, which equals the cap at truncation.
-    pub(super) fn mark_max_tokens_truncation(
+    /// actual `output_tokens`. That equals the ceiling, unless the context
+    /// window filled up first; `marker` names which of the two it was.
+    pub(super) fn mark_limit_truncation(
         &self,
         task_id: &str,
         resp: &mut crate::llm::LlmResponse,
+        marker: &str,
     ) {
         self.last_turn_truncated.store(true, Ordering::Relaxed);
         tracing::warn!(
@@ -285,9 +287,10 @@ impl TaskRunner {
             task_id,
             model = %resp.model,
             output_tokens = resp.output_tokens,
-            "llm generation hit the max_tokens ceiling; reply is truncated (visible marker appended)"
+            stop_reason = ?resp.stop_reason,
+            "llm generation hit a limit; reply is truncated (visible marker appended)"
         );
-        resp.text.push_str(crate::llm::MAX_TOKENS_TRUNCATION_MARKER);
+        resp.text.push_str(marker);
     }
 
     /// Mark a reply whose stream stopped sending (#1287).
@@ -596,6 +599,10 @@ impl TaskRunner {
             LoopStop::OutputLimit => {
                 "your responses keep reaching the output limit before they are usable".to_string()
             }
+            LoopStop::ContextFull => {
+                "the context window is full, so your responses are cut off before they are usable"
+                    .to_string()
+            }
         };
         let nudge = format!(
             "Stop calling tools: {why}. Summarize what you completed, the current \
@@ -653,6 +660,7 @@ impl TaskRunner {
                 },
                 LoopStop::ToolWithdrawn => crate::turn_ledger::StopKind::ToolWithdrawn,
                 LoopStop::OutputLimit => crate::turn_ledger::StopKind::MaxTokens,
+                LoopStop::ContextFull => crate::turn_ledger::StopKind::ContextFull,
             },
             // Use the live counter passed in, not `ledger.iterations`: on the
             // early-exit paths the caller's ledger was never updated with the

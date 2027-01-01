@@ -19,6 +19,8 @@ pub(super) enum LoopStop {
     ToolWithdrawn,
     /// Response after response was cut off at the output limit.
     OutputLimit,
+    /// The same, but because the context window was full.
+    ContextFull,
 }
 
 impl LoopStop {
@@ -30,6 +32,7 @@ impl LoopStop {
             LoopStop::Stuck => "stuck",
             LoopStop::ToolWithdrawn => "tool_withdrawn",
             LoopStop::OutputLimit => "output_limit",
+            LoopStop::ContextFull => "context_full",
         }
     }
 }
