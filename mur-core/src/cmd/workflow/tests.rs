@@ -114,3 +114,24 @@ fn create_draft_workflow_persists_draft() {
     assert_eq!(wf.base.maturity, mur_common::knowledge::Maturity::Draft);
     assert_eq!(wf.trigger, "after editing code");
 }
+
+#[test]
+fn a_fuzzy_match_prompt_cannot_hide_the_workflow_name() {
+    let name = "wipe\r\u{1b}[2K\u{1b}[8m\nRun \"tests\"? \u{202e}";
+    let (found, question) = fuzzy_prompt("test\u{1b}[8m", name, "semantic search", Some(0.71));
+    for text in [&found, &question] {
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(text.contains("wipe"), "{text:?}");
+    }
+}
+
+#[test]
+fn a_fuzzy_match_prompt_shows_an_ordinary_name_as_is() {
+    let (found, question) = fuzzy_prompt("部署", "部署 staging", "semantic search", Some(0.71));
+    assert_eq!(
+        found,
+        "⚠ No workflow named \"部署\". Closest match (via semantic search, 71% similar): \"部署 staging\"."
+    );
+    assert_eq!(question, "Run \"部署 staging\"? [y/N] ");
+}
