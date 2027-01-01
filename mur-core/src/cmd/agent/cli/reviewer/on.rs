@@ -59,6 +59,7 @@ pub(crate) fn start(
     let seam = app.reviewer.shadow.seams.model.clone();
     let steered = app.reviewer.steered();
     let (home, agent, tx) = (app.home.clone(), app.agent.clone(), tx.clone());
+    let asked = model_id.clone();
     let (task_id, req, timeout) = (task_id.to_string(), req.clone(), cfg.timeout());
     tokio::spawn(async move {
         let outcome = match with_seam(seam, || model_from_registry(&model_id)) {
@@ -95,6 +96,7 @@ pub(crate) fn start(
             .send(StreamMsg::Reviewed {
                 task_id,
                 req: Box::new(req),
+                model: asked,
                 outcome,
             })
             .await;
@@ -143,15 +145,27 @@ pub(super) fn tripped(app: &mut App, model: &str) -> bool {
     on_record
 }
 
-/// Record a trip and stop reviewing in this session at once.
-pub(crate) fn trip(app: &mut App, trigger: BreakerTrigger, hitl_id: Option<&str>) {
-    let Some(model) = app.reviewer.config.as_ref().and_then(|c| c.model.clone()) else {
-        return;
-    };
-    app.reviewer.on.tripped = true;
+fn is_current(app: &App, model: &str) -> bool {
+    let cfg = app.reviewer.config.as_ref();
+    cfg.and_then(|c| c.model.as_deref()) == Some(model)
+}
+
+/// Record a trip of the model in the settings and stop reviewing at once.
+fn trip(app: &mut App, trigger: BreakerTrigger, hitl_id: Option<&str>) {
+    let model = app.reviewer.config.as_ref().and_then(|c| c.model.clone());
+    if let Some(model) = model {
+        trip_model(app, model, trigger, hitl_id);
+    }
+}
+
+/// Record a trip of `model`. This session stops only if it still uses it.
+fn trip_model(app: &mut App, model: String, trigger: BreakerTrigger, hitl_id: Option<&str>) {
+    if is_current(app, &model) {
+        app.reviewer.on.tripped = true;
+        app.push_system("reviewer switched off for this agent; every risky call asks you again");
+    }
     let p = json!({ "model_id": model, "trigger": trigger, "hitl_id": hitl_id });
     let (home, agent) = (app.home.clone(), app.agent.clone());
-    app.push_system("reviewer switched off for this agent; every risky call asks you again");
     tokio::task::spawn_blocking(move || {
         let r = dial_answer(
             &home,
@@ -165,9 +179,13 @@ pub(crate) fn trip(app: &mut App, trigger: BreakerTrigger, hitl_id: Option<&str>
     });
 }
 
-/// A model call ended. Counts failures in a row; only they trip here, an
-/// `ask` is the reviewer working.
-pub(crate) fn note_result(app: &mut App, failed: bool) {
+/// A call to `model` ended. Counts failures in a row; only they trip here, an
+/// `ask` is the reviewer working. The count is about the model in the
+/// settings, so a late answer from an earlier one does not touch it.
+pub(crate) fn note_result(app: &mut App, model: &str, failed: bool) {
+    if !is_current(app, model) {
+        return;
+    }
     if !failed {
         app.reviewer.on.failures = 0;
         return;
@@ -193,8 +211,11 @@ pub(crate) fn note_human_deny(app: &mut App, hitl_id: &str) {
             .insert(hitl_id.to_string());
         return settle_shadow(app);
     }
-    if app.reviewer.on.mismatches.remove(hitl_id) && !app.reviewer.on.tripped {
-        trip(app, BreakerTrigger::HumanDeniedMismatch, Some(hitl_id));
+    if let Some(model) = app.reviewer.on.mismatches.remove(hitl_id)
+        && !(is_current(app, &model) && app.reviewer.on.tripped)
+    {
+        let why = BreakerTrigger::HumanDeniedMismatch;
+        trip_model(app, model, why, Some(hitl_id));
     }
 }
 

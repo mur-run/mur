@@ -46,6 +46,8 @@ pub enum StreamMsg {
     Reviewed {
         task_id: String,
         req: Box<HitlRequest>,
+        /// The model that was asked; the settings may name another by now.
+        model: String,
         outcome: super::reviewer::on::ReviewOutcome,
     },
     /// The runtime checkpointed and recorded a release: its undo works now.

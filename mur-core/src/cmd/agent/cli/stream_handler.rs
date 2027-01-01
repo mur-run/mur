@@ -75,6 +75,10 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             }
             // Reviewer shadow (spec §9): only a gate a human is about to see,
             // so after every auto lane. It records evidence and decides nothing.
+            if !auto {
+                let (home, agent) = (app.home.clone(), app.agent.clone());
+                app.reviewer.refresh(&home, &agent);
+            }
             if !auto && reviewer::on::start(app, &task_id, &req, tx) {
                 app.reviewer.on.pending += 1;
                 return;
@@ -95,11 +99,12 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
         StreamMsg::Reviewed {
             task_id,
             req,
+            model,
             outcome,
         } => {
             use reviewer::on::ReviewOutcome;
             app.reviewer.on.pending = app.reviewer.on.pending.saturating_sub(1);
-            reviewer::on::note_result(app, outcome == ReviewOutcome::Failed);
+            reviewer::on::note_result(app, &model, outcome == ReviewOutcome::Failed);
             match outcome {
                 // Accepted, not in force: the runtime rechecks and checkpoints
                 // it once the rest of the batch is answered, then says so
@@ -111,7 +116,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                 }
                 ReviewOutcome::Human { why, mismatch } => {
                     if mismatch {
-                        app.reviewer.on.note_mismatch(&req.hitl_id);
+                        app.reviewer.on.note_mismatch(&req.hitl_id, &model);
                     }
                     if let Some(why) = why {
                         app.push_system(format!("reviewer asks you: {}", scrub::scrub_str(&why)));
