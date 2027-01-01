@@ -8,8 +8,10 @@
 //! before it reads the first marker until then.
 //!
 //! The lock file is next to the markers, so whoever can write those can lock.
-//! It is never removed; the lock ends with the guard or the process. An older
-//! MUR does not take it.
+//! It is never removed; the lock ends with the guard or the process. Git must
+//! not track it (`git_markers`): a pull could then delete it while it is
+//! locked, and the next process would lock a new file. An older MUR does not
+//! take it.
 //!
 //! Not reentrant: a holder that acquires it again waits for itself.
 

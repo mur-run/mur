@@ -4,6 +4,8 @@ use crate::capture;
 use crate::inject;
 
 mod device;
+mod git_markers;
+mod git_sync;
 mod skill_bundle;
 mod skill_install;
 mod transport;
@@ -24,11 +26,10 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
     crate::auth::heartbeat();
 
     // ─── Device sync first (cloud or git) ─────────────────────
-    // Failures warn but don't block tool sync
-    if let Err(e) = device_sync(quiet, DeviceSyncDirection::Both, team).await
-        && !quiet
-    {
-        eprintln!("  ⚠ Device sync error: {}", e);
+    // Failures warn but don't block tool sync. Said even when quiet: nothing
+    // syncs until the user acts on it.
+    if let Err(e) = device_sync(quiet, DeviceSyncDirection::Both, team).await {
+        eprintln!("  ⚠ Device sync error: {e:#}");
     }
 
     // Ensure built-in skills are installed BEFORE loading the corpus — on a
@@ -401,6 +402,12 @@ mod deep_research_skill_tests;
 
 #[cfg(test)]
 mod gitattributes_tests;
+
+#[cfg(test)]
+mod git_markers_tests;
+
+#[cfg(test)]
+mod git_sync_tests;
 
 #[cfg(test)]
 mod never_shadow_tests;
