@@ -1,7 +1,7 @@
 //! A report whose numbered citations point nowhere must not end the run, and
 //! a run with its own goal must not be planned from an earlier run's trouble.
 
-use super::guarded_steps::{UnsourcedReports, gives_up_on_sources};
+use super::guarded_steps::{RejectedReports, gives_up_on_sources};
 use super::synth::{Reply, Synthesis, compose_report};
 use super::*;
 use crate::executor::dag::TokenUsage;
@@ -240,7 +240,7 @@ fn fleet_with_bound(bound: Option<u32>) -> Fleet {
 /// The iteration at which a run whose every report is `reply` gives up.
 fn gives_up_at(bound: Option<u32>, reply: &str) -> Option<u32> {
     let fleet = fleet_with_bound(bound);
-    let mut reports = UnsourcedReports::default();
+    let mut reports = RejectedReports::default();
     (1..=10).find(|_| {
         let (_, synthesis, _) = synthesize(&[reply, reply], &|| true, &|_| {});
         gives_up_on_sources(&fleet, &synthesis.missing, &mut reports)
@@ -250,7 +250,7 @@ fn gives_up_at(bound: Option<u32>, reply: &str) -> Option<u32> {
 #[test]
 fn giving_up_keeps_the_last_reports_unresolved_citations() {
     let fleet = fleet_with_bound(Some(2));
-    let mut reports = UnsourcedReports::default();
+    let mut reports = RejectedReports::default();
     assert!(!gives_up_on_sources(&fleet, &[1, 2], &mut reports));
     assert!(!gives_up_on_sources(&fleet, &[], &mut reports));
     assert!(gives_up_on_sources(&fleet, &[2], &mut reports));

@@ -466,6 +466,29 @@ async fn a_run_that_never_lists_its_sources_stops_at_the_bound() {
     assert!(ended["remedy"].as_str().unwrap().contains("[1]"), "{ended}");
 }
 
+/// A report that is cut off every time ends the run early and says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_whose_report_is_always_cut_off_stops_early() {
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping a_run_whose_report_is_always_cut_off: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let h = Home::new();
+    serve_fleet(h.path(), REPORT);
+    let cut = serde_json::json!({
+        "state": "completed", "usage": { "truncated": true },
+        "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": REPORT }] }],
+    });
+    let sock = h.path().join("cut.sock");
+    serve_turns(&sock, vec![("", "", cut); 3]);
+    running_lock(h.path(), FLEET_ROUTER, &sock);
+    let limit = Some("30s".to_string());
+    let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
+    let (stop, iterations, _) = run.await.unwrap();
+    assert_eq!((stop, iterations), (LoopStop::ReportCutOff, 2));
+}
+
 /// #2520: the router's turn is paid for once it returns, whether or not its
 /// synthesis can then be written. A write that fails must not hide the usage.
 #[cfg(unix)]

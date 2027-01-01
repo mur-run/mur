@@ -313,14 +313,49 @@ pub(super) fn goal_reached(
     }
 }
 
-/// The reports this run wrote that fail only for missing sources.
+/// The reports this run wrote that could not end it. Not checkpointed, so a
+/// resume starts the counts again.
 #[derive(Default)]
-pub(super) struct UnsourcedReports {
-    /// Counts the whole run, not a streak: each was a paid, complete answer.
-    /// Not checkpointed, so a resume starts it again.
-    seen: u32,
+pub(super) struct RejectedReports {
+    /// Those that fail only for missing sources. Counts the whole run, not a
+    /// streak: each was a paid, complete answer.
+    unsourced: u32,
     /// The citations the last of them gives no source for.
     pub(super) missing: Vec<u32>,
+    /// Those cut short since the last one that was not.
+    cut_in_a_row: u32,
+}
+
+/// Why the run should stop asking for a report, if it should.
+pub(super) fn gives_up_on_report(
+    fleet: &Fleet,
+    synthesis: &Synthesis,
+    reports: &mut RejectedReports,
+) -> Option<LoopStop> {
+    if gives_up_on_sources(fleet, &synthesis.missing, reports) {
+        return Some(LoopStop::Unsourced);
+    }
+    if !synthesis.cut {
+        reports.cut_in_a_row = 0;
+        return None;
+    }
+    reports.cut_in_a_row += 1;
+    if reports.cut_in_a_row < MAX_CUT_REPORTS {
+        return None;
+    }
+    println!(
+        "fleet '{}': {} reports in a row were cut off; keeping the last one",
+        fleet.name, reports.cut_in_a_row
+    );
+    Some(LoopStop::ReportCutOff)
+}
+
+/// What to do about a run that ended `report-cut-off`. The reply on the
+/// channel ends with the runtime's own reason for the cut.
+pub(super) fn cut_off_remedy(fleet: &str) -> String {
+    format!(
+        "the router's report was cut off {MAX_CUT_REPORTS} times in a row — the end of the last one on {fleet}'s channel says why; if it was the model's output limit, ask for a shorter report or raise max_tokens on the router's model in models.yaml"
+    )
 }
 
 /// What to do about a run that ended `unsourced`. `cited` names the citations.
@@ -335,21 +370,21 @@ pub(super) fn unsourced_remedy(fleet: &str, cited: &str) -> String {
 pub(super) fn gives_up_on_sources(
     fleet: &Fleet,
     missing: &[u32],
-    reports: &mut UnsourcedReports,
+    reports: &mut RejectedReports,
 ) -> bool {
     if missing.is_empty() {
         return false;
     }
-    reports.seen += 1;
+    reports.unsourced += 1;
     reports.missing = missing.to_vec();
     let bound = max_unsourced_reports(fleet);
-    if bound == 0 || reports.seen < bound {
+    if bound == 0 || reports.unsourced < bound {
         return false;
     }
     println!(
         "fleet '{}': {} report(s) cited sources they never list; keeping the last one. No source for: {}",
         fleet.name,
-        reports.seen,
+        reports.unsourced,
         crate::cmd::fleet::citations::format_numbers(missing)
     );
     true

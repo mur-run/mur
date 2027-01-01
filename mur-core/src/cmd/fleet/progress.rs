@@ -236,7 +236,7 @@ pub fn state_for_outcome(outcome: &str) -> &'static str {
         "awaiting-approval" => "blocked",
         // Not an ending: the run continues on `mur fleet resume`.
         "paused" => "paused",
-        "stuck" | "failed" | "unsourced" => "failed",
+        "stuck" | "failed" | "unsourced" | "report-cut-off" => "failed",
         _ => "failed",
     }
 }

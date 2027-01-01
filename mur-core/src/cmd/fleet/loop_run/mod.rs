@@ -127,6 +127,9 @@ pub enum LoopStop {
     /// and can be wrong, so the loop keeps the report and says what is
     /// unresolved instead of paying for the same answer until a guard fires.
     Unsourced,
+    /// The report was cut short `synth::MAX_CUT_REPORTS` times in a row. The
+    /// next one would most likely be too, so the loop keeps what it has.
+    ReportCutOff,
 }
 
 /// One grammar for `--deadline`, `loop.deadline` and `limits.deadline`.
@@ -545,6 +548,7 @@ fn outcome_label(stop: LoopStop) -> &'static str {
         LoopStop::AwaitingApproval => "awaiting-approval",
         LoopStop::IterationFailed => "iteration-failed",
         LoopStop::Unsourced => "unsourced",
+        LoopStop::ReportCutOff => "report-cut-off",
     }
 }
 
@@ -580,8 +584,9 @@ pub fn calibration_stop_reason(stop: LoopStop) -> Option<&'static str> {
         // stayed within its bounds. Scoring it as a triage miss would blame
         // the sizing call for a member that could not start.
         | LoopStop::IterationFailed
-        // Nor this: the report was written, its sources were not.
+        // Nor these: the report was written, its sources or its end were not.
         | LoopStop::Unsourced
+        | LoopStop::ReportCutOff
         // See the doc comment: spend-vs-cap already detects this.
         | LoopStop::Budget => None,
     }
@@ -599,6 +604,7 @@ pub fn stop_remedy(stop: LoopStop, fleet: &str) -> Option<String> {
             "every delegated step failed — read the per-step reason: mur fleet status {fleet} (each step now carries the runtime's own error, not `no output`)"
         ),
         LoopStop::Unsourced => guarded_steps::unsourced_remedy(fleet, "numbers"),
+        LoopStop::ReportCutOff => guarded_steps::cut_off_remedy(fleet),
         LoopStop::MaxIterations => format!(
             "the {LOOP_ITERATION_CEILING}-iteration safety ceiling — a runaway, not a setting; report it with the run id (mur fleet status {fleet})"
         ),
@@ -643,7 +649,8 @@ pub fn loop_terminal_state(stop: LoopStop) -> crate::run_status::State {
         | LoopStop::Stuck
         | LoopStop::Budget
         | LoopStop::IterationFailed
-        | LoopStop::Unsourced => State::Failed,
+        | LoopStop::Unsourced
+        | LoopStop::ReportCutOff => State::Failed,
     }
 }
 
@@ -660,7 +667,8 @@ fn terminal_state_for(stop: LoopStop) -> &'static str {
         | LoopStop::Stuck
         | LoopStop::Budget
         | LoopStop::IterationFailed
-        | LoopStop::Unsourced => "failed",
+        | LoopStop::Unsourced
+        | LoopStop::ReportCutOff => "failed",
     }
 }
 
@@ -734,6 +742,8 @@ mod plan_cancel_tests;
 mod planning_halt_tests;
 #[cfg(test)]
 mod report_sources_tests;
+#[cfg(test)]
+mod router_reply_tests;
 #[cfg(test)]
 mod settle_tests;
 #[cfg(test)]
