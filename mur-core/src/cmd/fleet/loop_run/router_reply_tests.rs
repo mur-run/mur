@@ -3,8 +3,9 @@
 //! off every time ends the run instead of repeating the work.
 
 use super::guarded_steps::{RejectedReports, gives_up_on_report};
-use super::synth::{Reply, Synthesis, says_done};
+use super::synth::{Reply, Synthesis, says_done, warn_if_done_not_taken};
 use super::*;
+use crate::cmd::fleet::save_warn::capture_warnings;
 use mur_agent_runtime::turn_ledger::{Action, Outcome, TurnLedger, UNVERIFIED_ROW, render};
 
 /// A ledger as the runtime settles a turn that ran `outcomes`.
@@ -78,17 +79,46 @@ fn only_reports_cut_off_in_a_row_end_the_run() {
     )
     .unwrap();
     let mut reports = RejectedReports::default();
-    let mut next = |cut| {
+    let mut next = |cut, failed| {
         let synthesis = Synthesis {
             cut,
+            failed,
             ..Default::default()
         };
         gives_up_on_report(&fleet, &synthesis, &mut reports)
     };
-    assert_eq!(next(true), None);
-    assert_eq!(next(false), None);
-    assert_eq!(next(true), None);
-    assert_eq!(next(true), Some(LoopStop::ReportCutOff));
+    assert_eq!(next(true, false), None);
+    assert_eq!(next(false, false), None);
+    assert_eq!(next(true, false), None);
+    // A failed turn wrote no report: the one before it still counts.
+    assert_eq!(next(false, true), None);
+    assert_eq!(next(true, false), Some(LoopStop::ReportCutOff));
+}
+
+#[test]
+fn a_done_that_does_not_end_the_run_says_why() {
+    let logged = |reply: Reply, ledger: Option<&TurnLedger>| {
+        assert!(!says_done(&reply, ledger), "{reply:?}");
+        capture_warnings(|| warn_if_done_not_taken("dr", &reply, ledger)).1
+    };
+    let whole = |text: &str| Reply::Whole(text.to_string());
+    let running = ledger(vec![Outcome::Running("j-1".into())]);
+    for (reply, ledger, why) in [
+        (whole("DONE: all tests passed."), None, "not alone"),
+        (whole("DONE\n\nStep 2 is not."), None, "took it back"),
+        (whole("DONE"), Some(&running), "still running"),
+        (Reply::Cut("DONE".into()), None, "cut off"),
+        (Reply::Cut(String::new()), None, "cut off"),
+    ] {
+        let log = logged(reply, ledger);
+        assert!(log.contains(why) && log.contains("dr"), "{why}: {log}");
+    }
+    // The router asked for these itself, or its failure is already logged.
+    for reply in [whole("CONTINUE"), whole("Abandoned work"), Reply::Failed] {
+        assert_eq!(logged(reply, None), "");
+    }
+    let long = logged(whole(&format!("DONE: {}", "é".repeat(5000))), None);
+    assert!(long.len() < 1000, "{}", long.len());
 }
 
 #[test]

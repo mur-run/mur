@@ -54,6 +54,8 @@ pub(super) struct Synthesis {
     pub missing: Vec<u32>,
     /// The report itself was cut short, so the run has only part of it.
     pub cut: bool,
+    /// The turn failed or never ran, so there is no report to judge.
+    pub failed: bool,
 }
 
 /// Whether `reply` carries enough text to be a final answer, ignoring a
@@ -203,6 +205,7 @@ pub(super) fn compose_report(
         Reply::Failed => {
             let synthesis = Synthesis {
                 usage,
+                failed: true,
                 ..Default::default()
             };
             return Ok((String::new(), synthesis));
@@ -257,7 +260,7 @@ pub(super) fn compose_report(
     let synthesis = Synthesis {
         usage,
         missing,
-        cut: false,
+        ..Default::default()
     };
     Ok((reply, synthesis))
 }
@@ -418,7 +421,45 @@ pub(super) fn ask_router_done(
         },
     );
     let (reply, _, ledger) = ask_router(mur_home, fleet, &prompt)?;
-    Ok(says_done(&reply, ledger.as_ref()))
+    let done = says_done(&reply, ledger.as_ref());
+    if !done {
+        warn_if_done_not_taken(&fleet.name, &reply, ledger.as_ref());
+    }
+    Ok(done)
+}
+
+/// Longest part of a router's first line that goes in the log.
+const LOGGED_VERDICT_CHARS: usize = 120;
+
+/// Say why a reply that mentions DONE did not end the run. Without this the
+/// extra iteration looks like the router asked for it. A plain CONTINUE did.
+/// A failed turn was already logged by `ask_router`.
+pub(super) fn warn_if_done_not_taken(fleet: &str, reply: &Reply, ledger: Option<&TurnLedger>) {
+    let (text, why) = match reply {
+        Reply::Failed => return,
+        Reply::Cut(text) => (text, "the reply was cut off"),
+        Reply::Whole(text) if ledger.is_some_and(has_unfinished_work) => (
+            text,
+            "a command is still running, or edits did not reach the project",
+        ),
+        Reply::Whole(text) => (
+            text,
+            "DONE was not alone on the first line, or the reply took it back",
+        ),
+    };
+    let first = text.trim().lines().next().unwrap_or_default();
+    let mentions_done = first
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("done"));
+    if mentions_done || matches!(reply, Reply::Cut(_)) {
+        let verdict: String = first.chars().take(LOGGED_VERDICT_CHARS).collect();
+        tracing::warn!(%fleet, %verdict, why, "fleet loop: the router's reply does not end the run");
+    }
+}
+
+/// Does the ledger say the turn left something undone?
+fn has_unfinished_work(ledger: &TurnLedger) -> bool {
+    !ledger.running().is_empty() || ledger.track_kept.is_some()
 }
 
 /// Is this turn the router's DONE?
@@ -436,7 +477,7 @@ pub(super) fn says_done(reply: &Reply, ledger: Option<&TurnLedger>) -> bool {
     let Some(ledger) = ledger else {
         return is_converged(text);
     };
-    if !ledger.running().is_empty() || ledger.track_kept.is_some() {
+    if has_unfinished_work(ledger) {
         return false;
     }
     let card = turn_ledger::render(ledger);
