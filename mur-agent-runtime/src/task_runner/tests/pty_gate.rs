@@ -261,11 +261,14 @@ async fn a_refused_delete_makes_every_send_ask_until_it_is_approved() {
         "mur pty start prod -- ssh u@h",
         &format!("started {PROD}\n"),
     );
-    let find = send(PROD, "'find /srv/x -delete' Enter");
-    assert_eq!(g.call(&find, true).await.as_deref(), Some("network-egress"));
+    let other = send(PROD, "'mv /srv/x /srv/y' Enter");
+    assert_eq!(
+        g.call(&other, true).await.as_deref(),
+        Some("network-egress")
+    );
 
     g.call(&send(PROD, RM), false).await;
-    assert_eq!(g.call(&find, true).await.as_deref(), Some("destructive"));
+    assert_eq!(g.call(&other, true).await.as_deref(), Some("destructive"));
 
     // Approved under the terminal's next name, chained with a look at it.
     g.ran(
@@ -277,8 +280,11 @@ async fn a_refused_delete_makes_every_send_ask_until_it_is_approved() {
         send(PROD_MOVED, RM)
     );
     g.call(&again, true).await;
-    let find = send(PROD_MOVED, "'find /srv/x -delete' Enter");
-    assert_eq!(g.call(&find, true).await.as_deref(), Some("network-egress"));
+    let other = send(PROD_MOVED, "'mv /srv/x /srv/y' Enter");
+    assert_eq!(
+        g.call(&other, true).await.as_deref(),
+        Some("network-egress")
+    );
 }
 
 #[tokio::test]

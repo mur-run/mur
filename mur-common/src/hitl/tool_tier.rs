@@ -130,9 +130,25 @@ const EGRESS_HEADS: &[&str] = &[
 
 /// Heads that destroy or overwrite without a recovery path.
 const DESTRUCTIVE_HEADS: &[&str] = &[
-    "rm", "rmdir", "shred", "srm", "dd", "mkfs", "fdisk", "truncate", "killall", "pkill", "reboot",
-    "shutdown", "halt", "poweroff",
+    "rm",
+    "rmdir",
+    "shred",
+    "srm",
+    "dd",
+    "mkfs",
+    "fdisk",
+    "truncate",
+    "killall",
+    "pkill",
+    "reboot",
+    "shutdown",
+    "halt",
+    "poweroff",
+    variables::UNREADABLE,
 ];
+
+/// `find`, and the name GNU find has on macOS and the BSDs.
+const FIND_HEADS: &[&str] = &["find", "gfind"];
 
 /// `service <name> <verb>` is `systemctl <verb> <name>` by an older name.
 /// Matched as a shape because `service` alone is an ordinary word.
@@ -327,16 +343,12 @@ fn classify_bash_trigger(cmd: &str) -> (RiskTier, Option<String>) {
 /// anything — substitution, redirection, heredocs — the whole command is
 /// scanned, except the bodies of heredocs written to a file: those are
 /// data (`heredoc_data`). `opaque_shell` always sees the whole command.
-/// On that whole-text path a variable head (`c=sudo; $c ls`) is also read
-/// as the values it is bound to (#2942); see `var_heads`. The parser does
-/// the same for `$c` and `"$c"`; a `$` left in its text is a reference it
-/// took for quoted data, which `$c""` is not.
+/// Commands that use a variable are read once more with its values (#2942);
+/// see `variables`.
 fn scan_text(cmd: &str) -> String {
-    match dest::unproven_text(cmd) {
-        Some(text) if text.contains('$') => var_heads::append_values(&text, cmd),
-        Some(text) => text,
-        None => var_heads::with_values(&super::heredoc_data::scan_text(cmd)),
-    }
+    let commands = super::heredoc_data::scan_text(cmd);
+    let text = dest::unproven_text(cmd).unwrap_or_else(|| commands.to_string());
+    variables::with_values(&text, &commands)
 }
 
 /// The highest tier any deny-list gives, with the first match at that tier.
@@ -371,7 +383,8 @@ fn deny_lists(scanned: &str, privileged: &str, whole: &str) -> (RiskTier, Option
                     .map(|a| (*a).to_string())
             })
             .or_else(|| dotted::destructive_call(&lower).map(str::to_string))
-            .or_else(|| git_discard::discarding_command(scanned).map(str::to_string)),
+            .or_else(|| git_discard::discarding_command(scanned).map(str::to_string))
+            .or_else(|| find_delete(&lower).map(str::to_string)),
     );
     // #1832: a body that cannot be read (`eval $X`, `sh -c "$X"`, `… | sh`) is
     // arbitrary code execution. A policy choice, narrow by design — see
@@ -421,10 +434,16 @@ fn is_service_verb(word: &str) -> bool {
 /// `service <name> <verb>` within one command of `text`, which is already
 /// lowercase. After an option the verb may stand further on, because the option
 /// may take a value: `service -j jail nginx stop`.
+///
+/// A variable, unlike the other [`CHAINING`] characters, does not end the
+/// command: `service $svc restart`. It may also be an option or empty, so the
+/// verb may stand one word further on for each.
 fn service_call(text: &str) -> Option<String> {
-    text.split(CHAINING).find_map(|command| {
+    let ends_command = |c: char| c != '$' && CHAINING.contains(&c);
+    text.split(ends_command).find_map(|command| {
         let words: Vec<&str> = tokens(command).collect();
         let searches = words.first() == Some(&"grep");
+        let verb_at = 2..=2 + command.matches('$').count();
         let mut heads = (0..words.len()).filter(|&at| SERVICE_HEADS.contains(&words[at]));
         heads.find_map(|at| {
             let (mut option, mut operands) = (false, 0);
@@ -434,7 +453,7 @@ fn service_call(text: &str) -> Option<String> {
                     !searches && restarts_all(flags)
                 } else {
                     operands += 1;
-                    (operands == 2 || (option && operands > 2)) && is_service_verb(w)
+                    (verb_at.contains(&operands) || (option && operands > 2)) && is_service_verb(w)
                 };
                 acts.then(|| format!("{} {w}", words[at]))
             })
@@ -507,6 +526,15 @@ fn tokens(cmd: &str) -> impl Iterator<Item = &str> {
     .filter(|t| !t.is_empty())
 }
 
+/// `find … -delete` removes files like `rm` does. The two words may be far
+/// apart (`find . -exec cp {} b \; -delete`), so where one command ends is not
+/// asked. `text` is already lowercase.
+fn find_delete(text: &str) -> Option<&'static str> {
+    let mut words = tokens(text);
+    words.find(|w| FIND_HEADS.contains(w))?;
+    words.any(|w| w == "-delete").then_some("find -delete")
+}
+
 /// One of `subs` right after `git`. [`git_sub`] finds the ones behind options.
 fn git_sub_in(cmd: &str, subs: &[&str]) -> Option<String> {
     let toks: Vec<&str> = tokens(cmd).collect();
@@ -521,7 +549,7 @@ mod git_sub;
 pub mod pty;
 mod self_chmod;
 mod socket_floor;
-mod var_heads;
+pub(super) mod variables;
 
 #[cfg(test)]
 mod readonly_regressions;
@@ -533,7 +561,13 @@ mod pr0_raises;
 mod discard_tests;
 
 #[cfg(test)]
+mod find_tests;
+
+#[cfg(test)]
 mod spelling_tests;
+
+#[cfg(test)]
+mod unsure_value_tests;
 
 #[cfg(test)]
 mod tests;
