@@ -63,7 +63,6 @@ triggers:
         &runtime.loaded,
         &SkillsConfig::default(),
         &mur_common::config::MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,

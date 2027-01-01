@@ -62,7 +62,6 @@ fn required_memory_survives_top_k_regardless_of_alphabetical_order() {
         &skills,
         &SkillsConfig::default(),
         &mem,
-        0.0,
         None,
         None,
         None,
@@ -103,7 +102,6 @@ fn required_set_is_never_capped_by_max_in_prompt() {
         &skills,
         &SkillsConfig::default(),
         &mem,
-        0.0,
         None,
         None,
         None,
@@ -148,7 +146,6 @@ fn required_memory_ignores_the_character_cap_and_best_effort_yields() {
         &skills,
         &SkillsConfig::default(),
         &mem,
-        0.0,
         None,
         None,
         None,
@@ -207,7 +204,6 @@ fn memory_notes_inject_without_a_session_start_trigger() {
         &[note, untriggered_skill],
         &SkillsConfig::default(),
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -278,7 +274,6 @@ fn project_scoped_skill_injects_only_when_project_matches() {
             &skills,
             &SkillsConfig::default(),
             &MemoryConfig::default(),
-            0.0,
             None,
             active,
             None,
@@ -307,7 +302,6 @@ fn on_demand_skill_never_injects_layer2() {
         &[s],
         &SkillsConfig::default(),
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -341,7 +335,6 @@ fn fleet_scoped_skill_injects_only_when_fleet_matches() {
             &skills,
             &SkillsConfig::default(),
             &MemoryConfig::default(),
-            0.0,
             active_fleet,
             None,
             None,
@@ -370,7 +363,6 @@ fn no_session_start_not_injected() {
         &[s],
         &SkillsConfig::default(),
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -398,7 +390,6 @@ fn trusted_before_sandboxed() {
         &[a, b],
         &SkillsConfig::default(),
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -424,7 +415,6 @@ fn required_renders_as_overriding_block_after_best_effort() {
         &skills,
         &SkillsConfig::default(),
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -441,79 +431,6 @@ fn required_renders_as_overriding_block_after_best_effort() {
         "pinned note must sit under the header:\n{a}"
     );
     assert!(trivia < header, "Required must come after BestEffort:\n{a}");
-}
-
-/// Regression: the adaptive cutoff used to `return` before the
-/// Required/BestEffort split, so once `cumulative_input_tokens` (runner
-/// lifetime, never reset) crossed 80% of the window, every permanent
-/// instruction silently vanished from the prompt. Required is a
-/// guarantee of injection (plan invariant 2); the cutoff may only shed
-/// trigger-gated skills and BestEffort memories.
-#[test]
-fn required_memory_survives_adaptive_cutoff() {
-    let skills = vec![
-        note("zz-permanent", "永遠用中文回答我", true),
-        note("aa-trivia", "user likes tabs", false),
-        loaded(
-            "x",
-            "hi",
-            TrustLevel::Verified,
-            "triggers:\n  - type: session_start\n",
-        ),
-    ];
-    let cfg = SkillsConfig {
-        adaptive: Some(mur_common::config::AdaptiveSkillsConfig {
-            min_remaining_context_ratio: 0.5,
-            ..mur_common::config::AdaptiveSkillsConfig::default()
-        }),
-        ..SkillsConfig::default()
-    };
-    let r = inject_layer2(
-        &skills,
-        &cfg,
-        &MemoryConfig::default(),
-        0.85,
-        None,
-        None,
-        None,
-        None,
-    );
-    assert!(
-        r.system_addendum.contains("永遠用中文回答我"),
-        "Required must survive the adaptive cutoff; got:\n{}",
-        r.system_addendum
-    );
-    assert_eq!(r.injected_names, vec!["zz-permanent".to_string()]);
-    assert!(r.budget_skipped, "the cutoff itself must still be reported");
-}
-
-#[test]
-fn adaptive_skips_when_context_too_full() {
-    let s = loaded(
-        "x",
-        "hi",
-        TrustLevel::Verified,
-        "triggers:\n  - type: session_start\n",
-    );
-    let cfg = SkillsConfig {
-        adaptive: Some(mur_common::config::AdaptiveSkillsConfig {
-            min_remaining_context_ratio: 0.5,
-            ..mur_common::config::AdaptiveSkillsConfig::default()
-        }),
-        ..SkillsConfig::default()
-    };
-    let result = inject_layer2(
-        &[s],
-        &cfg,
-        &MemoryConfig::default(),
-        0.85,
-        None,
-        None,
-        None,
-        None,
-    );
-    assert!(result.budget_skipped);
-    assert!(result.injected_names.is_empty());
 }
 
 #[test]
@@ -536,7 +453,6 @@ fn max_skills_capped() {
         &skills,
         &cfg,
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -569,7 +485,6 @@ fn team_scoped_skill_injects_when_team_matches() {
             &skills,
             &SkillsConfig::default(),
             &MemoryConfig::default(),
-            0.0,
             None,
             None,
             active_team,
@@ -604,7 +519,6 @@ fn team_scoped_skill_excluded_without_active_team() {
         &[s],
         &SkillsConfig::default(),
         &MemoryConfig::default(),
-        0.0,
         None,
         None,
         None,
@@ -637,7 +551,6 @@ fn workspace_markers_gate_session_start_on_the_session_dir() {
             &skills,
             &SkillsConfig::default(),
             &MemoryConfig::default(),
-            0.0,
             None,
             None,
             None,
