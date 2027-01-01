@@ -6,7 +6,7 @@ use super::guarded_steps::{
 };
 use super::meter::{iteration_cost, settle_iteration};
 use super::pause::refuse_pause;
-use super::preflight::{SpendPlan, spend_plan};
+use super::preflight::{SpendPlan, spend_plan, warn_before_run};
 use super::*;
 
 /// Inner guarded loop: runs iterations until a stop reason fires. Returns
@@ -119,28 +119,7 @@ async fn run_guarded_inner(
         .as_ref()
         .is_some_and(|l| done_policy(&l.done_when) == DonePolicy::QueueEmpty);
 
-    // Best-effort program-deps preflight — informational only, never blocks
-    // the loop. A load/aggregate error is swallowed.
-    let _ = (|| -> Result<()> {
-        let deps = crate::cmd::deps::aggregate_fleet(mur_home, name)?;
-        let report = crate::cmd::deps::doctor::build_report(&deps, mur_home);
-        if crate::cmd::deps::doctor::missing_count(&report) > 0 {
-            eprintln!(
-                "warning: fleet '{name}' has missing program dependencies — run `mur fleet doctor {name}` for details or `mur fleet install-deps {name}` to install them."
-            );
-        }
-        Ok(())
-    })();
-
-    if fleet
-        .loop_cfg
-        .as_ref()
-        .is_some_and(|l| l.max_iterations != 0)
-    {
-        println!(
-            "  ℹ fleet.yaml loop.max_iterations is IGNORED since 2.79 — remove it (mur fleet limits {name})"
-        );
-    }
+    warn_before_run(mur_home, &fleet, name);
     let bounds = fleet_bounds(mur_home, &fleet, deadline.as_deref(), budget_usd)?;
     let bounds = match &resume {
         Some(r) => super::resume::tighten(bounds, r),
@@ -210,9 +189,6 @@ async fn run_guarded_inner(
     let commander_keys = crate::cmd::commander::accepted_pubkeys(mur_home);
     let governed = !commander_keys.is_empty();
 
-    // ── Run progress (deep-research UX): one best-effort JSON the run output +
-    // `mur deep-research` panel render from. Every write is best-effort — a
-    // failure must never fail, slow, or change the loop (see RunProgress::save).
     // The loop's handle: minted by the caller that will poll it, else fresh.
     let run_id = match resume.as_ref().map(|r| r.run_id.clone()).or(run_id) {
         Some(id) => {
@@ -225,27 +201,15 @@ async fn run_guarded_inner(
         }
         None => format!("fleet-{name}-{}", uuid::Uuid::now_v7()),
     };
-    let progress = Arc::new(Mutex::new(RunProgress {
-        schema_version: 1,
-        run_id: run_id.clone(),
-        question: fleet.goal.clone(),
-        started_at: chrono::Utc::now().to_rfc3339(),
-        finished_at: None,
-        outcome: None,
+    let progress = Arc::new(Mutex::new(observer::run_progress(
+        mur_home,
+        &fleet,
+        &run_id,
         iteration,
-        model: fleet
-            .members
-            .first()
-            .and_then(|m| mur_common::agent::AgentProfile::load(mur_home, m).ok())
-            .and_then(|p| p.model_ref),
-        budget_usd: budget,
-        spend_usd: spent,
-        billable: Some(billing.billable),
-        steps: vec![],
-        artifact_path: None,
-        error: None,
-        paused_at: None,
-    }));
+        budget,
+        spent,
+        billing.billable,
+    )));
     lock_progress(&progress).save(mur_home, name);
 
     // The loop is one run with a handle (spec §3.6); see `run_record`.
@@ -500,28 +464,7 @@ async fn run_guarded_inner(
                 }
             }
         };
-        // Record this iteration's planned steps as Pending (makes "N pending"
-        // real) — replacing the prior iteration's so counts reflect the run now.
-        {
-            let mut g = lock_progress(&progress);
-            g.iteration = iteration + 1;
-            g.steps = proc
-                .steps
-                .iter()
-                .enumerate()
-                .map(|(i, s)| StepProgress {
-                    id: s.id.clone().unwrap_or_else(|| i.to_string()),
-                    worker: s.delegate_to.clone(),
-                    phase: classify_phase(&s.description),
-                    desc: s.description.chars().take(120).collect(),
-                    state: StepState::Pending,
-                    cost_usd: None,
-                    started_at: None,
-                    ended_at: None,
-                })
-                .collect();
-            g.save(mur_home, name);
-        }
+        observer::record_planned_steps(&progress, mur_home, name, iteration + 1, &proc.steps);
         let on_step = observer::step_observer(
             progress.clone(),
             mur_home.to_path_buf(),
