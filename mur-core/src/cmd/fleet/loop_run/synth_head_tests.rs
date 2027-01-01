@@ -693,6 +693,8 @@ fn only_a_whole_reply_is_the_routers_verdict() {
     let (cut_card, cut_short) = settled(Outcome::Ok, StopKind::StreamInterrupted);
     let mut unknown_stop = finished.clone();
     unknown_stop["messages"][0]["parts"][1]["data"]["stop"] = json!("added_later");
+    let mut odd_ledger = finished.clone();
+    odd_ledger["messages"][0]["parts"][1]["data"]["output_tokens"] = json!("5");
     let mut no_stop = finished.clone();
     no_stop["messages"][0]["parts"][1]["data"] = json!({});
     // Without a ledger, the usage is what says that a reply was cut off.
@@ -727,6 +729,7 @@ fn only_a_whole_reply_is_the_routers_verdict() {
         ("", "DONE", job_running, false),
         ("", "DONE", cut_short, false),
         ("", "DONE", unknown_stop, false),
+        ("", "DONE", odd_ledger, false),
         ("", "DONE", no_stop, false),
         ("", "DONE", truncated, false),
         ("", "DONE", other_data, true),

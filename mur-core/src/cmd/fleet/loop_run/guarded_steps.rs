@@ -351,18 +351,18 @@ pub(super) fn gives_up_on_report(
         return None;
     }
     println!(
-        "fleet '{}': {} reports in a row were cut off; stopping with what was written",
+        "fleet '{}': {} reports in a row were cut off; stopping",
         fleet.name, reports.cut_in_a_row
     );
     Some(LoopStop::ReportCutOff)
 }
 
 /// What to do about a run that ended `report-cut-off`. A cut-off reply may be
-/// empty, and only some runtimes end it with the reason, so this promises
-/// neither.
+/// empty or fail to be recorded, and not every one ends with the reason, so
+/// this promises none of that.
 pub(super) fn cut_off_remedy(fleet: &str) -> String {
     format!(
-        "the router's report was cut off {MAX_CUT_REPORTS} times in a row — anything it wrote is on {fleet}'s channel, and may end with the reason; if it was the model's output limit, ask for a shorter report or raise max_tokens on the router's model in models.yaml"
+        "the router's report was cut off {MAX_CUT_REPORTS} times in a row — check {fleet}'s channel for a partial report, which may end with the reason; if it was the model's output limit, ask for a shorter report or raise max_tokens on the router's model in models.yaml"
     )
 }
 

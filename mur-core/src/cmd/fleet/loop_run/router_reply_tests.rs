@@ -3,10 +3,10 @@
 //! off every time ends the run instead of repeating the work.
 
 use super::guarded_steps::{RejectedReports, gives_up_on_report};
-use super::synth::{Reply, Synthesis, says_done, warn_if_done_not_taken};
+use super::synth::{Reply, Synthesis, compose_report, judge, says_done, warn_if_done_not_taken};
 use super::*;
 use crate::cmd::fleet::save_warn::capture_warnings;
-use mur_agent_runtime::turn_ledger::{Action, Outcome, TurnLedger, UNVERIFIED_ROW, render};
+use mur_agent_runtime::turn_ledger::{Action, MIME, Outcome, TurnLedger, UNVERIFIED_ROW, render};
 
 /// A ledger as the runtime settles a turn that ran `outcomes`.
 fn ledger(outcomes: Vec<Outcome>) -> TurnLedger {
@@ -86,12 +86,16 @@ fn work_the_ledger_says_is_unfinished_keeps_the_loop_going() {
     }
 }
 
-#[test]
-fn only_reports_cut_off_in_a_row_end_the_run() {
-    let fleet: Fleet = serde_yaml_ng::from_str(
+fn marker_fleet() -> Fleet {
+    serde_yaml_ng::from_str(
         "name: dr\ngoal: g\nmembers: [w]\nchannel_id: fleet-dr\nloop:\n  trigger: manual\n  done_when: marker:X\n",
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn only_reports_cut_off_in_a_row_end_the_run() {
+    let fleet = marker_fleet();
     let mut reports = RejectedReports::default();
     let mut next = |cut, unjudged| {
         let synthesis = Synthesis {
@@ -107,6 +111,39 @@ fn only_reports_cut_off_in_a_row_end_the_run() {
     // A turn that cannot be judged says nothing: the one before still counts.
     assert_eq!(next(false, true), None);
     assert_eq!(next(true, false), Some(LoopStop::ReportCutOff));
+}
+
+/// From the task as the runtime sends it. A stop reason this build does not
+/// know is no cut, and leaves the count of cuts in a row as it was.
+#[test]
+fn a_stop_reason_this_build_cannot_read_is_not_a_cut() {
+    let fleet = marker_fleet();
+    let stops_after = |stops: &[&str]| {
+        let mut reports = RejectedReports::default();
+        stops.iter().position(|stop| {
+            let mut data = serde_json::json!(TurnLedger::default());
+            data["stop"] = serde_json::json!(stop);
+            let task = serde_json::json!({ "messages": [{ "role": "agent", "parts": [
+                { "kind": "data", "mimeType": MIME, "data": data },
+            ]}]});
+            let (text, synthesis) = compose_report(
+                &mut |_| Ok((judge(&task, "A report.\nX".into()), Default::default())),
+                "goal",
+                "X",
+                "evidence",
+                0,
+                &|| true,
+                &|_| {},
+            )
+            .unwrap();
+            assert_eq!(text, "A report.", "{stop}");
+            gives_up_on_report(&fleet, &synthesis, &mut reports) == Some(LoopStop::ReportCutOff)
+        })
+    };
+    let (new, cut) = ("completed_v2", "max_tokens");
+    assert_eq!(stops_after(&[new, new, new]), None);
+    assert_eq!(stops_after(&[cut, new, cut]), Some(2));
+    assert_eq!(stops_after(&[cut, cut]), Some(1));
 }
 
 #[test]

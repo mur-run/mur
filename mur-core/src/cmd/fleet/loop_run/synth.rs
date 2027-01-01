@@ -159,9 +159,9 @@ pub(super) enum Reply {
     /// The turn was cut short (a lost connection, the output limit, a
     /// deadline): worth keeping, but neither a report nor a verdict.
     Cut(String),
-    /// The turn stopped for a reason this build cannot read, as a newer
-    /// runtime may send. Like `Cut`, it ends nothing; unlike it, it is no
-    /// evidence that the next one will be cut too.
+    /// This build cannot read how the turn ended, as when a newer runtime
+    /// gives a stop reason of its own. Like `Cut`, it ends nothing; unlike it,
+    /// it is no evidence that the next one will be cut too.
     Unclear(String),
     /// The turn failed or was cancelled. What it streamed before that answers
     /// nothing.
@@ -282,12 +282,12 @@ pub(super) fn compose_report(
 }
 
 /// One router turn: how it answered, what it used, and the runtime's ledger of
-/// it when there is one this build can read.
+/// it if it sent one. `Err` is a ledger this build cannot read.
 fn ask_router(
     mur_home: &Path,
     fleet: &Fleet,
     prompt: &str,
-) -> Result<(Reply, TokenUsage, Option<TurnLedger>)> {
+) -> Result<(Reply, TokenUsage, Option<serde_json::Result<TurnLedger>>)> {
     let mut streamed = String::new();
     let task = crate::a2a_dial::dial_message_streaming(
         mur_home,
@@ -313,7 +313,7 @@ fn ask_router(
         final_reply
     };
     let reply = judge(&task, text);
-    let ledger = ledger_part(&task).and_then(|p| TurnLedger::deserialize(&p["data"]).ok());
+    let ledger = ledger_part(&task).map(|p| TurnLedger::deserialize(&p["data"]));
     Ok((reply, usage, ledger))
 }
 
@@ -327,7 +327,7 @@ fn ledger_part(task: &serde_json::Value) -> Option<&serde_json::Value> {
 /// line that takes its DONE back, or most of its report. The runtime says why
 /// a turn stopped in the ledger it attaches to the reply. A reply without a
 /// ledger is whole unless the usage says it was truncated.
-fn judge(task: &serde_json::Value, text: String) -> Reply {
+pub(super) fn judge(task: &serde_json::Value, text: String) -> Reply {
     let whole = match ledger_part(task) {
         Some(ledger) => match StopKind::deserialize(&ledger["data"]["stop"]) {
             Ok(stop) => stop.is_clean(),
@@ -438,6 +438,11 @@ pub(super) fn ask_router_done(
         },
     );
     let (reply, _, ledger) = ask_router(mur_home, fleet, &prompt)?;
+    // A ledger that cannot be read may say that something is unfinished.
+    let (reply, ledger) = match (reply, ledger.transpose()) {
+        (Reply::Whole(text), Err(_)) => (Reply::Unclear(text), None),
+        (reply, ledger) => (reply, ledger.unwrap_or_default()),
+    };
     let done = says_done(&reply, ledger.as_ref());
     if !done {
         warn_if_done_not_taken(&fleet.name, &reply, ledger.as_ref());
@@ -455,10 +460,7 @@ pub(super) fn warn_if_done_not_taken(fleet: &str, reply: &Reply, ledger: Option<
     let (text, why) = match reply {
         Reply::Failed => return,
         Reply::Cut(text) => (text, "the reply was cut off"),
-        Reply::Unclear(text) => (
-            text,
-            "the turn stopped for a reason this version of mur cannot read",
-        ),
+        Reply::Unclear(text) => (text, "this version of mur cannot read how the turn ended"),
         Reply::Whole(text) => (
             text,
             ledger
