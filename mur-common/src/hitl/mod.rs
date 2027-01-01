@@ -302,6 +302,9 @@ pub const HITL_SHADOW_VERDICT_METHOD: &str = "hitl/shadow_verdict";
 /// Reviewer spec §6: restore what a reviewer release deleted, while its turn
 /// is still open.
 pub const HITL_UNDO_METHOD: &str = "hitl/undo";
+/// The answer to an `open_only` undo that came too late.
+pub const UNDO_NOT_OPEN: &str =
+    "that turn has ended; nothing was undone and the reviewer was not stopped";
 /// Reviewer spec §8: record a circuit-breaker trip.
 pub const HITL_REVIEWER_TRIP_METHOD: &str = "hitl/reviewer_trip";
 

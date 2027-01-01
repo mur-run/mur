@@ -236,3 +236,56 @@ fn track_root_is_parsed_only_when_eligible_and_well_formed() {
         assert_eq!(root_of(true, s(&link)), None, "a symlink");
     }
 }
+
+/// Switching the reviewer off must reach a chat that is already open: until it
+/// does, the user's messages still go to the model.
+#[test]
+fn a_mode_change_reaches_an_open_session() {
+    use mur_common::hitl::reviewer::{ReviewerConfig, ReviewerMode};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("agents").join("a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("profile.yaml");
+    let write = |mode, model: &str| {
+        let mut p = mur_common::agent::AgentProfile::default_for_tests();
+        p.hitl.reviewer = Some(ReviewerConfig {
+            mode,
+            model: Some(model.into()),
+            ..Default::default()
+        });
+        std::fs::write(&path, serde_yaml_ng::to_string(&p).unwrap()).unwrap();
+    };
+    write(ReviewerMode::Shadow, "m");
+    let global = mur_common::config::Config::default();
+    let (mut s, _) = ReviewerSession::for_tui(home.path(), "a", &global);
+    assert_eq!(s.mode, ReviewerMode::Shadow);
+
+    // A trip this session saw holds for the same model, and only for it.
+    s.on.tripped = true;
+    write(ReviewerMode::Off, "m");
+    s.refresh(home.path(), "a");
+    assert_eq!(s.mode, ReviewerMode::Off);
+    assert!(s.on.tripped);
+    write(ReviewerMode::Shadow, "other");
+    s.refresh(home.path(), "a");
+    assert_eq!(s.mode, ReviewerMode::Shadow);
+    assert!(!s.on.tripped);
+
+    std::fs::write(&path, "hitl: [").unwrap();
+    s.refresh(home.path(), "a");
+    assert_eq!(s.mode, ReviewerMode::Off, "unreadable settings are off");
+}
+
+/// The gate itself reads the mode again, not only the function above.
+#[tokio::test]
+async fn a_gate_after_the_switch_is_not_reviewed() {
+    use super::shadow_tests::{SETTLE, gate, recorded, rm_build, shadow_app, skipped};
+    let (mut app, rec) = shadow_app();
+    app.reviewer.follows_disk = true;
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    // No profile in this home: nothing says the reviewer may run.
+    gate(&mut app, rm_build("h1"), &tx);
+    tokio::time::sleep(SETTLE).await;
+    assert!(recorded(&rec).is_empty() && skipped(&rec).is_empty());
+    assert!(app.hitl.is_some(), "the human is asked");
+}

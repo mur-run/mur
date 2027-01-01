@@ -53,7 +53,12 @@ export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
                   key={`hitl:${it.id}`}
                   item={it}
                   raw={it.payload as RawHitl}
-                  onResolved={onRefresh}
+                  onResolved={() => {
+                    // Gone at once: the re-pull reads every channel, and one
+                    // already in flight may still list this gate.
+                    onDismiss(it);
+                    onRefresh();
+                  }}
                   onPeekAgent={onPeekAgent}
                 />
               );

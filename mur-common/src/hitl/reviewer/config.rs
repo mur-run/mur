@@ -106,6 +106,10 @@ pub fn effective_mode(
 /// [`effective_mode`] with the model resolved from `<home>/models.yaml`. The
 /// CLI and the runtime both call this, so they cannot disagree.
 pub fn mode_in_force(cfg: Option<&ReviewerConfig>, home: &Path) -> (ReviewerMode, Option<String>) {
+    // The TUI asks before every gate: do not read the registry to say "off".
+    if cfg.is_none_or(|c| c.mode == ReviewerMode::Off) {
+        return (ReviewerMode::Off, None);
+    }
     let model = cfg.and_then(|c| c.model.as_deref()).unwrap_or_default();
     let resolved = ModelRegistry::load_from(&home.join("models.yaml"))
         .and_then(|reg| super::resolve(&reg, model));

@@ -124,6 +124,11 @@ pub use hitl_memory::{cmd_hitl_forget, cmd_hitl_list};
 pub use hitl_pending::{cmd_hitl_approve, cmd_hitl_deny, cmd_hitl_pending};
 pub use hitl_releases::cmd_hitl_releases;
 pub use hitl_reviewer::{cmd_hitl_undo, cmd_reviewer_status};
+// Exported for the Hub GUI; the `mur` binary never names these.
+#[allow(unused_imports)]
+pub use hitl_reviewer::{
+    ReviewerOverview, ReviewerTrip, reviewer_overview, set_reviewer_mode, undo_open_release,
+};
 #[allow(unused_imports)]
 pub use hub::cmd_migrate_to_hub;
 #[allow(unused_imports)]
