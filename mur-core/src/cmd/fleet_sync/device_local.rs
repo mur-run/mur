@@ -172,6 +172,26 @@ fn id_at(mur_dir: &Path, name: &str) -> Option<String> {
     profile_logical_id(&std::fs::read_to_string(path).ok()?)
 }
 
+/// The agent whose private key is where one called `name` would look for its own.
+/// Older builds left it there when they renamed an agent.
+pub(super) fn owner_of_key_at(mur_dir: &Path, name: &str) -> Option<String> {
+    let agents = mur_dir.join("agents");
+    let dir = agents.join(name);
+    // With a public key of its own, an agent does not accept another one's.
+    if dir.join("identity.pub").exists() {
+        return None;
+    }
+    let key = mur_common::identity::AgentIdentity::load(&dir)
+        .ok()?
+        .pubkey_text();
+    let has_key = |other: &std::fs::DirEntry| {
+        std::fs::read_to_string(other.path().join("identity.pub"))
+            .is_ok_and(|public| public.trim() == key)
+    };
+    let owner = std::fs::read_dir(agents).ok()?.flatten().find(has_key)?;
+    Some(owner.file_name().to_string_lossy().into_owned())
+}
+
 /// Why the pulled `e`, an agent called `name`, does not belong in the directory of
 /// that name: this device calls it otherwise, or has another agent there.
 pub(super) fn name_clash(mur_dir: &Path, e: &FleetEntity, name: &str) -> Option<String> {

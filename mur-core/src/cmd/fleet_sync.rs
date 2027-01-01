@@ -417,9 +417,10 @@ fn never_uploaded(m: &FleetManifestEntry, c: &FleetChange) -> Option<&'static st
     let body = c.payload.as_deref().unwrap_or_default();
     match m.hold {
         Hold::Renamed => Some("it has another name on the server"),
-        Hold::Failed if m.content_hash.is_empty() => {
-            Some("the server's version could not be downloaded and may be newer")
-        }
+        Hold::Failed if m.content_hash.is_empty() => Some(
+            "the server's version could not be downloaded and may be newer. Solve what the \
+                 download reported, then sync again",
+        ),
         Hold::Failed if device_local::is_hash_of(&m.content_hash, &c.content_hash, body) => {
             Some("it was not edited here and the server has a newer version")
         }
@@ -661,9 +662,11 @@ pub async fn fleet_sync_cmd(
     use mur_common::sync_types::FleetEntityType::*;
     for etype in [AgentProfile, ModelBinding, Skill] {
         // A held agent can have been removed, renamed or made again since. Only a
-        // pull can tell what the server's version clashes with now.
+        // pull can tell what the server's version clashes with now. Nor does this
+        // device know of an agent renamed elsewhere, which a forced push would
+        // replace: the server does not check that one.
         let push_only = matches!(direction, DeviceSyncDirection::Push);
-        if !push_only || count_held(&mur_dir, etype) > 0 {
+        if !push_only || force_local || count_held(&mur_dir, etype) > 0 {
             let token = &tokens.access_token;
             let r = fleet_pull(&server_url, token, &mur_dir, etype, prefer).await?;
             for id in &r.unresolved_secrets {

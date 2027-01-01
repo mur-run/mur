@@ -344,6 +344,34 @@ async fn an_agent_renamed_and_made_again_elsewhere_stays_two_agents() {
     assert_eq!(b.read("x"), store.payload("new-id"));
 }
 
+/// The same, on a device that made its own `x` and so has another id for it.
+#[tokio::test]
+async fn a_new_agent_elsewhere_takes_the_name_from_one_with_another_id() {
+    for edited in [false, true] {
+        let (server, store, a, _b) = two_devices().await;
+        let c = Device::new(&server, FleetEntityType::AgentProfile);
+        c.make("x", "id-of-c", "old");
+        c.pull().await;
+        assert_eq!(c.held(), [""; 0]);
+        a.rename("x", "mine");
+        a.make("x", "new-id", "new");
+        assert_eq!(a.push().await, Some(2));
+        if edited {
+            c.make("x", "id-of-c", "from c");
+        }
+
+        c.pull().await;
+
+        assert_eq!(c.read("mine"), store.payload("id-x"));
+        let note = if edited { "from c" } else { "new" };
+        let here = std::fs::read_to_string(c.home().join("agents/x/profile.yaml")).unwrap();
+        assert!(here.contains(&format!("note: {note}")), "{here}");
+        assert_eq!(c.held().is_empty(), !edited);
+        assert_eq!(c.push().await, None);
+        assert!(store.payload("new-id").contains("note: new"));
+    }
+}
+
 /// The version on the server needs a newer MUR. The flag is there to keep edits.
 /// Without the manifest nothing shows whether this device has one.
 #[tokio::test]
@@ -424,6 +452,59 @@ async fn a_held_agent_can_be_removed_renamed_or_made_again() {
             assert_eq!(a.read("x"), profile("x", expected), "{case}");
         }
     }
+}
+
+/// Nothing is held yet, because this device has not seen the other name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_push_finds_out_about_a_new_name_first() {
+    let (server, store, a, b) = two_devices().await;
+    serve_the_command(&server).await;
+    a.rename("x", "mine");
+    a.make("mine", "id-x", "from a");
+    assert_eq!(a.push().await, Some(2));
+    let renamed = store.payload("id-x");
+    b.edit("x", "from b");
+    assert_eq!(b.held(), [""; 0]);
+
+    let (ok, said) = b.run(&["push", "--force-local"]).await;
+
+    assert!(!ok && said.contains("mur agent rename x mine"), "{said}");
+    assert_eq!(store.payload("id-x"), renamed);
+    assert_eq!(b.read("x"), profile("x", "from b"));
+    assert_eq!(b.held(), ["id-x"]);
+}
+
+/// Older builds left the key behind when they renamed an agent.
+#[tokio::test]
+async fn a_new_agent_does_not_get_the_key_an_older_one_left_behind() {
+    use mur_common::identity::{AgentIdentity, private_key_dir};
+    let (_server, _store, a, b) = two_devices().await;
+    let agents = b.home().join("agents");
+    let key = |name: &str| AgentIdentity::load(&agents.join(name)).map(|k| k.pubkey_text());
+    let own = key("x").unwrap();
+    b.rename("x", "mine");
+    assert_eq!(b.push().await, Some(2));
+    std::fs::rename(
+        private_key_dir(&agents.join("mine")),
+        private_key_dir(&agents.join("x")),
+    )
+    .unwrap();
+    a.rename("x", "mine");
+    a.pull().await;
+    a.make("x", "new-id", "new");
+    assert_eq!(a.push().await, Some(3));
+
+    b.pull().await;
+    assert_eq!(b.held(), ["new-id"]);
+    assert!(!agents.join("x/profile.yaml").exists());
+
+    // The way out that the message names.
+    b.rename("mine", "x");
+    b.rename("x", "mine");
+    b.pull().await;
+    assert_eq!(b.held(), [""; 0]);
+    assert_eq!(key("mine").unwrap(), own);
+    assert_ne!(key("x").unwrap(), own);
 }
 
 #[tokio::test(flavor = "multi_thread")]

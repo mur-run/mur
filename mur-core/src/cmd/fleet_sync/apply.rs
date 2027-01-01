@@ -8,7 +8,7 @@ use super::conflict::{Decision, Hold, Local, Prefer, Resolver, Skipped};
 use super::profile_secrets::{loses_fetch_login, profile_for_device};
 use super::{FleetManifest, device_local, model_url, profile_slug, read_if_exists};
 use crate::store::{entitlements_pin, user_files};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use mur_common::identity::AgentIdentity;
 use mur_common::model::{ModelEntry, ModelRegistry};
@@ -96,8 +96,14 @@ fn apply_profile(
     if let Some(reason) = device_local::name_clash(resolver.mur_dir, e, &name) {
         return Ok(resolver.decide_renamed(e, reason));
     }
-    let dir = resolver.mur_dir.join("agents").join(name);
+    let dir = resolver.mur_dir.join("agents").join(&name);
     let path = dir.join("profile.yaml");
+    if let Some(owner) = device_local::owner_of_key_at(resolver.mur_dir, &name) {
+        bail!(
+            "the signing key of `{owner}` is still under the name `{name}`. Run `mur agent rename \
+             {owner} {name}` and `mur agent rename {name} {owner}`, then sync again"
+        );
+    }
     let _lock = entitlements_pin::lock_for_profile(&path)?;
     let mut decision = Decision::Apply(None);
     user_files::edit_text(&path, |local| {

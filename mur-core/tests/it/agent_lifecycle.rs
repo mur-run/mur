@@ -248,4 +248,11 @@ fn rename_keeps_the_signing_key() {
     let (ok, said) = rename("agent_b", "agent_a");
     assert!(ok, "{said}");
     assert_eq!(key("agent_a").unwrap(), own);
+
+    // A key that is not its own does not move along.
+    let file = |name: &str| private_key_dir(&agent(name)).join("identity.key");
+    std::fs::copy(file("agent_x"), file("agent_a")).unwrap();
+    let (ok, said) = rename("agent_a", "agent_b");
+    assert!(!ok && said.contains("nothing was renamed"), "{said}");
+    assert!(agent("agent_a").exists() && !file("agent_b").exists());
 }

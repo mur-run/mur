@@ -115,6 +115,11 @@ pub fn rename_private_key(old: &Path, new: &Path) -> Result<bool, IdentityError>
         }
         return Err(IdentityError::Exists(to.display().to_string()));
     }
+    // Nor may the key of another agent move along under the new name.
+    match AgentIdentity::load(old) {
+        Ok(_) | Err(IdentityError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
     match fs::rename(&from, &to) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),

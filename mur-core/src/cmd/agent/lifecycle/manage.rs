@@ -268,11 +268,20 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
     });
     if let Err(e) = renamed {
         // Or it could not start: the profile names another agent, and has no key.
-        let _ = write_atomic(&profile_path, yaml.as_bytes());
+        let mut undone = write_atomic(&profile_path, yaml.as_bytes());
         if key_moved {
-            let _ = mur_common::identity::rename_private_key(&new_home, &old_home);
+            // Not `rename_private_key`, which looks for the public key in `new_home`.
+            let dir = mur_common::identity::private_key_dir;
+            let back = fs::rename(dir(&new_home), dir(&old_home)).context("move the key back");
+            undone = undone.and(back);
         }
-        return Err(e);
+        return Err(match undone {
+            Ok(()) => e,
+            Err(undo) => e.context(format!(
+                "'{old}' is only partly renamed, and undoing that failed too ({undo:#}). Run \
+                 `mur agent rename {old} {new}` again to finish it"
+            )),
+        });
     }
     if let Err(e) = mur_common::entitlements_pin::rename_pin(&mur_home, old, new) {
         eprintln!(
