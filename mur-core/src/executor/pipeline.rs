@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use futures::Future;
+use mur_common::hitl::shown::{escape, inline};
 use mur_common::pipeline::{PipelineExpr, PipelineOutput, PipelineStatus, inject_input};
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +20,34 @@ type ParallelJoinResults =
     Vec<std::result::Result<(String, Result<PipelineOutput>, f64), tokio::task::JoinError>>;
 
 use crate::store::workflow_yaml::WorkflowYamlStore;
+
+/// What a person is asked before a step that needs approval runs. The command
+/// is whole, on its own indented lines, and escaped: a `\r` or an ANSI erase in
+/// either text could otherwise hide the command that is about to run.
+fn approval_prompt(order: u32, description: &str, cmd: &str) -> String {
+    format!(
+        "  Step {order} needs approval: {}\n  It runs:\n    {}\n  Run it? [y/N] ",
+        inline(description),
+        indented(cmd)
+    )
+}
+
+/// The line that opens a run. It comes before every approval prompt, so a name
+/// left raw could restyle or hide the prompts below it.
+fn running_line(name: &str) -> String {
+    format!("▶ Running workflow: {}", inline(name))
+}
+
+/// What a step without a command shows. Later lines are indented, so its text
+/// cannot pass for the approval prompt of the step after it.
+fn prompt_step_line(order: u32, description: &str) -> String {
+    format!("  Step {order}: {}", indented(description))
+}
+
+/// `s` escaped, with its later lines indented under the first.
+fn indented(s: &str) -> String {
+    escape(s).replace('\n', "\n    ")
+}
 
 /// Executes pipeline expressions against the workflow store.
 #[derive(Clone)]
@@ -141,7 +170,7 @@ impl PipelineExecutor {
         // Extract input text for {{input}} substitution
         let input_text = input.as_ref().and_then(|p| p.output_text.as_deref());
 
-        eprintln!("▶ Running workflow: {}", workflow.name);
+        eprintln!("{}", running_line(&workflow.name));
 
         // If no steps, output the description (with {{input}} substituted)
         if workflow.steps.is_empty() {
@@ -175,10 +204,7 @@ impl PipelineExecutor {
                 // ignoring needs_approval — so `--yes` was a no-op on this path.)
                 if step.needs_approval && !self.yes {
                     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprint!(
-                            "  Step {} needs approval: {} (`{}`) — run it? [y/N] ",
-                            step.order, description, cmd
-                        );
+                        eprint!("{}", approval_prompt(step.order, &description, &cmd));
                         let _ = std::io::Write::flush(&mut std::io::stderr());
                         let mut line = String::new();
                         let _ = std::io::stdin().read_line(&mut line);
@@ -195,7 +221,12 @@ impl PipelineExecutor {
                     }
                 }
 
-                eprintln!("  Step {}: {} (`{}`)", step.order, description, cmd);
+                eprintln!(
+                    "  Step {}: {} (`{}`)",
+                    step.order,
+                    inline(&description),
+                    inline(&cmd)
+                );
 
                 let cmd_fut = tokio::process::Command::new("sh")
                     .arg("-c")
@@ -293,7 +324,7 @@ impl PipelineExecutor {
                 }
             } else {
                 // Prompt-only step (no command): description is the output
-                eprintln!("  Step {}: {}", step.order, description);
+                eprintln!("{}", prompt_step_line(step.order, &description));
                 last_output = description;
             }
         }
