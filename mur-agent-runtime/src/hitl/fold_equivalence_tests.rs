@@ -26,6 +26,9 @@ use super::*;
 const AGENT: &str = "qa";
 /// Histories to try; `MUR_TEST_FOLD_SEEDS` asks for more.
 const SEEDS: u64 = 16;
+/// The histories are split over this many tests. One test running them all came
+/// close to nextest's CI time limit on Windows.
+const PARTS: usize = 4;
 const STEPS: usize = 30;
 /// Seconds from the start at which decisions are stamped and looked up: both
 /// sides of every limit.
@@ -306,11 +309,11 @@ impl World {
     }
 }
 
-#[test]
-fn every_lookup_answers_as_a_full_fold_would() {
+/// Every [`PARTS`]th history, starting at `part`.
+fn every_lookup_answers_as_a_full_fold_would(part: u64) {
     let seeds = std::env::var("MUR_TEST_FOLD_SEEDS").map_or(SEEDS, |n| n.parse().unwrap());
     let (mut live, mut refused) = (0, 0);
-    for seed in 0..seeds {
+    for seed in (part..seeds).step_by(PARTS) {
         let mut world = World::new(seed);
         for step in 0..STEPS {
             world.step();
@@ -325,4 +328,24 @@ fn every_lookup_answers_as_a_full_fold_would() {
     }
     println!("{live} lookups found decisions, {refused} were refused");
     assert!(live > 0 && refused > 0, "{live} {refused}");
+}
+
+#[test]
+fn every_lookup_answers_as_a_full_fold_would_part_0() {
+    every_lookup_answers_as_a_full_fold_would(0);
+}
+
+#[test]
+fn every_lookup_answers_as_a_full_fold_would_part_1() {
+    every_lookup_answers_as_a_full_fold_would(1);
+}
+
+#[test]
+fn every_lookup_answers_as_a_full_fold_would_part_2() {
+    every_lookup_answers_as_a_full_fold_would(2);
+}
+
+#[test]
+fn every_lookup_answers_as_a_full_fold_would_part_3() {
+    every_lookup_answers_as_a_full_fold_would(3);
 }

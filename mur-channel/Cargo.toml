@@ -18,6 +18,9 @@ uuid = { workspace = true }
 notify = { workspace = true }
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
 multibase = "0.9"
+# Not 0.10 like the other crates: on arm64 that uses the CPU's SHA-256
+# instructions only with its `asm` feature, 0.11 detects them at run time. Every
+# approval lookup hashes a whole event log.
 sha2 = "0.11"
 hex = "0.4"
 tracing = { workspace = true }
