@@ -54,8 +54,9 @@ pub(super) struct Synthesis {
     pub missing: Vec<u32>,
     /// The report itself was cut short, so the run has only part of it.
     pub cut: bool,
-    /// The turn failed or never ran, so there is no report to judge.
-    pub failed: bool,
+    /// There is no saying whether the report was cut: the turn failed or never
+    /// ran, or it stopped for a reason this build cannot read.
+    pub unjudged: bool,
 }
 
 /// Whether `reply` carries enough text to be a final answer, ignoring a
@@ -158,6 +159,10 @@ pub(super) enum Reply {
     /// The turn was cut short (a lost connection, the output limit, a
     /// deadline): worth keeping, but neither a report nor a verdict.
     Cut(String),
+    /// The turn stopped for a reason this build cannot read, as a newer
+    /// runtime may send. Like `Cut`, it ends nothing; unlike it, it is no
+    /// evidence that the next one will be cut too.
+    Unclear(String),
     /// The turn failed or was cancelled. What it streamed before that answers
     /// nothing.
     Failed,
@@ -202,10 +207,21 @@ pub(super) fn compose_report(
             };
             return Ok((strip_marker_lines(&text, marker), synthesis));
         }
+        Reply::Unclear(text) => {
+            tracing::warn!(
+                "fleet loop: the synthesis stopped for a reason this version of mur cannot read; not converging"
+            );
+            let synthesis = Synthesis {
+                usage,
+                unjudged: true,
+                ..Default::default()
+            };
+            return Ok((strip_marker_lines(&text, marker), synthesis));
+        }
         Reply::Failed => {
             let synthesis = Synthesis {
                 usage,
-                failed: true,
+                unjudged: true,
                 ..Default::default()
             };
             return Ok((String::new(), synthesis));
@@ -231,7 +247,7 @@ pub(super) fn compose_report(
         )) {
             Ok((repaired, repair_usage)) => {
                 usage = add_usage(usage, repair_usage);
-                // A repair that was cut short or failed changes nothing.
+                // A repair that is not known to be whole changes nothing.
                 if let Reply::Whole(repaired) = repaired
                     && is_substantive(&repaired, marker, min_chars)
                 {
@@ -296,11 +312,7 @@ fn ask_router(
     } else {
         final_reply
     };
-    let reply = if is_whole(&task) {
-        Reply::Whole(text)
-    } else {
-        Reply::Cut(text)
-    };
+    let reply = judge(&task, text);
     let ledger = ledger_part(&task).and_then(|p| TurnLedger::deserialize(&p["data"]).ok());
     Ok((reply, usage, ledger))
 }
@@ -313,15 +325,20 @@ fn ledger_part(task: &serde_json::Value) -> Option<&serde_json::Value> {
 
 /// Did the model end this turn itself? A reply that was cut short may lack the
 /// line that takes its DONE back, or most of its report. The runtime says why
-/// a turn stopped in the ledger it attaches to the reply; a reason this build
-/// cannot read counts as cut short. A reply without a ledger is whole unless
-/// the usage says it was truncated.
-fn is_whole(task: &serde_json::Value) -> bool {
-    match ledger_part(task) {
-        Some(ledger) => {
-            StopKind::deserialize(&ledger["data"]["stop"]).is_ok_and(|stop| stop.is_clean())
-        }
+/// a turn stopped in the ledger it attaches to the reply. A reply without a
+/// ledger is whole unless the usage says it was truncated.
+fn judge(task: &serde_json::Value, text: String) -> Reply {
+    let whole = match ledger_part(task) {
+        Some(ledger) => match StopKind::deserialize(&ledger["data"]["stop"]) {
+            Ok(stop) => stop.is_clean(),
+            Err(_) => return Reply::Unclear(text),
+        },
         None => task["usage"]["truncated"] != true,
+    };
+    if whole {
+        Reply::Whole(text)
+    } else {
+        Reply::Cut(text)
     }
 }
 
@@ -438,28 +455,42 @@ pub(super) fn warn_if_done_not_taken(fleet: &str, reply: &Reply, ledger: Option<
     let (text, why) = match reply {
         Reply::Failed => return,
         Reply::Cut(text) => (text, "the reply was cut off"),
-        Reply::Whole(text) if ledger.is_some_and(has_unfinished_work) => (
+        Reply::Unclear(text) => (
             text,
-            "a command is still running, or edits did not reach the project",
+            "the turn stopped for a reason this version of mur cannot read",
         ),
         Reply::Whole(text) => (
             text,
-            "DONE was not alone on the first line, or the reply took it back",
+            ledger
+                .and_then(unfinished_work)
+                .unwrap_or("DONE was not alone on the first line, or the reply took it back"),
         ),
     };
     let first = text.trim().lines().next().unwrap_or_default();
     let mentions_done = first
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word.eq_ignore_ascii_case("done"));
-    if mentions_done || matches!(reply, Reply::Cut(_)) {
+    if mentions_done || !matches!(reply, Reply::Whole(_)) {
         let verdict: String = first.chars().take(LOGGED_VERDICT_CHARS).collect();
         tracing::warn!(%fleet, %verdict, why, "fleet loop: the router's reply does not end the run");
     }
 }
 
-/// Does the ledger say the turn left something undone?
-fn has_unfinished_work(ledger: &TurnLedger) -> bool {
-    !ledger.running().is_empty() || ledger.track_kept.is_some()
+/// What the ledger says the turn left undone, if anything.
+///
+/// A tool that failed or was refused counts, even if the router got its answer
+/// another way: the ledger cannot tell that from a DONE that rests on a check
+/// that never passed, and one more iteration costs less than ending too early.
+fn unfinished_work(ledger: &TurnLedger) -> Option<&'static str> {
+    if !ledger.running().is_empty() {
+        Some("a command is still running")
+    } else if ledger.track_kept.is_some() || !ledger.promote_conflicts.is_empty() {
+        Some("edits did not reach the project")
+    } else if !ledger.blocked().is_empty() {
+        Some("a tool failed or was refused in the router's turn")
+    } else {
+        None
+    }
 }
 
 /// Is this turn the router's DONE?
@@ -468,8 +499,7 @@ fn has_unfinished_work(ledger: &TurnLedger) -> bool {
 /// above were not checked") must not take the router's DONE back. Only the
 /// exact card this turn's ledger renders to is removed: a card the model wrote
 /// itself, or one from a runtime that words it differently, is judged with the
-/// reply. What the ledger says is unfinished still counts: a command that is
-/// running, or edits that never reached the project.
+/// reply. What the ledger says is unfinished still counts ([`unfinished_work`]).
 pub(super) fn says_done(reply: &Reply, ledger: Option<&TurnLedger>) -> bool {
     let Reply::Whole(text) = reply else {
         return false;
@@ -477,7 +507,7 @@ pub(super) fn says_done(reply: &Reply, ledger: Option<&TurnLedger>) -> bool {
     let Some(ledger) = ledger else {
         return is_converged(text);
     };
-    if has_unfinished_work(ledger) {
+    if unfinished_work(ledger).is_some() {
         return false;
     }
     let card = turn_ledger::render(ledger);

@@ -36,9 +36,13 @@ fn the_runtimes_card_does_not_take_the_routers_done_back() {
         UNVERIFIED_ROW.contains(" not "),
         "fixture: {UNVERIFIED_ROW}"
     );
-    let failed_read = ledger(vec![Outcome::Failed("file not found".into())]);
-    for l in [&unchecked, &failed_read] {
+    let changed = TurnLedger {
+        files_changed: Some(vec!["docs/why not.md".into()]),
+        ..Default::default()
+    };
+    for l in [&unchecked, &changed] {
         let card = render(l);
+        assert!(!is_converged(&format!("DONE{card}")), "fixture: {card}");
         assert!(done(&format!("DONE\n\nPR #1402 is merged.{card}"), l));
         // The router's own words still do.
         for said in ["DONE\n\nPR #1402 is not merged.", "CONTINUE", ""] {
@@ -65,11 +69,21 @@ fn work_the_ledger_says_is_unfinished_keeps_the_loop_going() {
         track_kept: Some("/tmp/track".into()),
         ..Default::default()
     };
-    for l in [&running, &edits_kept] {
+    // Named without a kept track: today's runtime sends both, but the format
+    // does not require it.
+    let edits_clash = TurnLedger {
+        promote_conflicts: vec!["src/lib.rs".into()],
+        ..Default::default()
+    };
+    let failed = ledger(vec![Outcome::Failed("exit 1".into()), Outcome::Ok]);
+    let refused = ledger(vec![Outcome::Denied("read".into())]);
+    for l in [&running, &edits_kept, &edits_clash, &failed, &refused] {
         assert!(!done("DONE", l));
         assert!(!done(&format!("DONE{}", render(l)), l));
     }
-    assert!(done("DONE", &TurnLedger::default()));
+    for l in [TurnLedger::default(), ledger(vec![Outcome::Ok])] {
+        assert!(done("DONE", &l));
+    }
 }
 
 #[test]
@@ -79,10 +93,10 @@ fn only_reports_cut_off_in_a_row_end_the_run() {
     )
     .unwrap();
     let mut reports = RejectedReports::default();
-    let mut next = |cut, failed| {
+    let mut next = |cut, unjudged| {
         let synthesis = Synthesis {
             cut,
-            failed,
+            unjudged,
             ..Default::default()
         };
         gives_up_on_report(&fleet, &synthesis, &mut reports)
@@ -90,7 +104,7 @@ fn only_reports_cut_off_in_a_row_end_the_run() {
     assert_eq!(next(true, false), None);
     assert_eq!(next(false, false), None);
     assert_eq!(next(true, false), None);
-    // A failed turn wrote no report: the one before it still counts.
+    // A turn that cannot be judged says nothing: the one before still counts.
     assert_eq!(next(false, true), None);
     assert_eq!(next(true, false), Some(LoopStop::ReportCutOff));
 }
@@ -103,11 +117,14 @@ fn a_done_that_does_not_end_the_run_says_why() {
     };
     let whole = |text: &str| Reply::Whole(text.to_string());
     let running = ledger(vec![Outcome::Running("j-1".into())]);
+    let failed = ledger(vec![Outcome::Failed("exit 1".into())]);
     for (reply, ledger, why) in [
         (whole("DONE: all tests passed."), None, "not alone"),
         (whole("DONE\n\nStep 2 is not."), None, "took it back"),
         (whole("DONE"), Some(&running), "still running"),
+        (whole("DONE"), Some(&failed), "a tool failed"),
         (Reply::Cut("DONE".into()), None, "cut off"),
+        (Reply::Unclear("DONE".into()), None, "cannot read"),
         (Reply::Cut(String::new()), None, "cut off"),
     ] {
         let log = logged(reply, ledger);

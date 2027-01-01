@@ -79,10 +79,11 @@
   one that was cut off, runs another iteration; if its first line mentions
   `DONE`, or it was cut off, the log says why. The settlement card MUR adds
   under a reply is not read as part of it, but a command that is still running,
-  or edits that did not reach the project, also run another iteration. A
+  edits that did not reach the project, or a tool that failed or was refused in
+  the router's turn also run another iteration. A
   marker-mode synthesis that was cut off does not count; after two in a row (a
-  router turn that fails in between does not reset the count) the run keeps the
-  last one and ends as `report-cut-off`. One shorter than
+  router turn that fails in between does not reset the count) the run keeps
+  what was written and ends as `report-cut-off`. One shorter than
   `loop.min_synthesis_chars` (default 200; `0` disables) does not count either,
   so a run that only produced a preamble keeps going. Nor does a research
   report that cites numbers it never lists; after
