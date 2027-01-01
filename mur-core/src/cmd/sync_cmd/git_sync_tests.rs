@@ -132,11 +132,11 @@ async fn uncommitted_changes_reach_the_remote_after_a_removal() {
     b.write(WORKFLOW, "v2\n");
     b.sync(Both).await.unwrap();
     assert_eq!(b.read(MARKER).as_deref(), Some("new\n"));
+    // The remote refused the push. The next one has nothing new to commit.
+    assert_eq!(b.remote_workflow(), "v1");
     b.sync(Pull).await.unwrap();
-    // A push needs something to commit.
-    b.write(WORKFLOW, "v3\n");
     b.sync(Push).await.unwrap();
-    assert_eq!(b.remote_workflow(), "v3");
+    assert_eq!(b.remote_workflow(), "v2");
     assert!(!b.remote_files().contains("synced"));
 }
 
@@ -164,9 +164,8 @@ async fn a_conflict_stops_every_sync_until_the_user_resolves_it() {
     git(&b.dir, &["rebase", "--continue"]);
     assert_eq!(b.read(MARKER).as_deref(), Some("new\n"));
     assert_eq!(b.read(WORKFLOW).as_deref(), Some("v2\n"));
-    b.write(WORKFLOW, "v3\n");
     b.sync(Push).await.unwrap();
-    assert_eq!(b.remote_workflow(), "v3");
+    assert_eq!(b.remote_workflow(), "v2");
     assert!(!b.remote_files().contains("synced"));
 }
 
@@ -224,4 +223,60 @@ async fn the_first_sync_fills_an_empty_remote() {
     a.write(WORKFLOW, "v1\n");
     a.sync(Both).await.unwrap();
     assert_eq!(a.remote_workflow(), "v1");
+}
+
+/// The removal of the marker alone must not pass for a complete sync.
+#[tokio::test]
+async fn an_edit_reaches_the_remote_when_other_synced_paths_are_missing() {
+    let devices = Devices::new();
+    let a = devices.device("a");
+    std::fs::create_dir(a.dir.join("workflows")).unwrap();
+    a.write(WORKFLOW, "v1\n");
+    a.write(MARKER, "old\n");
+    a.commit_all();
+    a.write(WORKFLOW, "v2\n");
+    a.sync(Push).await.unwrap();
+    assert_eq!(a.remote_workflow(), "v2");
+    assert!(!a.remote_files().contains("synced"));
+}
+
+#[tokio::test]
+async fn paths_the_user_ignores_stay_out_and_do_not_stop_the_sync() {
+    let (_devices, a, _b) = Devices::with_committed_marker();
+    git(&a.dir, &["rm", "-q", "--cached", "config.yaml"]);
+    a.write(".gitignore", "config.yaml\nskills/\n");
+    a.write("skills/s.md", "s2\n");
+    a.write("skills/new.md", "n\n");
+    a.write(WORKFLOW, "v2\n");
+    a.sync(Push).await.unwrap();
+    assert_eq!(a.remote_workflow(), "v2");
+    let files = a.remote_files();
+    assert!(!files.contains("config.yaml"), "{files}");
+    assert!(!files.contains("new.md"), "{files}");
+    // Still tracked, so the ignore rule does not apply to it.
+    assert_eq!(git(&a.dir, &["show", "FETCH_HEAD:skills/s.md"]), "s2");
+}
+
+#[tokio::test]
+async fn a_change_git_cannot_add_or_commit_is_an_error() {
+    let (_devices, a, _b) = Devices::with_committed_marker();
+    a.write(WORKFLOW, "v2\n");
+    let head = a.head();
+    // Git cannot add a repository that has no commit.
+    git(&a.dir, &["init", "-q", "skills/empty"]);
+    let error = format!("{:#}", a.sync(Push).await.unwrap_err());
+    assert!(error.contains("nothing was committed"), "{error}");
+    assert!(error.contains("skills/"), "{error}");
+    assert_eq!(a.head(), head);
+    std::fs::remove_dir_all(a.dir.join("skills/empty")).unwrap();
+
+    git(&a.dir, &["config", "commit.gpgsign", "true"]);
+    git(&a.dir, &["config", "gpg.program", "no-such-program"]);
+    let error = a.sync(Push).await.unwrap_err().to_string();
+    assert!(error.contains("could not commit"), "{error}");
+    assert_eq!(a.remote_workflow(), "v1");
+
+    git(&a.dir, &["config", "commit.gpgsign", "false"]);
+    a.sync(Push).await.unwrap();
+    assert_eq!(a.remote_workflow(), "v2");
 }

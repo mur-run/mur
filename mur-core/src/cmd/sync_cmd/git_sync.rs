@@ -16,6 +16,15 @@ const UNFINISHED: [&str; 5] = [
     "REVERT_HEAD",
 ];
 
+/// What a sync commits, relative to `~/.mur`.
+const SYNCED: [&str; 5] = [
+    "skills/",
+    "workflows/",
+    "config.yaml",
+    ".gitattributes",
+    mur_open_items::LOG_FILE,
+];
+
 pub(super) async fn sync(
     mur_dir: &Path,
     remote: &str,
@@ -96,25 +105,21 @@ fn pull(mur_dir: &Path, quiet: bool) -> Result<()> {
 }
 
 fn push(mur_dir: &Path, quiet: bool) -> Result<()> {
-    let branch = detect_git_branch(mur_dir);
     if !quiet {
         eprintln!("  📤 Git push...");
     }
-    let _ = run_git_in(
-        mur_dir,
-        &[
-            "add",
-            "skills/",
-            "workflows/",
-            "config.yaml",
-            ".gitattributes",
-            mur_open_items::LOG_FILE,
-        ],
-    );
+    stage(mur_dir).context("nothing was committed: could not add the changes to git")?;
     git_markers::untrack(mur_dir)
         .context("nothing was committed: could not remove sync markers from git")?;
-    // Commit may fail if nothing changed — that's fine
-    if run_git_in(mur_dir, &["commit", "-m", "mur: auto-sync patterns"]).is_ok() {
+    if !run_git_in(mur_dir, &["diff", "--cached", "--name-only"])?.is_empty() {
+        run_git_in(mur_dir, &["commit", "-m", "mur: auto-sync patterns"])
+            .context("nothing was pushed: could not commit")?;
+    }
+    // After the commit, because a new repository has no branch before it.
+    let branch = detect_git_branch(mur_dir);
+    // Not only what was committed just now: an earlier push may have failed,
+    // or the user finished a rebase.
+    if has_unpushed(mur_dir, &branch)? {
         match run_git_in(mur_dir, &["push", "origin", &branch]) {
             Ok(_) => {
                 if !quiet {
@@ -131,6 +136,38 @@ fn push(mur_dir: &Path, quiet: bool) -> Result<()> {
         eprintln!("  ✓ Nothing to push (no changes).");
     }
     Ok(())
+}
+
+/// Stage every change below `SYNCED`. One `git add` of all of it would stage
+/// nothing if a single path is missing, and would fail for a path the user
+/// ignores.
+fn stage(mur_dir: &Path) -> Result<()> {
+    let tracked: (&[&str], &[&str]) = (&["ls-files"], &["add", "-u"]);
+    let new: (&[&str], &[&str]) = (&["ls-files", "--others", "--exclude-standard"], &["add"]);
+    for (list, add) in [tracked, new] {
+        for path in SYNCED {
+            if !run_git_in(mur_dir, &[list, &["--", path]].concat())?.is_empty() {
+                run_git_in(mur_dir, &[add, &["--", path]].concat())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the branch has commits that the remote did not have when git last
+/// spoke to it.
+fn has_unpushed(mur_dir: &Path, branch: &str) -> Result<bool> {
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    let exists = |name: &str| run_git_in(mur_dir, &["rev-parse", "-q", "--verify", name]).is_ok();
+    if !exists(&local) {
+        return Ok(false);
+    }
+    if !exists(&remote) {
+        return Ok(true);
+    }
+    let range = format!("{remote}..{local}");
+    Ok(!run_git_in(mur_dir, &["rev-list", "-n1", &range])?.is_empty())
 }
 
 /// Adding and committing now would record a conflict as resolved, with the

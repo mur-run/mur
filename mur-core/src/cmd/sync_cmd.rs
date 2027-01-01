@@ -26,11 +26,10 @@ pub(crate) async fn cmd_sync(quiet: bool, project_aware: bool, team: Option<&str
     crate::auth::heartbeat();
 
     // ─── Device sync first (cloud or git) ─────────────────────
-    // Failures warn but don't block tool sync
-    if let Err(e) = device_sync(quiet, DeviceSyncDirection::Both, team).await
-        && !quiet
-    {
-        eprintln!("  ⚠ Device sync error: {}", e);
+    // Failures warn but don't block tool sync. Said even when quiet: nothing
+    // syncs until the user acts on it.
+    if let Err(e) = device_sync(quiet, DeviceSyncDirection::Both, team).await {
+        eprintln!("  ⚠ Device sync error: {e:#}");
     }
 
     // Ensure built-in skills are installed BEFORE loading the corpus — on a
