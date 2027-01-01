@@ -214,6 +214,17 @@ pub fn check_guards(
     None
 }
 
+/// The reply without the closed `<think>` block above it, if it has one. The
+/// verdict and the log of a verdict not taken both read its first line.
+fn without_thinking(reply: &str) -> &str {
+    let reply = reply.trim();
+    reply
+        .strip_prefix("<think>")
+        .filter(|rest| !rest.contains("<think>") && rest.matches("</think>").count() == 1)
+        .and_then(|rest| rest.split_once("</think>"))
+        .map_or(reply, |(_, answer)| answer.trim_start())
+}
+
 /// Does the router's reply signal completion? The router is asked for one
 /// word, so the run ends only on a first line that is DONE and nothing else
 /// (markup or quotes that open and close around it, one closing mark and one
@@ -240,12 +251,7 @@ pub fn is_converged(reply: &str) -> bool {
     ];
     const CLOSING: [char; 4] = ['.', '!', '。', '！'];
     const TAKES_IT_BACK: [&str; 3] = ["continue", "not", "incomplete"];
-    let reply = reply.trim();
-    let reply = reply
-        .strip_prefix("<think>")
-        .filter(|rest| !rest.contains("<think>") && rest.matches("</think>").count() == 1)
-        .and_then(|rest| rest.split_once("</think>"))
-        .map_or(reply, |(_, answer)| answer.trim_start());
+    let reply = without_thinking(reply);
     let first = reply.lines().next().unwrap_or_default().trim_end();
     let first = first.strip_suffix('✅').unwrap_or(first).trim_end();
     let first = first.to_ascii_lowercase();
