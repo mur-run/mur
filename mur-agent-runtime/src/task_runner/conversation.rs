@@ -17,8 +17,12 @@ pub(super) fn conversation_file_stem(key: &str) -> Option<&str> {
 /// [`TaskRunner::remember_turn`]) and raw tool scaffolding is dropped before a
 /// turn is remembered — the ledger is its compact form.
 pub(super) fn estimated_tokens(history: &[crate::llm::RichMessage]) -> u64 {
+    (history_chars(history) / CHARS_PER_TOKEN_ESTIMATE) as u64
+}
+
+fn history_chars(history: &[crate::llm::RichMessage]) -> usize {
     use crate::llm::RichMessage as M;
-    let chars: usize = history
+    history
         .iter()
         .map(|m| match m {
             M::Text { content, .. } | M::TurnContext { content } => content.len(),
@@ -29,8 +33,7 @@ pub(super) fn estimated_tokens(history: &[crate::llm::RichMessage]) -> u64 {
                 crate::turn_ledger::render_memory(*turn, memory).len()
             }
         })
-        .sum();
-    (chars / CHARS_PER_TOKEN_ESTIMATE) as u64
+        .sum()
 }
 
 /// Fraction of the model's context window used by the most recent LLM call —
@@ -61,6 +64,17 @@ pub(super) fn opens_turn(m: &crate::llm::RichMessage) -> bool {
 
 pub(super) fn turn_count(history: &[crate::llm::RichMessage]) -> usize {
     history.iter().filter(|m| opens_turn(m)).count()
+}
+
+/// Is a stored history within `1/divisor` of the token budget and of the
+/// message ceiling?
+pub(super) fn within_limits(
+    history: &[crate::llm::RichMessage],
+    budget_tokens: u64,
+    divisor: u64,
+) -> bool {
+    estimated_tokens(history) <= budget_tokens / divisor
+        && history.len() as u64 <= MAX_CONV_MESSAGES as u64 / divisor
 }
 
 /// Remove the oldest turn: index 0 up to (not including) the next message
@@ -96,14 +110,43 @@ pub(super) fn trim_room(budget_tokens: u64, pinned_len: usize) -> u64 {
 /// Send-time trim (§5.4): drop the oldest turns of a *copy* of the stored
 /// history until it fits beside the pinned block. The newest turn is always
 /// kept, the same guard `remember` uses. The block is never a candidate.
+///
+/// The cut is not stored, so it is worked out by adding the turns one at a
+/// time and cutting to [`HISTORY_CUT_DIVISOR`] each time they go over, as the
+/// earlier sends did. One more turn therefore leaves the start where the last
+/// send had it, until the next cut.
 pub(super) fn trim_for_send(
     mut prior: Vec<crate::llm::RichMessage>,
     budget_tokens: u64,
     pinned_len: usize,
 ) -> Vec<crate::llm::RichMessage> {
     let room = trim_room(budget_tokens, pinned_len);
-    while turn_count(&prior) > 1 && estimated_tokens(&prior) > room {
-        drop_oldest_turn(&mut prior);
+    let tokens = |chars: usize| (chars / CHARS_PER_TOKEN_ESTIMATE) as u64;
+    // Where each turn starts. Anything before the first user message is a
+    // piece of its own, as in `drop_oldest_turn`.
+    let starts: Vec<usize> = (0..prior.len())
+        .filter(|&i| i == 0 || opens_turn(&prior[i]))
+        .collect();
+    let sizes: Vec<usize> = starts
+        .iter()
+        .enumerate()
+        .map(|(t, &from)| {
+            let to = starts.get(t + 1).copied().unwrap_or(prior.len());
+            history_chars(&prior[from..to])
+        })
+        .collect();
+    let (mut first, mut chars) = (0, 0);
+    for (newest, size) in sizes.iter().enumerate() {
+        chars += size;
+        if tokens(chars) > room {
+            while first < newest && tokens(chars) > room / HISTORY_CUT_DIVISOR {
+                chars -= sizes[first];
+                first += 1;
+            }
+        }
+    }
+    if first > 0 {
+        prior.drain(..starts[first]);
     }
     prior
 }
@@ -286,19 +329,21 @@ impl ConversationStore {
         }
     }
 
-    /// Store `history` under `key`, trimming the oldest turns to the token
-    /// budget and evicting the oldest conversation if over the cap.
+    /// Store `history` under `key`, trimming the oldest turns once it is over
+    /// the token budget and evicting the oldest conversation if over the cap.
+    /// A trim goes down to [`HISTORY_CUT_DIVISOR`], so the next is turns away.
     ///
     /// A turn is `[user, agent, ledger?]`; trimming drops whole turns so a
     /// ledger never outlives the text it describes and the history keeps
     /// starting on a `user` message (Anthropic requires that). The newest
     /// turn is always kept.
     pub(super) fn remember(&mut self, key: String, mut history: Vec<crate::llm::RichMessage>) {
-        while turn_count(&history) > 1 && estimated_tokens(&history) > self.budget_tokens {
-            drop_oldest_turn(&mut history);
-        }
-        while history.len() > MAX_CONV_MESSAGES && turn_count(&history) > 1 {
-            drop_oldest_turn(&mut history);
+        if !within_limits(&history, self.budget_tokens, 1) {
+            while turn_count(&history) > 1
+                && !within_limits(&history, self.budget_tokens, HISTORY_CUT_DIVISOR)
+            {
+                drop_oldest_turn(&mut history);
+            }
         }
         self.sweep_stale_files();
         self.persist(&key, &history);

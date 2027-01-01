@@ -218,6 +218,13 @@ const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 /// inventory, this turn's tool traffic and the reply, so history gets a quarter.
 const CONV_BUDGET_DIVISOR: u64 = 4;
 
+/// Share of its limit a history is cut down to once it goes over: half.
+///
+/// The prompt cache matches a byte prefix, so a cut writes all that is left
+/// again. Dropping only what no longer fits would cut on nearly every turn;
+/// half leaves room for many turns that share one prefix (#3372).
+const HISTORY_CUT_DIVISOR: u64 = 2;
+
 /// History budget when the model's context window is unknown — an unregistered
 /// model, or a registry entry the catalog never carried a window for. Sized for
 /// the smallest window still in common use (32k) under the same quarter share.

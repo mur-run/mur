@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mur_channel::conversation::{Assessment, CacheState, Role};
 use serde::{Deserialize, Serialize};
 
-use super::conversation::{conversation_file_stem, estimated_tokens, opens_turn, turn_count};
-use super::{DEFAULT_CONV_BUDGET_TOKENS, MAX_CHANNEL_CONVERSATIONS, MAX_CONV_MESSAGES};
+use super::conversation::{
+    conversation_file_stem, estimated_tokens, opens_turn, turn_count, within_limits,
+};
+use super::{DEFAULT_CONV_BUDGET_TOKENS, HISTORY_CUT_DIVISOR, MAX_CHANNEL_CONVERSATIONS};
 use crate::llm::RichMessage;
 
 /// Subdirectory of the runtime's conversation dir holding channel histories;
@@ -262,9 +264,10 @@ impl ChannelConversationStore {
         self.put(channel_id, h);
     }
 
-    /// Same rules as `ConversationStore::remember`: drop whole turns from the
-    /// front until the token budget and message ceiling hold; the newest turn
-    /// is always kept, and a dropped turn takes its hidden entries with it.
+    /// Same rules as `ConversationStore::remember`: once over the token budget
+    /// or the message ceiling, drop whole turns from the front down to
+    /// [`HISTORY_CUT_DIVISOR`] of both; the newest turn is always kept, and a
+    /// dropped turn takes its hidden entries with it.
     ///
     /// Hidden entries count only for the turn that just `ended`: its reply is
     /// about to be logged. Older ones may never be, so they get the same
@@ -278,13 +281,14 @@ impl ChannelConversationStore {
                 .map(|e| e.message.clone())
                 .collect()
         };
+        // 1 until something has to go, then the share to cut down to.
+        let mut divisor = 1;
         loop {
             let msgs = messages(entries, false);
-            let fits =
-                estimated_tokens(&msgs) <= self.budget_tokens && msgs.len() <= MAX_CONV_MESSAGES;
-            if fits || turn_count(&msgs) <= 1 {
+            if within_limits(&msgs, self.budget_tokens, divisor) || turn_count(&msgs) <= 1 {
                 break;
             }
+            divisor = HISTORY_CUT_DIVISOR;
             let end = entries
                 .iter()
                 .skip(1)
