@@ -24,6 +24,9 @@ mod memory;
 pub(crate) const REQUIRED_HEADER: &str = "Permanent instructions (pinned by the user; \
      these OVERRIDE any conflicting default in your persona or style rules)";
 
+/// Smallest room the skill lines get, whatever `skills.max_total_tokens` says.
+const MIN_SKILL_LINE_ROOM: usize = 100;
+
 fn priority_val(p: &Priority) -> u8 {
     match p {
         Priority::Low => 0,
@@ -37,34 +40,26 @@ fn priority_val(p: &Priority) -> u8 {
 pub struct InjectionResult {
     pub system_addendum: String,
     pub injected_names: Vec<String>,
-    pub budget_skipped: bool,
 }
 
-// ponytail: 8 args, one over clippy's threshold. The honest fix is bundling
-// `active_fleet`/`active_project`/`active_team` into one `Scope` struct — they
-// always travel together — but that is mechanical churn across every call site
-// and belongs in its own commit, not this bug fix.
-#[allow(clippy::too_many_arguments)]
+/// What goes into the system prompt from the skills and memories on disk.
+///
+/// The result depends on those, the two configs and where the turn runs, and
+/// on nothing about the conversation: not its length, not what fired in it.
+/// The text sits in front of the history in the cached prompt prefix, so a
+/// line that comes or goes makes the next turn write the whole conversation
+/// to the cache again (#3290, #3316). The most it can add is
+/// `skills.max_total_tokens` bytes and the memory limits, which is small
+/// beside one such write.
 pub fn inject_layer2(
     skills: &[LoadedSkill],
     cfg: &SkillsConfig,
     mem: &MemoryConfig,
-    context_fill_ratio: f64,
     active_fleet: Option<&str>,
     active_project: Option<&str>,
     active_team: Option<&str>,
     session_dir: Option<&std::path::Path>,
 ) -> InjectionResult {
-    // Adaptive cutoff: when remaining context is too small, shed skills and
-    // BestEffort memories — but NEVER Required ones. This used to be an early
-    // `return`, placed before the Required split, so a long-lived runner
-    // (whose `cumulative_input_tokens` never resets) silently lost every
-    // permanent instruction once it crossed the threshold (plan invariant 2).
-    let budget_skipped = cfg
-        .adaptive
-        .as_ref()
-        .is_some_and(|ad| 1.0 - context_fill_ratio < ad.min_remaining_context_ratio);
-
     // Host + scope + not-on-demand. Split below into memories (always-on) and
     // trigger-gated skills.
     let visible: Vec<&LoadedSkill> = skills
@@ -121,11 +116,7 @@ pub fn inject_layer2(
 
     // Only BestEffort competes for the limited room (plan invariant 1).
     let mem_saved = notes.len();
-    let memories = if budget_skipped {
-        memory::Selection::default()
-    } else {
-        memory::select(notes, mem)
-    };
+    let memories = memory::select(notes, mem);
 
     // Filter: must have at least one `SessionStart` trigger that fires here
     // (`workspace_markers` gate it on the session's working directory).
@@ -140,34 +131,25 @@ pub fn inject_layer2(
         })
         .collect();
 
-    // Sort: trust desc, then priority asc, then name for determinism. Never by
-    // what happened in the conversation: this list is part of the cached prompt
-    // prefix, so a skill that moves, or pushes another one past the cut below,
-    // makes the next turn write the whole history to the cache again (#3290).
+    // Sort: trust desc, then priority desc, then name for determinism. Slots
+    // and room are handed out from the front, so `critical` has to come before
+    // `low` (#3317). Never by what happened in the conversation: this list is
+    // part of the cached prompt prefix, so a skill that moves, or pushes
+    // another one past the cut below, makes the next turn write the whole
+    // history to the cache again (#3290).
     candidates.sort_by(|a, b| {
         b.trust
             .cmp(&a.trust)
             .then_with(|| {
-                priority_val(&a.manifest.priority).cmp(&priority_val(&b.manifest.priority))
+                priority_val(&b.manifest.priority).cmp(&priority_val(&a.manifest.priority))
             })
             .then_with(|| a.name.cmp(&b.name))
     });
 
     candidates.truncate(cfg.max_skills_in_prompt);
-    if budget_skipped {
-        candidates.clear();
-    }
 
-    // Adaptive token budget (char-based proxy).
-    let budget = cfg
-        .adaptive
-        .as_ref()
-        .map(|ad| {
-            let remaining = 1.0 - context_fill_ratio;
-            ((cfg.max_total_tokens as f64) * remaining.powf(ad.context_fill_decay)) as usize
-        })
-        .unwrap_or(cfg.max_total_tokens)
-        .max(100);
+    // Room for the skill lines, in bytes of text despite the setting's name.
+    let budget = cfg.max_total_tokens.max(MIN_SKILL_LINE_ROOM);
 
     let mut spent = 0usize;
     let mut names = Vec::new();
@@ -217,10 +199,7 @@ pub fn inject_layer2(
         names.push(s.name.clone());
     }
     if lines.is_empty() && mem_lines.is_empty() && req_lines.is_empty() {
-        return InjectionResult {
-            budget_skipped,
-            ..Default::default()
-        };
+        return InjectionResult::default();
     }
     let mut system_addendum = String::new();
     if !lines.is_empty() {
@@ -252,7 +231,6 @@ pub fn inject_layer2(
     InjectionResult {
         system_addendum,
         injected_names: names,
-        budget_skipped,
     }
 }
 

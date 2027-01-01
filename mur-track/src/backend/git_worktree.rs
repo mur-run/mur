@@ -36,7 +36,7 @@ impl ParallelBackend for GitWorktreeBackend {
             anyhow::bail!("git worktree add failed with {status}");
         }
 
-        // Write the initial base snapshot to a sentinel file so promote() can use it
+        // Record the base commit in a sentinel file; `mur fleet` diffs tracks against it.
         let base_head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&path)
@@ -87,30 +87,6 @@ impl ParallelBackend for GitWorktreeBackend {
             .map(|l| track.join(l))
             .collect();
         Ok(files)
-    }
-
-    fn promote(&self, track: &Path, target: &Path) -> Result<()> {
-        // Read the initial HEAD saved at create_track time
-        let since = std::fs::read_to_string(track.join(PARALLEL_BASE_FILE))
-            .context("read .parallel-base sentinel — was create_track called?")?;
-        let since = since.trim();
-        let files = self.diff_files(track, since)?;
-        for src in files {
-            let rel = src.strip_prefix(track).context("strip prefix")?;
-            let dst = target.join(rel);
-            // `git diff --name-only` lists deletions too — fs::copy on a
-            // deleted file aborts promote halfway (issue #544). Propagate
-            // the deletion instead.
-            if src.exists() {
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(&src, &dst)?;
-            } else if dst.exists() {
-                std::fs::remove_file(&dst)?;
-            }
-        }
-        Ok(())
     }
 
     fn destroy(&self, track: &Path) -> Result<()> {
@@ -173,7 +149,6 @@ mod tests {
         };
         run(&["init", "-q"]);
         std::fs::write(td.path().join("keep.txt"), "keep").unwrap();
-        std::fs::write(td.path().join("gone.txt"), "gone").unwrap();
         run(&["add", "."]);
         run(&[
             "-c",
@@ -186,47 +161,5 @@ mod tests {
             "init",
         ]);
         td
-    }
-
-    #[test]
-    fn promote_propagates_deletions_instead_of_crashing() {
-        let repo = temp_git_repo();
-        let b = GitWorktreeBackend::new(repo.path().to_path_buf());
-        let track = b.create_track("t1").unwrap();
-        // Track deletes one file and modifies another, then commits.
-        std::fs::remove_file(track.join("gone.txt")).unwrap();
-        std::fs::write(track.join("keep.txt"), "changed").unwrap();
-        let run_in = |args: &[&str]| {
-            let st = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&track)
-                .status()
-                .unwrap();
-            assert!(st.success());
-        };
-        run_in(&["add", "-A"]);
-        run_in(&[
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "track work",
-        ]);
-        // Promote into a fresh copy of the original tree.
-        let target = tempfile::tempdir().unwrap();
-        std::fs::write(target.path().join("keep.txt"), "keep").unwrap();
-        std::fs::write(target.path().join("gone.txt"), "gone").unwrap();
-        b.promote(&track, target.path()).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(target.path().join("keep.txt")).unwrap(),
-            "changed"
-        );
-        assert!(
-            !target.path().join("gone.txt").exists(),
-            "deletion must propagate"
-        );
     }
 }

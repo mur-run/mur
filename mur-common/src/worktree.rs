@@ -33,6 +33,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// Directory under a project root where MUR creates its linked worktrees.
+pub const WORKTREES_DIR: &str = ".worktrees";
+
 /// Read a `.git` FILE's `gitdir: <path>` pointer. `None` when `p` is a
 /// directory (an ordinary checkout), missing, or not in that form.
 fn gitdir_pointer(p: &Path) -> Option<PathBuf> {

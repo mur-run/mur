@@ -198,7 +198,7 @@ pub fn cache_env(dir: &Path, is_set: impl Fn(&str) -> bool) -> Vec<(String, Stri
         }
     };
     put("SCCACHE_DIR", dir.join("sccache"));
-    let socket = dir.join("sccache.sock");
+    let socket = dir.join(sccache_server::SOCKET_FILE);
     let server_pinned = is_set("SCCACHE_SERVER_PORT");
     if !server_pinned && socket.as_os_str().len() <= MAX_SOCKET_PATH {
         put("SCCACHE_SERVER_UDS", socket);

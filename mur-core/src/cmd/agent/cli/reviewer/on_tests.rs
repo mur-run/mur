@@ -109,6 +109,7 @@ async fn a_release_opens_no_panel_and_names_its_undo() {
         StreamMsg::Reviewed {
             task_id: TASK.into(),
             req: Box::new(rm_build("h1")),
+            model: "reviewer-m".into(),
             outcome: ReviewOutcome::Released,
         },
         &tx,
@@ -210,11 +211,11 @@ async fn calls_that_are_not_the_reviewers_make_no_model_call() {
 async fn only_failures_in_a_row_trip() {
     let mut app = on_app(ALLOW);
     for failed in [true, true, false, true, true, false, false, false] {
-        note_result(&mut app, failed);
+        note_result(&mut app, "reviewer-m", failed);
         assert!(!trips(&app));
     }
     for _ in 0..3 {
-        note_result(&mut app, true);
+        note_result(&mut app, "reviewer-m", true);
     }
     assert!(trips(&app));
 }
@@ -261,4 +262,35 @@ async fn approving_what_shadow_would_allow_does_not_trip() {
     decide_hitl(&mut app, &tx, true);
     on::settle_shadow(&mut app);
     assert!(!trips(&app));
+}
+
+/// The settings can change while a review runs. What the old model did must
+/// not be held against the new one.
+#[tokio::test]
+async fn a_late_result_is_not_counted_against_another_model() {
+    let use_model = |app: &mut App, m: &str| {
+        app.reviewer.config.as_mut().unwrap().model = Some(m.into());
+    };
+    let mut app = on_app(MISMATCH);
+    let (msg, _) = outcome(&mut app).await;
+    use_model(&mut app, "new");
+    for _ in 0..3 {
+        note_result(&mut app, "reviewer-m", true);
+    }
+    assert!(!trips(&app), "the old model's failures");
+    // Nor may the old one's success clear what the new one has failed.
+    note_result(&mut app, "new", true);
+    note_result(&mut app, "new", true);
+    note_result(&mut app, "reviewer-m", false);
+    note_result(&mut app, "new", true);
+    assert!(trips(&app));
+
+    app.reviewer.on = Default::default();
+    app.reviewer.on.pending = 1;
+    let (tx, _rx) = mpsc::channel(16);
+    app.reviewer.mode = ReviewerMode::Off;
+    handle_stream(&mut app, msg, &tx);
+    assert!(app.hitl.is_some(), "the human is still asked");
+    decide_hitl(&mut app, &tx, false);
+    assert!(!trips(&app), "the denial is evidence against the old model");
 }

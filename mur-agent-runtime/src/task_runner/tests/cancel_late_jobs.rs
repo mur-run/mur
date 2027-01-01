@@ -19,6 +19,7 @@ async fn spawn_job(jobs: &JobTable, dir: &std::path::Path, command: &str) -> u32
                 spool_dir: dir,
                 vault: None,
                 slot: None,
+                sccache: None,
             })
         })
         .await

@@ -1,10 +1,12 @@
 import { browserEn } from "./browser";
 import { hitlEn } from "./hitl";
 import { workEn } from "./work";
+import { reviewerEn } from "./reviewer";
 import { sshEn } from "./ssh";
 
 export const en = {
   ...sshEn,
+  ...reviewerEn,
   ...browserEn,
   ...hitlEn,
   ...workEn,

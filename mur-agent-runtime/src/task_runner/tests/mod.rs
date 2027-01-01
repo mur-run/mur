@@ -260,6 +260,7 @@ mod refusal_memory;
 mod reviewer_release;
 mod reviewer_wire;
 mod session_override;
+mod skill_order;
 mod startup_waiver;
 mod system_prompt;
 mod tool_allowlist;

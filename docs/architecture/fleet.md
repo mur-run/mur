@@ -21,11 +21,17 @@ channels (blackboard), `channel/delegate` (supervisor edge), the DAG executor, s
 ### 2. Execution — how it runs
 
 - `mur fleet run <name> [job]` — one iteration.
-- `mur fleet run <name> --loop [--max-iterations N] [--deadline 2h] [--budget-usd X]` — guarded
-  loop: stops on iteration cap / deadline / budget / stuck-detection, or converges on
-  `done_when: marker:<TEXT>` (a member emits the marker as an own-line sentinel),
+- `mur fleet run <name> --loop [--goal TEXT] [--deadline 2h] [--budget-usd X]` — guarded
+  loop: stops on deadline / budget / stuck-detection (`--max-iterations` is accepted but ignored
+  since 2.79; only a fixed 10,000-iteration safety ceiling remains), ends without a retry when an
+  iteration fails or waits for an approval, or converges on `done_when: marker:<TEXT>` (an own-line
+  sentinel; the router writes a final report after each successful iteration and the loop appends
+  the marker if it is missing),
   `done_when: queue-empty` (stops once an iteration finds nothing queued; a run's own `--goal` is
-  done once, after the queued jobs), or router DONE/CONTINUE.
+  done once, after the queued jobs), or router DONE/CONTINUE. Queued jobs always run before `--goal`;
+  with a marker or router judgment, the run can end before it reaches the goal.
+  Save bounds with `mur fleet limits`; once a fleet has a `limits:` block, the legacy
+  `loop.deadline` / `loop.budget_usd` that `set-loop` writes are ignored.
 - **daemon auto-run** — `fleet_tick` fires any fleet whose `loop.trigger` is due (`interval:<dur>`
   or `cron:<5-field>`). Off unless `MUR_FLEET_AUTORUN=1` (or `fleet.autorun: true` in
   `config.yaml`), and only for a fleet whose `limits:` resolve **and** whose `done_when` is

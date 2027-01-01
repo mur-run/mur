@@ -33,19 +33,6 @@ pub(super) fn estimated_tokens(history: &[crate::llm::RichMessage]) -> u64 {
     (chars / CHARS_PER_TOKEN_ESTIMATE) as u64
 }
 
-/// Fraction of the model's context window used by the most recent LLM call —
-/// the input to the adaptive injection cutoff. Before the first call
-/// `last_call_input_tokens` is 0, so the first turn is never cut.
-pub(super) fn context_fill_ratio(
-    last_call_input_tokens: u64,
-    model_max_context_tokens: u64,
-) -> f64 {
-    if model_max_context_tokens == 0 {
-        return 0.0;
-    }
-    (last_call_input_tokens as f64 / model_max_context_tokens as f64).clamp(0.0, 1.0)
-}
-
 /// Does this message open a turn — a user-authored `Text`/`ImageText`?
 ///
 /// The pinned `<project_instructions>` message is a user `Text` too, so this

@@ -1,35 +1,49 @@
 name: mur-fleet-loop
 version: 0.1.0
 publisher: human:mur
-description: "Guarded fleet loops: iteration caps, deadlines, real budgets, done markers, kill-switch, unattended autorun."
+description: "Guarded fleet loops: deadlines, stuck-detection, real budgets, finish rules, kill-switch, unattended autorun."
 category: context
 visibility: on_demand
 content:
   abstract: |
-    Fleet loops are guarded, not open-ended: an iteration cap, a wall-clock
-    deadline, a real USD budget, and a done-when marker can each stop a
-    run early. A kill-switch halts loops and blocks autorun; unattended
+    Fleet loops are guarded, not open-ended: a wall-clock deadline,
+    stuck-detection, a real USD budget, and a finish rule can each stop a
+    run. A kill-switch halts loops and blocks autorun; unattended
     autorun requires an explicit safety triad before it fires on its own.
   context: |
     ## Guarded loop
 
-    - `mur fleet run <name> --loop --max-iterations 5 --deadline 30m --budget-usd 5.0`
+    - `mur fleet limits <name> --deadline 30m --cost-usd 5` — saved limits
+    - `mur fleet run <name> --loop --goal "Fix the failing tests until the whole suite passes"`
 
     `--deadline` is a RELATIVE duration (`30s`/`5m`/`2h`/`1d`), never a
     calendar date. There is no `--yes` flag for loops. Guards are enforced
-    outside the agents themselves: an iteration cap (default 8), the
-    deadline, stuck-detection, and the budget.
+    outside the agents themselves: the deadline (default 1h),
+    stuck-detection (default 10 minutes without member activity), and the
+    budget. There is no iteration limit to set: `--max-iterations` has been
+    ignored since 2.79, and only a fixed safety ceiling of 10,000 remains.
+
+    Queued jobs run before `--goal`, and the run can end before it reaches
+    the goal: check `mur fleet jobs <name>` first.
+    An iteration that fails, or that waits for an approval, ends the run and
+    is not retried.
 
     ## Convergence
 
-    - `mur fleet set-loop <name> --done-when "marker:ALL_GREEN"`
-
-    The loop converges only when a member emits the marker alone on its
-    own line during that run. `--done-when queue-empty` converges as soon
-    as an iteration finds the job queue drained, with no LLM call. A run's
-    own `--goal` is done once, after the queued jobs, before it ends. If
-    `--done-when` is unset, the router judges DONE vs CONTINUE each
-    iteration, fail-safe defaulting to continue.
+    - Unset (`mur fleet set-loop <name> --done-when ""`): the router judges
+      DONE vs CONTINUE after each iteration, and the loop continues if it
+      cannot answer. Use this for "keep going until the goal is met". A
+      scheduled fleet refuses it unless `--trigger manual` is in the same
+      call, which also removes the schedule. (`deep-research` is the
+      exception: unset there means `marker:RESEARCH_COMPLETE`.)
+    - `--done-when "marker:DONE"`: means "the final report is written", not
+      "the goal is met". The router writes a report after each successful
+      iteration and the loop adds the marker if it is missing, so no agent
+      has to be taught the text and the run usually ends after one
+      successful iteration.
+    - `--done-when queue-empty`: ends as soon as an iteration finds the job
+      queue drained, with no LLM call. A run's own `--goal` is done once,
+      after the queued jobs, before it ends.
 
     ## Budget
 
@@ -42,13 +56,21 @@ content:
     ## Kill-switch
 
     - `mur fleet stop <name>` writes `~/.mur/fleets/<name>/.stopped` — a
-      running loop bails at its next iteration, the daemon skips the
-      fleet, and a manual `run` refuses to start.
-    - `mur fleet start <name>` clears the kill-switch.
+      running loop does not wait for its next iteration: it starts no
+      further step and cancels the member turns in flight. The daemon
+      skips the fleet, and a manual `run` refuses to start. Work already
+      done (file edits, commits, pushes) is not rolled back.
+    - `mur fleet start <name>` clears the kill-switch. It does not
+      continue the stopped run; to halt a loop and continue it later, use
+      `mur fleet pause` and `mur fleet resume`.
 
     ## Unattended autorun
 
-    - `mur fleet set-loop <name> --trigger interval:30m|"cron:0 9 * * 1-5" --done-when "marker:DONE" --budget-usd 3`
+    - `mur fleet limits <name> --cost-usd 3`
+    - `mur fleet set-loop <name> --trigger interval:30m|"cron:0 9 * * 1-5" --done-when "marker:DONE"`
+
+    Set the budget with `mur fleet limits`: `set-loop --budget-usd` is
+    ignored once the fleet has saved limits.
 
     Autorun requires all of these: `MUR_FLEET_AUTORUN=1` (or config
     `fleet.autorun: true`), limits that resolve (the built-in deadline is

@@ -2,10 +2,12 @@ import { browserZhTW } from "./browser";
 import type { Table } from "./types";
 import { hitlZhTW } from "./hitl";
 import { workZhTW } from "./work";
+import { reviewerZhTW } from "./reviewer";
 import { sshZhTW } from "./ssh";
 
 export const zhTW: Table = {
   ...sshZhTW,
+  ...reviewerZhTW,
   ...browserZhTW,
   ...hitlZhTW,
   ...workZhTW,

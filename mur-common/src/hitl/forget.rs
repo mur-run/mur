@@ -1,6 +1,6 @@
-//! The command that makes MUR ask again about a call a person refused. The
-//! runtime puts it in the reason for a question, and a surface that has to
-//! shorten that reason finds it there, so both use this one spelling.
+//! The command that removes a person's remembered no to a call. The runtime
+//! puts it in the reason for a question, and a surface that has to shorten that
+//! reason finds it there, so both use this one spelling.
 
 use super::HASH_SHOWN;
 use crate::agent_name::validate_agent_name;
