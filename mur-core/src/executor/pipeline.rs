@@ -28,8 +28,25 @@ fn approval_prompt(order: u32, description: &str, cmd: &str) -> String {
     format!(
         "  Step {order} needs approval: {}\n  It runs:\n    {}\n  Run it? [y/N] ",
         inline(description),
-        escape(cmd).replace('\n', "\n    ")
+        indented(cmd)
     )
+}
+
+/// The line that opens a run. It comes before every approval prompt, so a name
+/// left raw could restyle or hide the prompts below it.
+fn running_line(name: &str) -> String {
+    format!("▶ Running workflow: {}", inline(name))
+}
+
+/// What a step without a command shows. Later lines are indented, so its text
+/// cannot pass for the approval prompt of the step after it.
+fn prompt_step_line(order: u32, description: &str) -> String {
+    format!("  Step {order}: {}", indented(description))
+}
+
+/// `s` escaped, with its later lines indented under the first.
+fn indented(s: &str) -> String {
+    escape(s).replace('\n', "\n    ")
 }
 
 /// Executes pipeline expressions against the workflow store.
@@ -153,7 +170,7 @@ impl PipelineExecutor {
         // Extract input text for {{input}} substitution
         let input_text = input.as_ref().and_then(|p| p.output_text.as_deref());
 
-        eprintln!("▶ Running workflow: {}", workflow.name);
+        eprintln!("{}", running_line(&workflow.name));
 
         // If no steps, output the description (with {{input}} substituted)
         if workflow.steps.is_empty() {
@@ -307,7 +324,7 @@ impl PipelineExecutor {
                 }
             } else {
                 // Prompt-only step (no command): description is the output
-                eprintln!("  Step {}: {}", step.order, description);
+                eprintln!("{}", prompt_step_line(step.order, &description));
                 last_output = description;
             }
         }
