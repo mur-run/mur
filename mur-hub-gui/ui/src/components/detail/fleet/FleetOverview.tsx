@@ -47,8 +47,8 @@ export function FleetOverview({ detail, jobs, agentMap, onGoTo }: FleetOverviewP
           </button>
         </div>
       )}
-      {/* Only the remedy says which citations are unresolved. */}
-      {detail.last_stop?.stop_reason === "unsourced" && detail.last_stop.remedy && (
+      {/* No limit to raise: only the remedy says what is wrong with the report. */}
+      {detail.last_stop?.remedy && ["unsourced", "report-cut-off"].includes(detail.last_stop.stop_reason) && (
         <div className="fleet-overview__stopped">{detail.last_stop.remedy}</div>
       )}
       <div className="detail-two">

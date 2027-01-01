@@ -472,6 +472,8 @@ pub async fn build_provider_runner(
             }
         }
     }
+    // In no particular order, and a different one in each process: the runner
+    // sorts them by name when it takes them (`TaskRunner::set_tools`).
     let tools: Vec<Arc<dyn crate::tools::ToolExecutor>> = tool_map.into_values().collect();
     // Hot reload re-lists an edited MCP server at turn start; nothing to
     // refresh on an agent with none.
@@ -609,7 +611,9 @@ pub async fn build_provider_runner(
             limits,
             profile.inner.effort,
             Some(agent_home.join("conversations")),
-            entry.context_window,
+            Some(crate::task_runner::history_budget::history_budget(
+                &entry, &mur_home,
+            )),
             profile.inner.name.clone(),
             Some(decision_store.clone()),
             Some(secrets.clone()),

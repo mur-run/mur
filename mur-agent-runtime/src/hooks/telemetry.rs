@@ -25,11 +25,16 @@ impl TelemetryHook {
         Self
     }
 
+    /// `mur.task.id` is the turn the hook fired for: the id that turn's model
+    /// calls are written under, so the two can be joined. A hook that fires
+    /// outside any turn (startup, shutdown) has no turn to name and carries
+    /// the process id there, as every span did before. The process a turn
+    /// ran in is the one whose `Startup` line comes last before it.
     async fn emit(&self, ctx: &HookCtx, phase: Phase, attrs: serde_json::Value) {
         let merged = json!({
             MUR_AGENT_NAME: ctx.agent_name,
             MUR_AGENT_UUID: ctx.agent_uuid,
-            MUR_TASK_ID: ctx.run_id,
+            MUR_TASK_ID: ctx.task_id.as_deref().unwrap_or(&ctx.run_id),
             MUR_HOOK_NAME: "TelemetryHook",
             MUR_HOOK_PHASE: format!("{phase:?}"),
             "attrs": attrs,

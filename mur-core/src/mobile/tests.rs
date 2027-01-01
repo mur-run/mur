@@ -375,52 +375,17 @@ fn respond_hitl_from_params_dispatches_a_well_formed_request() {
 }
 
 #[test]
-fn pair_window_is_single_use_and_rejects_wrong_token() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let home = tmp.path();
-    // No window → nothing can be consumed.
-    assert!(!try_consume_pair_window(home, "anything"), "no window yet");
-
-    let (_wid, token) = mint_pair_window(home, "mur").unwrap();
-    // The window file holds the plaintext token (0600) — the daemon recomputes
-    // the HMAC proof against it; the token is never TRANSMITTED on the wire.
-    let raw = std::fs::read_to_string(pair_window_path(home)).unwrap();
-    assert!(
-        raw.contains(&token),
-        "window file stores the token for HMAC recompute"
-    );
-
-    // Wrong token never consumes the window.
-    assert!(
-        !try_consume_pair_window(home, "wrong"),
-        "wrong token rejected"
-    );
-    assert!(
-        pair_window_path(home).exists(),
-        "rejected attempt leaves the window"
-    );
-
-    // Correct token consumes exactly once (single-use burn).
-    assert!(
-        try_consume_pair_window(home, &token),
-        "correct token consumes"
-    );
-    assert!(!pair_window_path(home).exists(), "window burned after use");
-    assert!(!try_consume_pair_window(home, &token), "cannot be reused");
-}
-
-#[test]
 fn pair_window_expires() {
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path();
-    let (_wid, token) = mint_pair_window(home, "mur").unwrap();
+    let (wid, _token) = mint_pair_window(home, "mur").unwrap();
     // Force expiry by rewriting the file with a past `expires_at`.
     let mut wf: PairWindowFile =
         serde_json::from_str(&std::fs::read_to_string(pair_window_path(home)).unwrap()).unwrap();
     wf.expires_at = 1; // 1970
     std::fs::write(pair_window_path(home), serde_json::to_string(&wf).unwrap()).unwrap();
     assert!(
-        !try_consume_pair_window(home, &token),
+        lookup_pair_window(home, &wid).is_none(),
         "expired window rejected"
     );
     assert!(!pair_window_path(home).exists(), "expired window swept");
@@ -466,41 +431,6 @@ fn list_and_remove_paired_devices_by_fingerprint() {
 }
 
 #[test]
-fn paired_envelope_ok_requires_a_paired_device_and_intact_signature() {
-    use mur_common::identity::AgentIdentity;
-    let tmp = tempfile::TempDir::new().unwrap();
-    let home = tmp.path();
-    let id = AgentIdentity::generate();
-    let env = mur_common::bridge::envelope::sign_payload(b"{}".to_vec(), &id, 1);
-    let pk = env.bridge_pubkey_multibase.clone();
-
-    // Valid signature but the device has never paired → rejected. This is the
-    // crux of the relay fix: self-consistent signing is not enough.
-    assert!(!paired_envelope_ok(home, &env), "unpaired device rejected");
-
-    // After the token handshake records the device → accepted.
-    add_paired_device(home, &pk).unwrap();
-    assert!(is_device_paired(home, &pk));
-    assert!(paired_envelope_ok(home, &env), "paired + signed accepted");
-
-    // Tampered payload (signature no longer matches) → rejected even when paired.
-    let mut tampered = env.clone();
-    tampered.payload = br#"{"x":1}"#.to_vec();
-    assert!(
-        !paired_envelope_ok(home, &tampered),
-        "paired but broken signature rejected"
-    );
-
-    // A different device's key is not paired → rejected.
-    let other = AgentIdentity::generate();
-    let other_env = mur_common::bridge::envelope::sign_payload(b"{}".to_vec(), &other, 1);
-    assert!(
-        !paired_envelope_ok(home, &other_env),
-        "a different (unpaired) device is rejected"
-    );
-}
-
-#[test]
 fn resume_proof_ok_binds_to_the_issued_nonce_and_paired_key() {
     use mur_common::identity::{AgentIdentity, encode_pubkey};
     let tmp = tempfile::TempDir::new().unwrap();
@@ -511,6 +441,11 @@ fn resume_proof_ok_binds_to_the_issued_nonce_and_paired_key() {
 
     let nonce = new_challenge_nonce();
     let proof = mur_common::bridge::envelope::sign_payload(nonce.as_bytes().to_vec(), &id, 1);
+
+    assert!(
+        mur_common::mobile::is_resume_nonce(&nonce),
+        "a phone signs it"
+    );
 
     // Correct device + signature over the exact issued nonce → accepted.
     assert!(

@@ -215,8 +215,22 @@ impl TaskRunner {
     }
 
     pub fn with_tools(self, tools: Vec<Arc<dyn crate::tools::ToolExecutor>>) -> Self {
-        *self.tools.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
+        self.set_tools(tools);
         self
+    }
+
+    /// Replace the tool set. Every write goes through here, because this is
+    /// where the tools get their order: by name.
+    ///
+    /// The tool definitions open the cached prompt prefix (tools, then system,
+    /// then messages) and the cache matches bytes, so the same tools must be
+    /// sent in the same order by every process and after every reload. Boot
+    /// collects them out of a `HashMap`, whose order differs in each process,
+    /// and a reload appends the re-listed server's tools to the ones it kept.
+    /// Sorting here covers both, and any caller added later.
+    pub(super) fn set_tools(&self, mut tools: Vec<Arc<dyn crate::tools::ToolExecutor>>) {
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        *self.tools.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
     }
 
     /// Re-list hot-reloaded MCP servers at turn start (spec §5).
@@ -225,8 +239,9 @@ impl TaskRunner {
         self
     }
 
-    /// The tool set now. A turn takes it once and keeps it, so a refresh
-    /// for a later turn never changes the tools of one in flight.
+    /// The tool set now, in name order ([`Self::set_tools`]). A turn takes it
+    /// once and keeps it, so a refresh for a later turn never changes the
+    /// tools of one in flight.
     pub(crate) fn tools(&self) -> Arc<Vec<Arc<dyn crate::tools::ToolExecutor>>> {
         self.tools.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -372,18 +387,19 @@ impl TaskRunner {
     }
 
     /// Persist multi-turn memory under `dir` so conversations survive a restart
-    /// (issue #1199), and size stored history against `context_window` rather
-    /// than a turn count (issue #1200). `None` window keeps the default budget.
+    /// (issue #1199), and size stored history by `budget_tokens`
+    /// ([`history_budget`](super::history_budget)) rather than a turn count
+    /// (issue #1200). `None` keeps the default budget.
     pub fn with_conversation_memory(
         self,
         dir: std::path::PathBuf,
-        context_window: Option<u64>,
+        budget_tokens: Option<u64>,
     ) -> Self {
         {
             let mut store = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
             store.dir = Some(dir);
-            if let Some(w) = context_window.filter(|w| *w > 0) {
-                store.budget_tokens = (w / CONV_BUDGET_DIVISOR).max(1);
+            if let Some(b) = budget_tokens {
+                store.budget_tokens = b.max(1);
             }
             if let Some(c) = &self.channel_conversations {
                 c.store

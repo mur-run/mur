@@ -40,6 +40,12 @@ pub enum SecretError {
     FileMode(String),
     #[error("decrypt {0}")]
     AgeDecrypt(String),
+    #[error("read age identity {path}: {source}")]
+    AgeIdentityRead {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("cmd {cmd} exited with {status}")]
     Cmd { cmd: String, status: i32 },
     /// The command produced no usable exit code or output: it never started,
@@ -47,20 +53,38 @@ pub enum SecretError {
     /// quote the command line or its output, because it is logged.
     #[error("cmd {cmd} failed: {reason}")]
     CmdFailed { cmd: String, reason: String },
+    /// Must never quote the input: it may be a key pasted in place of a ref,
+    /// and this text reaches terminals, logs and conversations.
     #[error("invalid SecretRef syntax: {0}")]
     Parse(String),
 }
 
 impl SecretError {
-    /// The failure reason, safe to log. `Display` for a `cmd:` failure (and
-    /// for a `cmd:` spec that does not parse) carries the full command line,
-    /// which is where an inline credential lives; those lose the text here.
+    /// The failure reason, safe to log or to put in a conversation. It never
+    /// quotes the reference, which `Display` does: a `cmd:` line can hold a
+    /// token, and a key can be pasted after any prefix (`env:sk-...`). The
+    /// caller says which entry the reference belongs to.
     pub fn log_reason(&self) -> String {
         match self {
             SecretError::Cmd { status, .. } => format!("cmd failed with status {status}"),
             SecretError::CmdFailed { reason, .. } => format!("cmd failed: {reason}"),
             SecretError::Parse(_) => "invalid SecretRef syntax".into(),
-            other => other.to_string(),
+            SecretError::EnvNotSet(_) => {
+                "the environment variable named after `env:` is not set, or is not valid Unicode".into()
+            }
+            SecretError::KeychainNotFound { .. } => "keychain item not found".into(),
+            SecretError::FileRead { source, .. } => {
+                format!("the file named after `file:` could not be read: {source}")
+            }
+            SecretError::FileMode(_) => {
+                "the file named after `file:` is open to its group or to other users; its mode must be 0600"
+                    .into()
+            }
+            SecretError::AgeIdentityRead { source, .. } => {
+                format!("the age identity file could not be read: {source}")
+            }
+            // These carry the backend's own words, not the reference.
+            SecretError::KeychainBackend(_) | SecretError::AgeDecrypt(_) => self.to_string(),
         }
     }
 }
@@ -116,34 +140,8 @@ fn preseal_lookup(r: &SecretRef) -> Option<SecretString> {
     c.iter().find(|(k, _)| k == r).map(|(_, v)| v.clone())
 }
 
-/// A form of this reference that is safe to put in front of a user, a log, or
-/// a model.
-///
-/// [`Display`](std::fmt::Display) prints the reference verbatim, which is right
-/// where the reader is the operator looking at their own config. It is wrong
-/// for `Cmd`: the whole command line is printed, and a command line is exactly
-/// where an inline credential lives (`cmd:vault read --token=…`).
-///
-/// Redaction by pattern does not cover this — `redact_secrets` matches known
-/// key shapes (`sk-`, `AKIA`, `ghp_`, JWT, PEM) and an arbitrary `--token=`
-/// argument is none of them. So the arguments are dropped structurally rather
-/// than filtered: the program name is what identifies the credential, and the
-/// arguments are only where the danger is.
-impl SecretRef {
-    pub fn label(&self) -> String {
-        match self {
-            SecretRef::Cmd(c) => {
-                let program = c.split_whitespace().next().unwrap_or("");
-                if c.split_whitespace().nth(1).is_some() {
-                    format!("cmd:{program} (arguments hidden)")
-                } else {
-                    format!("cmd:{program}")
-                }
-            }
-            other => other.to_string(),
-        }
-    }
-}
+mod label;
+pub use label::env_name_label;
 
 impl std::fmt::Display for SecretRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -158,17 +156,21 @@ impl std::fmt::Display for SecretRef {
     }
 }
 
+/// The forms a reference can take, for errors that must not quote the input.
+const EXPECTED_FORMS: &str =
+    "expected `env:NAME`, `keychain:service/account`, `file:PATH` or `cmd:...`";
+
 impl std::str::FromStr for SecretRef {
     type Err = SecretError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (scheme, rest) = s
             .split_once(':')
-            .ok_or_else(|| SecretError::Parse(format!("missing scheme: {s}")))?;
+            .ok_or_else(|| SecretError::Parse(format!("missing scheme ({EXPECTED_FORMS})")))?;
         match scheme {
             "env" => Ok(SecretRef::Env(rest.to_string())),
             "keychain" => {
                 let (service, account) = rest.split_once('/').ok_or_else(|| {
-                    SecretError::Parse(format!("keychain ref needs service/account: {s}"))
+                    SecretError::Parse("keychain ref needs `keychain:service/account`".into())
                 })?;
                 Ok(SecretRef::Keychain {
                     service: service.to_string(),
@@ -177,7 +179,10 @@ impl std::str::FromStr for SecretRef {
             }
             "file" => Ok(SecretRef::File(PathBuf::from(rest))),
             "cmd" => Ok(SecretRef::Cmd(rest.to_string())),
-            other => Err(SecretError::Parse(format!("unknown scheme: {other}"))),
+            // The "scheme" may be the first half of a pasted key.
+            _ => Err(SecretError::Parse(format!(
+                "unknown scheme ({EXPECTED_FORMS})"
+            ))),
         }
     }
 }
@@ -191,8 +196,8 @@ impl Serialize for SecretRef {
 impl<'de> Deserialize<'de> for SecretRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        // Not the error itself: it quotes `s`, which may be a key pasted in
-        // place of a ref, and this text reaches logs and conversations.
+        // `log_reason`, so that this text never depends on what `Display` says:
+        // `s` may be a key pasted in place of a ref.
         s.parse().map_err(|e: SecretError| {
             serde::de::Error::custom(format!(
                 "{} (expected `env:`, `keychain:`, `file:` or `cmd:`)",
@@ -476,8 +481,8 @@ pub async fn keychain_delete(service: &str, account: &str) -> Result<(), SecretE
 }
 
 async fn resolve_cmd(spec: &str) -> Result<SecretString, SecretError> {
-    let mut parts = shell_words::split(spec)
-        .map_err(|e| SecretError::Parse(format!("split cmd {spec:?}: {e}")))?;
+    let mut parts =
+        shell_words::split(spec).map_err(|e| SecretError::Parse(format!("split cmd: {e}")))?;
     if parts.is_empty() {
         return Err(SecretError::Parse("empty cmd".into()));
     }
@@ -563,9 +568,12 @@ async fn decrypt_age(bytes: &[u8]) -> Result<String, SecretError> {
             .join("age/identity.txt"),
     };
 
-    let id_str = tokio::fs::read_to_string(&id_path).await.map_err(|e| {
-        SecretError::AgeDecrypt(format!("read identity {}: {}", id_path.display(), e))
-    })?;
+    let id_str = tokio::fs::read_to_string(&id_path)
+        .await
+        .map_err(|source| SecretError::AgeIdentityRead {
+            path: id_path.display().to_string(),
+            source,
+        })?;
     let identity: age::x25519::Identity = id_str
         .trim()
         .parse()
@@ -725,6 +733,34 @@ mod log_reason_tests {
         let reason = err.log_reason();
         assert!(reason.contains("signal: 9"), "{reason}");
         assert!(!reason.contains("hunter2"), "{reason}");
+    }
+
+    #[test]
+    fn a_reference_is_never_quoted_but_the_problem_is_named() {
+        let io = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let cases = [
+            (SecretError::EnvNotSet("hunter2".into()), "is not set"),
+            (
+                SecretError::FileRead {
+                    path: "hunter2".into(),
+                    source: io(),
+                },
+                "`file:` could not be read",
+            ),
+            (SecretError::FileMode("hunter2".into()), "to its group"),
+            (
+                SecretError::AgeIdentityRead {
+                    path: "/home/hunter2/identity.txt".into(),
+                    source: io(),
+                },
+                "age identity file could not be read",
+            ),
+        ];
+        for (e, says) in cases {
+            let reason = e.log_reason();
+            assert!(reason.contains(says), "{reason}");
+            assert!(!reason.contains("hunter2"), "{reason}");
+        }
     }
 
     #[test]

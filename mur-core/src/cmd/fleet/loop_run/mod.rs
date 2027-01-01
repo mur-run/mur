@@ -127,6 +127,9 @@ pub enum LoopStop {
     /// and can be wrong, so the loop keeps the report and says what is
     /// unresolved instead of paying for the same answer until a guard fires.
     Unsourced,
+    /// The report was cut short `synth::MAX_CUT_REPORTS` times in a row. The
+    /// next one would most likely be too, so the loop keeps what it has.
+    ReportCutOff,
 }
 
 /// One grammar for `--deadline`, `loop.deadline` and `limits.deadline`.
@@ -211,19 +214,61 @@ pub fn check_guards(
     None
 }
 
-/// Does the router's reply signal completion? True iff a standalone `done`
-/// token appears AND no `continue`/negation token does. This fails SAFE: an
-/// ambiguous, negated ("not done"), or empty reply returns false ("keep
-/// going"), and the cap/deadline/stuck guards still bound the loop. Stopping
-/// early on a false positive is worse than one extra iteration.
+/// Does the router's reply signal completion? The router is asked for one
+/// word, so the run ends only on a first line that is DONE and nothing else
+/// (markup or quotes that open and close around it, one closing mark and one
+/// check mark aside), and only when none of CONTINUE, NOT and INCOMPLETE
+/// appears in the reply. Lines below the verdict may explain it. A closed
+/// `<think>` block above it is the model thinking aloud, not the reply; with a
+/// second tag in the reply nothing says where the thinking ends. This fails
+/// SAFE: any other reply returns false ("keep going"), even a yes with
+/// its reason on the same line ("DONE: all tests passed"), which cannot be
+/// told apart from "DONE: step 1". The cap/deadline/stuck guards still bound
+/// the loop. Stopping early on a false positive is worse than one extra
+/// iteration.
 pub fn is_converged(reply: &str) -> bool {
-    let tokens: Vec<String> = reply
+    const AROUND: [(char, char); 9] = [
+        ('*', '*'),
+        ('_', '_'),
+        ('`', '`'),
+        ('"', '"'),
+        ('\'', '\''),
+        ('“', '”'),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    const CLOSING: [char; 4] = ['.', '!', '。', '！'];
+    const TAKES_IT_BACK: [&str; 3] = ["continue", "not", "incomplete"];
+    let reply = reply.trim();
+    let reply = reply
+        .strip_prefix("<think>")
+        .filter(|rest| !rest.contains("<think>") && rest.matches("</think>").count() == 1)
+        .and_then(|rest| rest.split_once("</think>"))
+        .map_or(reply, |(_, answer)| answer.trim_start());
+    let first = reply.lines().next().unwrap_or_default().trim_end();
+    let first = first.strip_suffix('✅').unwrap_or(first).trim_end();
+    let first = first.to_ascii_lowercase();
+    let Some((open, close)) = first.split_once("done") else {
+        return false;
+    };
+    // One closing mark may stand before or after the closing markup, not in it.
+    let close = close
+        .strip_prefix(CLOSING)
+        .or_else(|| close.strip_suffix(CLOSING))
+        .unwrap_or(close);
+    // A lone mark may be a footnote ("DONE*"), so both sides have to match.
+    let closes = |c| {
+        AROUND
+            .iter()
+            .find(|(o, _)| *o == c)
+            .map(|(_, close)| *close)
+    };
+    let alone = open.chars().rev().map(closes).eq(close.chars().map(Some));
+    let taken_back = reply
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase())
-        .collect();
-    let has = |t: &str| tokens.iter().any(|w| w == t);
-    has("done") && !has("continue") && !has("not") && !has("incomplete")
+        .any(|w| TAKES_IT_BACK.iter().any(|t| w.eq_ignore_ascii_case(t)));
+    alone && !taken_back
 }
 
 /// Did a member write anything newer than `after_seq` that counts as work?
@@ -352,6 +397,18 @@ pub(super) fn fleet_price_per_1k(mur_home: &Path) -> (f64, GuardRate) {
     (DEFAULT_PRICE_PER_1K, GuardRate::Default)
 }
 
+/// Is nothing queued for this fleet?
+///
+/// First, ahead of `next_queued` (whose reconcile could relabel the job from
+/// channel state) and whether or not anything is queued: finish any job a
+/// cancel touched whose outcome never reached its job file, from the recorded
+/// outcome, never from the request alone (PR #2823 review). An outcome that
+/// cannot be saved ends the run here: no claim past it.
+fn queue_is_empty(mur_home: &Path, fleet_name: &str) -> Result<bool> {
+    cancel_recovery::recover(mur_home, fleet_name)?;
+    Ok(super::jobs::next_queued(mur_home, fleet_name)?.is_none())
+}
+
 /// Resolve this iteration's goal: oldest queued job (marking it Running) beats
 /// the standing fleet goal. Returns `(goal_text, Some(job))` when a queued job
 /// is claimed, or `(standing_goal, None)` when the queue is empty.
@@ -360,13 +417,7 @@ fn iteration_goal(
     fleet_name: &str,
     standing_goal: &str,
 ) -> Result<(String, Option<Job>)> {
-    // First, ahead of `next_queued` (whose reconcile could relabel the job
-    // from channel state) and whether or not anything is queued: finish any
-    // job a cancel touched whose outcome never reached its job file, from
-    // the recorded outcome, never from the request alone (PR #2823 review).
-    // An outcome that cannot be saved ends the run here: no claim past it.
-    cancel_recovery::recover(mur_home, fleet_name)?;
-    if super::jobs::next_queued(mur_home, fleet_name)?.is_none() {
+    if queue_is_empty(mur_home, fleet_name)? {
         return Ok((standing_goal.to_string(), None));
     }
     // Before the claim: drop only requests whose job can no longer run.
@@ -497,6 +548,7 @@ fn outcome_label(stop: LoopStop) -> &'static str {
         LoopStop::AwaitingApproval => "awaiting-approval",
         LoopStop::IterationFailed => "iteration-failed",
         LoopStop::Unsourced => "unsourced",
+        LoopStop::ReportCutOff => "report-cut-off",
     }
 }
 
@@ -532,8 +584,9 @@ pub fn calibration_stop_reason(stop: LoopStop) -> Option<&'static str> {
         // stayed within its bounds. Scoring it as a triage miss would blame
         // the sizing call for a member that could not start.
         | LoopStop::IterationFailed
-        // Nor this: the report was written, its sources were not.
+        // Nor these: the report was written, its sources or its end were not.
         | LoopStop::Unsourced
+        | LoopStop::ReportCutOff
         // See the doc comment: spend-vs-cap already detects this.
         | LoopStop::Budget => None,
     }
@@ -551,6 +604,7 @@ pub fn stop_remedy(stop: LoopStop, fleet: &str) -> Option<String> {
             "every delegated step failed — read the per-step reason: mur fleet status {fleet} (each step now carries the runtime's own error, not `no output`)"
         ),
         LoopStop::Unsourced => guarded_steps::unsourced_remedy(fleet, "numbers"),
+        LoopStop::ReportCutOff => guarded_steps::cut_off_remedy(fleet),
         LoopStop::MaxIterations => format!(
             "the {LOOP_ITERATION_CEILING}-iteration safety ceiling — a runaway, not a setting; report it with the run id (mur fleet status {fleet})"
         ),
@@ -595,7 +649,8 @@ pub fn loop_terminal_state(stop: LoopStop) -> crate::run_status::State {
         | LoopStop::Stuck
         | LoopStop::Budget
         | LoopStop::IterationFailed
-        | LoopStop::Unsourced => State::Failed,
+        | LoopStop::Unsourced
+        | LoopStop::ReportCutOff => State::Failed,
     }
 }
 
@@ -612,7 +667,8 @@ fn terminal_state_for(stop: LoopStop) -> &'static str {
         | LoopStop::Stuck
         | LoopStop::Budget
         | LoopStop::IterationFailed
-        | LoopStop::Unsourced => "failed",
+        | LoopStop::Unsourced
+        | LoopStop::ReportCutOff => "failed",
     }
 }
 
@@ -687,9 +743,14 @@ mod planning_halt_tests;
 #[cfg(test)]
 mod report_sources_tests;
 #[cfg(test)]
+mod router_reply_tests;
+#[cfg(test)]
 mod settle_tests;
 #[cfg(test)]
 mod stop_tests;
+// Fake member on a unix socket; the whole module is unix-only.
+#[cfg(all(test, unix))]
+mod queue_goal_tests;
 // Fake member on a unix socket; the whole module is unix-only.
 #[cfg(all(test, unix))]
 mod step_refs_loop_tests;

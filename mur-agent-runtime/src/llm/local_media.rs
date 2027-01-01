@@ -203,7 +203,7 @@ impl LocalMediaModel {
             .await
             .unwrap_or_else(|_| {
                 Err(LocalMediaError::Key {
-                    model: self.model.clone(),
+                    model: self.id.clone(),
                     why: format!("no answer within {} seconds", KEY_TIMEOUT.as_secs()),
                 })
             })?;
@@ -313,11 +313,11 @@ impl LocalMediaModel {
         key.map(Some).map_err(|e| self.key_unreadable(&e))
     }
 
-    /// The text ends up in the conversation, so not `e` itself: that has the
-    /// whole command of a `cmd:` secret, where a token can be.
+    /// The text ends up in the conversation, so not `e` itself: that quotes
+    /// the reference, where a token can be.
     fn key_unreadable(&self, e: &mur_common::secret::SecretError) -> LocalMediaError {
         LocalMediaError::Key {
-            model: self.model.clone(),
+            model: self.id.clone(),
             why: e.log_reason(),
         }
     }

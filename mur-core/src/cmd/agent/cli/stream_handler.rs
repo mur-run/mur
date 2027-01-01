@@ -66,17 +66,19 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                 app.mark_card_awaiting(&sid);
             }
             let AutoLane { auto, read_auto } = auto_lane(app, &req);
-            if !app.focused && !auto {
-                notify_unfocused(
-                    &app.agent,
-                    &format!("Tool approval needed: {}", req.tool_name),
-                );
+            if !auto {
+                let message = format!("Approval needed: {}", call_label(&req));
+                notify_about(app, app.channel.as_ref(), &message);
             }
             if read_auto && let Some(ref sid) = req.step_id {
                 app.mark_card_auto_approved(sid);
             }
             // Reviewer shadow (spec §9): only a gate a human is about to see,
             // so after every auto lane. It records evidence and decides nothing.
+            if !auto {
+                let (home, agent) = (app.home.clone(), app.agent.clone());
+                app.reviewer.refresh(&home, &agent);
+            }
             if !auto && reviewer::on::start(app, &task_id, &req, tx) {
                 app.reviewer.on.pending += 1;
                 return;
@@ -97,11 +99,12 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
         StreamMsg::Reviewed {
             task_id,
             req,
+            model,
             outcome,
         } => {
             use reviewer::on::ReviewOutcome;
             app.reviewer.on.pending = app.reviewer.on.pending.saturating_sub(1);
-            reviewer::on::note_result(app, outcome == ReviewOutcome::Failed);
+            reviewer::on::note_result(app, &model, outcome == ReviewOutcome::Failed);
             match outcome {
                 // Accepted, not in force: the runtime rechecks and checkpoints
                 // it once the rest of the batch is answered, then says so
@@ -113,7 +116,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                 }
                 ReviewOutcome::Human { why, mismatch } => {
                     if mismatch {
-                        app.reviewer.on.note_mismatch(&req.hitl_id);
+                        app.reviewer.on.note_mismatch(&req.hitl_id, &model);
                     }
                     if let Some(why) = why {
                         app.push_system(format!("reviewer asks you: {}", scrub::scrub_str(&why)));
@@ -131,9 +134,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
             app.agent
         )),
         StreamMsg::Done { task, .. } => {
-            if !app.focused {
-                notify_unfocused(&app.agent, "Turn finished");
-            }
+            notify_about(app, app.channel.as_ref(), "Turn finished");
             if let Some(u) = task.get("usage") {
                 app.apply_usage(u);
             }
@@ -188,9 +189,7 @@ fn dispatch_stream(app: &mut App, msg: StreamMsg, tx: &mpsc::Sender<StreamMsg>) 
                 retry_send(app, params, tx);
                 return;
             }
-            if !app.focused {
-                notify_unfocused(&app.agent, "Turn failed");
-            }
+            notify_about(app, app.channel.as_ref(), "Turn failed");
             let failed_to_start = !app.turn_produced_output;
             app.fail_turn(&error);
             if failed_to_start {

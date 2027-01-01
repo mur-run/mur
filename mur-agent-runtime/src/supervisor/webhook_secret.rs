@@ -6,8 +6,8 @@
 //! left the secret read in `serve.rs`, after the seal. This reads it here and
 //! hands the value to `serve.rs`, which only builds the webhook state from it.
 //!
-//! The error messages are the ones `serve.rs` used, so a misconfigured or
-//! missing secret reads exactly as before; it just fails earlier.
+//! A malformed ref is reported without quoting it: it may be the secret itself,
+//! pasted in place of a ref.
 
 use crate::profile::Profile;
 use mur_common::secret::{SecretError, SecretRef};
@@ -30,14 +30,14 @@ pub(super) fn parse_ref(secret_ref: &str) -> anyhow::Result<SecretRef> {
         );
     }
     if SCHEMES.iter().any(|s| secret_ref.starts_with(s)) {
-        return secret_ref.parse().map_err(|e: SecretError| {
-            anyhow::anyhow!("transport.webhook.hmac_secret_ref `{secret_ref}`: {e}")
-        });
+        return secret_ref
+            .parse()
+            .map_err(|e: SecretError| anyhow::anyhow!("transport.webhook.hmac_secret_ref: {e}"));
     }
     let (service, account) = secret_ref.split_once(':').ok_or_else(|| {
         anyhow::anyhow!(
             "transport.webhook.hmac_secret_ref must be `service:account`, `env:VAR`, \
-             `file:/path` or `keychain:service/account`, got `{secret_ref}`",
+             `file:/path` or `keychain:service/account`",
         )
     })?;
     Ok(SecretRef::Keychain {
@@ -139,6 +139,9 @@ fn report(e: SecretError, shown: &str) -> anyhow::Error {
         }
         SecretError::FileMode(_) => "the file's mode is not 0600".to_string(),
         SecretError::AgeDecrypt(_) => "the file could not be decrypted".to_string(),
+        SecretError::AgeIdentityRead { source, .. } => {
+            format!("cannot read the age identity file ({})", source.kind())
+        }
         _ => return anyhow::Error::new(e).context(format!("read webhook HMAC secret {shown}")),
     };
     anyhow::anyhow!("read webhook HMAC secret {shown}: {kind}")

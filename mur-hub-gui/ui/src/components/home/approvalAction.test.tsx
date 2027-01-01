@@ -42,7 +42,7 @@ const show = (node: ReactNode) => {
   return act(async () => root.render(<LanguageProvider>{node}</LanguageProvider>));
 };
 const home = (raw: RawHitl) =>
-  show(<NeedsYou items={[hitlToItem(raw, "en")!]} onRefresh={() => {}} onDismiss={() => {}} onPeekAgent={() => {}} />);
+  show(<NeedsYou items={[hitlToItem(raw, "en")!]} incomplete={false} onRefresh={() => {}} onDismiss={() => {}} onPeekAgent={() => {}} />);
 const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === text)!;
 
 afterEach(async () => {

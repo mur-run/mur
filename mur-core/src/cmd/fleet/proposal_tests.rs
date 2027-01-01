@@ -6,6 +6,9 @@ mod size;
 #[path = "proposal_count_tests.rs"]
 mod count;
 
+#[path = "proposal_schedule_tests.rs"]
+mod schedule;
+
 /// The reviewable proposals `mur fleet proposal list` would show.
 fn find(home: &Path, agent: Option<&str>) -> Vec<Found> {
     list(home, agent).found

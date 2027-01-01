@@ -30,7 +30,7 @@ use mur_common::hitl::label::decision_label;
 use mur_common::hitl::pty_grant::{only_send, sends_only};
 use mur_common::hitl::surface::is_human_surface;
 use mur_common::hitl::tool_tier::{escalates_after_denial, pty};
-use mur_common::hitl::{APPROVAL_TTL_SECS, HASH_SHOWN, RiskTier};
+use mur_common::hitl::{APPROVAL_TTL_SECS, RiskTier, forget};
 use mur_common::pty_session::card::{masked_command, masked_line};
 use mur_common::pty_session::keys::encode;
 use mur_common::pty_session::terminals::visible;
@@ -236,11 +236,21 @@ impl GuardedToolCall {
         };
         // Whoever refused it last, an earlier no may be remembered as well.
         let remembered = match self.forget_command(task_id, shown).await {
-            Some(forget) => format!(
-                " MUR remembers your no to that request for {} days and does not ask about it \
-                 in that time, unless you run `{forget}`.",
-                APPROVAL_TTL_SECS / SECS_PER_DAY
-            ),
+            Some(forget) => {
+                let days = APPROVAL_TTL_SECS / SECS_PER_DAY;
+                match shown.by {
+                    RefusedBy::Approval => format!(
+                        " MUR remembers your no to that request for {days} days and does not ask \
+                         about it in that time, unless you run `{forget}`."
+                    ),
+                    // Forgetting the no does not get past the rule or the check.
+                    RefusedBy::Rule | RefusedBy::FailedCheck => format!(
+                        " MUR also remembers your no to that request for {days} days and does \
+                         not ask about it in that time. Running `{forget}` removes that no, but \
+                         does not get past a safety rule or a failed check."
+                    ),
+                }
+            }
             None => String::new(),
         };
         let count = match open.len() {
@@ -248,8 +258,8 @@ impl GuardedToolCall {
             n => format!(" This is 1 of {n} such requests; each one counts."),
         };
         Some(format!(
-            "{why}, so MUR asks before typing anything into a terminal until {end}.{remembered}{count} \
-             Refused: {}",
+            "{why}, so MUR asks before typing anything into a terminal until {end}.{remembered}{count}{}{}",
+            forget::REFUSED,
             shown.what
         ))
     }
@@ -265,8 +275,7 @@ impl GuardedToolCall {
         if store.lookup(&r.key).await != Some(Settled::Deny) {
             return None;
         }
-        let hash = r.key.get(..HASH_SHOWN).unwrap_or(&r.key);
-        Some(format!("mur agent hitl {} forget {hash}", self.agent_name))
+        Some(forget::command(&self.agent_name, &r.key))
     }
 
     /// `c` as a later question names it. The text is the agent's, so it is

@@ -1,19 +1,5 @@
 use super::*;
 
-#[test]
-fn ctx_fill_measures_one_call_not_runner_lifetime() {
-    // A long session: 1M tokens sent over its life, but the latest call
-    // carried only 20k. Fill must reflect the 20k, or the adaptive cutoff
-    // fires forever once the lifetime total passes the threshold.
-    let fill = context_fill_ratio(20_000, 200_000);
-    assert!((fill - 0.1).abs() < 1e-9, "fill = {fill}");
-    // First turn: no call yet → empty context, never a cutoff.
-    assert_eq!(context_fill_ratio(0, 200_000), 0.0);
-    // Degenerate config and overflow both stay in [0, 1].
-    assert_eq!(context_fill_ratio(5_000, 0), 0.0);
-    assert_eq!(context_fill_ratio(900_000, 200_000), 1.0);
-}
-
 /// Stub hook: replaces any tool output longer than 10 chars with
 /// "OFFLOADED" (stands in for CompressHook's size-gated offload). Proves
 /// the turn loop consumes `replace_output` rather than discarding it.

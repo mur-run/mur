@@ -1,3 +1,4 @@
+use super::history_budget::DEFAULT_CONV_BUDGET_TOKENS;
 use super::*;
 
 /// Conversation keys come off the wire as `context.task_id`, so they reach the
@@ -17,8 +18,12 @@ pub(super) fn conversation_file_stem(key: &str) -> Option<&str> {
 /// [`TaskRunner::remember_turn`]) and raw tool scaffolding is dropped before a
 /// turn is remembered — the ledger is its compact form.
 pub(super) fn estimated_tokens(history: &[crate::llm::RichMessage]) -> u64 {
+    (history_chars(history) / CHARS_PER_TOKEN_ESTIMATE) as u64
+}
+
+fn history_chars(history: &[crate::llm::RichMessage]) -> usize {
     use crate::llm::RichMessage as M;
-    let chars: usize = history
+    history
         .iter()
         .map(|m| match m {
             M::Text { content, .. } | M::TurnContext { content } => content.len(),
@@ -29,21 +34,7 @@ pub(super) fn estimated_tokens(history: &[crate::llm::RichMessage]) -> u64 {
                 crate::turn_ledger::render_memory(*turn, memory).len()
             }
         })
-        .sum();
-    (chars / CHARS_PER_TOKEN_ESTIMATE) as u64
-}
-
-/// Fraction of the model's context window used by the most recent LLM call —
-/// the input to the adaptive injection cutoff. Before the first call
-/// `last_call_input_tokens` is 0, so the first turn is never cut.
-pub(super) fn context_fill_ratio(
-    last_call_input_tokens: u64,
-    model_max_context_tokens: u64,
-) -> f64 {
-    if model_max_context_tokens == 0 {
-        return 0.0;
-    }
-    (last_call_input_tokens as f64 / model_max_context_tokens as f64).clamp(0.0, 1.0)
+        .sum()
 }
 
 /// Does this message open a turn — a user-authored `Text`/`ImageText`?
@@ -61,6 +52,17 @@ pub(super) fn opens_turn(m: &crate::llm::RichMessage) -> bool {
 
 pub(super) fn turn_count(history: &[crate::llm::RichMessage]) -> usize {
     history.iter().filter(|m| opens_turn(m)).count()
+}
+
+/// Is a stored history within `1/divisor` of the token budget and of the
+/// message ceiling?
+pub(super) fn within_limits(
+    history: &[crate::llm::RichMessage],
+    budget_tokens: u64,
+    divisor: u64,
+) -> bool {
+    estimated_tokens(history) <= budget_tokens / divisor
+        && history.len() as u64 <= MAX_CONV_MESSAGES as u64 / divisor
 }
 
 /// Remove the oldest turn: index 0 up to (not including) the next message
@@ -96,14 +98,43 @@ pub(super) fn trim_room(budget_tokens: u64, pinned_len: usize) -> u64 {
 /// Send-time trim (§5.4): drop the oldest turns of a *copy* of the stored
 /// history until it fits beside the pinned block. The newest turn is always
 /// kept, the same guard `remember` uses. The block is never a candidate.
+///
+/// The cut is not stored, so it is worked out by adding the turns one at a
+/// time and cutting to [`HISTORY_CUT_DIVISOR`] each time they go over, as the
+/// earlier sends did. One more turn therefore leaves the start where the last
+/// send had it, until the next cut.
 pub(super) fn trim_for_send(
     mut prior: Vec<crate::llm::RichMessage>,
     budget_tokens: u64,
     pinned_len: usize,
 ) -> Vec<crate::llm::RichMessage> {
     let room = trim_room(budget_tokens, pinned_len);
-    while turn_count(&prior) > 1 && estimated_tokens(&prior) > room {
-        drop_oldest_turn(&mut prior);
+    let tokens = |chars: usize| (chars / CHARS_PER_TOKEN_ESTIMATE) as u64;
+    // Where each turn starts. Anything before the first user message is a
+    // piece of its own, as in `drop_oldest_turn`.
+    let starts: Vec<usize> = (0..prior.len())
+        .filter(|&i| i == 0 || opens_turn(&prior[i]))
+        .collect();
+    let sizes: Vec<usize> = starts
+        .iter()
+        .enumerate()
+        .map(|(t, &from)| {
+            let to = starts.get(t + 1).copied().unwrap_or(prior.len());
+            history_chars(&prior[from..to])
+        })
+        .collect();
+    let (mut first, mut chars) = (0, 0);
+    for (newest, size) in sizes.iter().enumerate() {
+        chars += size;
+        if tokens(chars) > room {
+            while first < newest && tokens(chars) > room / HISTORY_CUT_DIVISOR {
+                chars -= sizes[first];
+                first += 1;
+            }
+        }
+    }
+    if first > 0 {
+        prior.drain(..starts[first]);
     }
     prior
 }
@@ -286,19 +317,21 @@ impl ConversationStore {
         }
     }
 
-    /// Store `history` under `key`, trimming the oldest turns to the token
-    /// budget and evicting the oldest conversation if over the cap.
+    /// Store `history` under `key`, trimming the oldest turns once it is over
+    /// the token budget and evicting the oldest conversation if over the cap.
+    /// A trim goes down to [`HISTORY_CUT_DIVISOR`], so the next is turns away.
     ///
     /// A turn is `[user, agent, ledger?]`; trimming drops whole turns so a
     /// ledger never outlives the text it describes and the history keeps
     /// starting on a `user` message (Anthropic requires that). The newest
     /// turn is always kept.
     pub(super) fn remember(&mut self, key: String, mut history: Vec<crate::llm::RichMessage>) {
-        while turn_count(&history) > 1 && estimated_tokens(&history) > self.budget_tokens {
-            drop_oldest_turn(&mut history);
-        }
-        while history.len() > MAX_CONV_MESSAGES && turn_count(&history) > 1 {
-            drop_oldest_turn(&mut history);
+        if !within_limits(&history, self.budget_tokens, 1) {
+            while turn_count(&history) > 1
+                && !within_limits(&history, self.budget_tokens, HISTORY_CUT_DIVISOR)
+            {
+                drop_oldest_turn(&mut history);
+            }
         }
         self.sweep_stale_files();
         self.persist(&key, &history);
@@ -333,11 +366,16 @@ impl TaskRunner {
     /// `channel_prior` is a channel turn's reconciled history (at-mention
     /// §3.4, [`Self::channel_prior`]); when present it replaces the task-id
     /// prior and gets the same send-time trim.
+    ///
+    /// `model_budget` is what the model of this turn can take. The store is
+    /// sized for the agent's own model, and `/model` may have put a smaller
+    /// one in its place.
     pub(super) fn pinned_and_prior(
         &self,
         turn: &str,
         ctx: Option<&str>,
         channel_prior: Option<Vec<crate::llm::RichMessage>>,
+        model_budget: Option<u64>,
     ) -> (Option<String>, Vec<crate::llm::RichMessage>) {
         let (budget_tokens, prior) = {
             let store = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
@@ -345,7 +383,8 @@ impl TaskRunner {
                 Some(p) => p,
                 None => store.prior(ctx),
             };
-            (store.budget_tokens, prior)
+            let budget = model_budget.map_or(store.budget_tokens, |b| b.min(store.budget_tokens));
+            (budget, prior)
         };
         let pinned = match (&self.project_instructions, self.working_dir(Some(turn))) {
             (Some(p), Some(dir)) => p

@@ -57,7 +57,7 @@ it answers from its own `recall`, reading the very set its prompt was built from
 
 Some things should not have to win a ranking. `/instruct <text>` saves a
 **permanent instruction**: it is added to the context every turn, never ranked
-or truncated, while ordinary memories compete for what is left. `/pin <name>`
+or truncated, and takes no room from ordinary memories. `/pin <name>`
 promotes a memory you already have, `/unpin <name>` turns one back into
 remembered-when-relevant (always confirmed), and `/instruct-edit <name> <text>`
 rewrites one. Permanent instructions share a fixed budget (3,500 tokens); a
@@ -65,6 +65,14 @@ write that would overflow it is refused with the size it needs and what to
 free, and every send path — the chat, `--plain`, and `mur agent send` — checks
 the same budget before it starts a turn. Only you can make one: the agent's own
 `remember` tool always saves ordinary memories.
+
+Ordinary memories share 3,000 characters of the prompt. While they fit, the
+agent sees all of them in full. When they do not, each one is listed by its
+one-line summary first, rules before facts and newest first, and full texts take
+the room that is left. The agent reads or searches the rest with `recall`. To
+change the room, set `memory.max_chars` and `memory.summary_chars` (it is their
+sum) in `~/.mur/config.yaml` and restart the agent; `memory.max_in_prompt` is how
+many may be there in full.
 
 **None of it waits for a restart.** A note saved mid-chat is in the very next
 turn's prompt, and so is anything you change from another terminal — a skill

@@ -25,8 +25,8 @@ mod approvals;
 mod intake;
 pub use approvals::{BROKER_CHANNEL_ID, approval_pass};
 pub use intake::{
-    BrokerSlot, CODE_NOT_ALLOWLISTED, CODE_NOT_ENROLLED, SWEEP_INTERVAL_SECS, open_broker, spawn,
-    sweep_inboxes, sweep_with,
+    BrokerSlot, CODE_INTERNAL_ERROR, CODE_NOT_ALLOWLISTED, CODE_NOT_ENROLLED, SWEEP_INTERVAL_SECS,
+    open_broker, spawn, sweep_inboxes, sweep_with,
 };
 
 /// The only environment the parser child may see. `git.rs` clears the rest;

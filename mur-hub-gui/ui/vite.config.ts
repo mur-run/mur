@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
 // Hub uses port 5174 so it can run alongside mur-agent-gui (5173) during
@@ -14,5 +14,8 @@ export default defineConfig({
     target: "es2020",
     minify: "esbuild",
     sourcemap: false,
+  },
+  test: {
+    setupFiles: ["./src/testSetup.ts"],
   },
 });

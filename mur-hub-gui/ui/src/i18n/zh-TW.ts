@@ -2,10 +2,12 @@ import { browserZhTW } from "./browser";
 import type { Table } from "./types";
 import { hitlZhTW } from "./hitl";
 import { workZhTW } from "./work";
+import { reviewerZhTW } from "./reviewer";
 import { sshZhTW } from "./ssh";
 
 export const zhTW: Table = {
   ...sshZhTW,
+  ...reviewerZhTW,
   ...browserZhTW,
   ...hitlZhTW,
   ...workZhTW,
@@ -955,9 +957,9 @@ export const zhTW: Table = {
   "fleet.settings.donePolicyRouter": "每輪由路由器判斷",
   "fleet.settings.donePolicyQueueEmpty": "佇列清空時結束",
   "fleet.settings.donePolicyHintRouter":
-    "每輪多一次模型呼叫，而且可能誤判。迭代上限、截止時間與預算仍然框得住迴圈。",
+    "每輪多一次模型呼叫，而且可能誤判。有排程時不能用：請改選佇列清空時結束，或用 `mur fleet set-loop` 設定標記。",
   "fleet.settings.donePolicyHintQueueEmpty":
-    "某一輪發現沒有排隊的工作就結束。零成本且確定，適合用工作餵養的機群。",
+    "某一輪發現沒有排隊的工作就結束。零成本且確定，適合用工作餵養的機群。沒有排隊的工作時，排程執行不會做任何事。",
   "fleet.settings.donePolicyHintMarker":
     "成員單獨一行輸出這段文字即收斂。請在 fleet.yaml 設定，並在同處寫明是誰教成員輸出它。",
   "fleet.settings.nextRun": "下次自動執行",
@@ -1154,6 +1156,7 @@ export const zhTW: Table = {
   "home.upgrade.dismiss": "忽略",
   "home.hitl.approve": "核准",
   "home.hitl.deny": "拒絕",
+  "home.hitl.incomplete": "MUR 有頻道讀不到，這裡可能缺少部分核准，或不是最新狀態。MUR 會繼續重試。",
   "home.inbox.hitlTitle": "{agent}：需要核准",
   "home.inbox.installTitle": "安裝請求：{type}",
   "home.inbox.installFrom": "來自 {publisher}",

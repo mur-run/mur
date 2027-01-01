@@ -7,6 +7,8 @@
 
 use super::tests::{RUN, fleet, paused_home, record};
 use super::*;
+use crate::cmd::fleet::jobs;
+use mur_common::fleet::JobStatus;
 
 /// Write a sentinel for `RUN` the way a fresh `mur fleet pause` would: same
 /// run, its own `request_id`.
@@ -122,6 +124,12 @@ fn stale_cleanup_removes_the_request_it_judged() {
 async fn a_pause_issued_inside_a_guarded_resume_survives_and_pauses_the_run() {
     let home = paused_home(None);
     let h = home.path().to_path_buf();
+    let mut job = jobs::enqueue_job(&h, "dev", "held", "cli").unwrap();
+    job.status = JobStatus::Running;
+    jobs::save_job(&h, "dev", &job).unwrap();
+    let mut held = checkpoint::load(&h, "dev", RUN).unwrap().unwrap();
+    held.job_id = Some(job.id.clone());
+    checkpoint::save(&h, &held).unwrap();
     let from = resume_from(&admit(&h, "dev").unwrap(), None, false).unwrap();
     let hook_home = h.clone();
     COMMIT_HOOK.with(|c| {
@@ -141,4 +149,17 @@ async fn a_pause_issued_inside_a_guarded_resume_survives_and_pauses_the_run() {
     assert_eq!(stop, LoopStop::Paused, "the loop honoured the newer pause");
     let rec = crate::run_status::store::load(&h, RUN).unwrap().unwrap();
     assert_eq!(rec.state, crate::run_status::State::Paused);
+    // Nothing ran in between, so there is still that iteration to go back to.
+    let cp = checkpoint::load(&h, "dev", RUN).unwrap().unwrap();
+    assert_eq!((cp.job_id.as_ref(), cp.procedure.len()), (Some(&job.id), 1));
+
+    // And a second resume does: `pm` is not running, so the job fails there.
+    let from = resume_from(&cp, None, false).unwrap();
+    let (stop, _, _) = super::super::run_guarded_from(&h, "dev", None, None, Some(from))
+        .await
+        .unwrap();
+    assert_eq!(stop, LoopStop::IterationFailed);
+    let job = jobs::list_jobs_raw(&h, "dev").unwrap().remove(0);
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.run_id, Some(format!("{RUN}-2")));
 }

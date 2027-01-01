@@ -96,7 +96,7 @@ pub(crate) async fn cmd_context(
             super::sync_cmd::device_sync(true, super::sync_cmd::DeviceSyncDirection::Pull, None)
                 .await
     {
-        eprintln!("  ⚠ Auto-pull failed: {}", e);
+        eprintln!("  ⚠ Auto-pull failed: {e:#}");
     }
 
     // Parse scope arguments (key=value pairs)

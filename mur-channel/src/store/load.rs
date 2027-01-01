@@ -142,26 +142,42 @@ impl ChannelStore {
     pub fn load_events(&self, id: &str) -> Result<Vec<ChannelEvent>> {
         let dir = self.channel_dir(id)?;
         let path = dir.join(super::EVENTS_FILE);
-        let content = match Self::read_events_file(&path, &dir)? {
-            Some(c) => c,
-            None => return Ok(Vec::new()),
-        };
         let mut events = Vec::new();
+        if let Some(content) = Self::read_events_file(&path, &dir)? {
+            self.for_each_event(id, &content, 0, |ev| events.push(ev))?;
+        }
+        Ok(events)
+    }
+
+    /// Hand `f` each event in `content`: channel `id`'s log from after its
+    /// first `lines_before` lines. [`load_events`](Self::load_events) for a
+    /// caller that has already read the log and need not hold every event.
+    pub fn for_each_event(
+        &self,
+        id: &str,
+        content: &str,
+        lines_before: usize,
+        mut f: impl FnMut(ChannelEvent),
+    ) -> Result<()> {
+        let path = self.events_path(id)?;
         let (mut newer_kind, mut corrupt) = (Vec::new(), Vec::new());
         for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<ChannelEvent>(line) {
-                Ok(ev) => events.push(ev),
+                Ok(ev) => f(ev),
                 // 1-based: matches what an editor or `sed -n` shows.
-                Err(_) => {
-                    super::append::classify_unparsed(line, idx + 1, &mut newer_kind, &mut corrupt)
-                }
+                Err(_) => super::append::classify_unparsed(
+                    line,
+                    lines_before + idx + 1,
+                    &mut newer_kind,
+                    &mut corrupt,
+                ),
             }
         }
         super::append::report_skipped_lines(id, &path, &newer_kind, &corrupt);
-        Ok(events)
+        Ok(())
     }
 
     /// Shared miss-path handling for the events file: `Ok(None)` means

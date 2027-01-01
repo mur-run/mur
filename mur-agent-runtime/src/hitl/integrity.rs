@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use mur_channel::ChannelStore;
-use mur_channel::head::{ChainState, Head, HeadFields, chain_log};
+use mur_channel::head::{ChainState, Head, HeadFields, chain_log_at, chain_log_with_prefix};
 use mur_channel::head_io::{read_head, write_head};
 use mur_channel::service::SharedSealHook;
 use mur_common::agent::HITL_HEAD_DIR;
@@ -120,22 +120,20 @@ fn read_log(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-/// Chain of the first `lines` terminated lines of `log`, or `None` if the log
-/// has fewer. An unterminated tail is never chained (spec 7.2), so a log cut
-/// mid-line has fewer than it did.
-fn prefix_chain(log: &[u8], lines: u64) -> Option<ChainState> {
-    let mut state = ChainState::genesis();
-    let mut rest = log;
-    while state.lines < lines {
-        let nl = rest.iter().position(|&b| b == b'\n')?;
-        state.extend(&rest[..nl]);
-        rest = &rest[nl + 1..];
-    }
-    Some(state)
+/// Whether the lines `head` sealed still chain to its hash. `sealed` is `None`
+/// when the log has fewer of them; an unterminated tail is never chained (spec
+/// 7.2), so a log cut mid-line has fewer than it did.
+fn covers(sealed: Option<ChainState>, head: &Head) -> bool {
+    sealed.is_some_and(|c| hex::encode(c.hash) == head.chain_hash)
 }
 
-fn covers(log: &[u8], head: &Head) -> bool {
-    prefix_chain(log, head.lines).is_some_and(|c| hex::encode(c.hash) == head.chain_hash)
+/// A log that passed [`verify`].
+pub(super) struct TrustedLog {
+    pub bytes: Vec<u8>,
+    /// Chain of all its terminated lines.
+    pub chain: ChainState,
+    /// Chain of its first `mark` lines; `None` when it has fewer.
+    pub at_mark: Option<ChainState>,
 }
 
 /// `Ok` only when the log still contains everything the last seal covered. A log with
@@ -146,6 +144,18 @@ pub fn verify(
     channel_id: &str,
     pubkey: &[u8; 32],
 ) -> Result<(), IntegrityError> {
+    read_trusted(mur_home, agent, channel_id, pubkey, 0).map(|_| ())
+}
+
+/// [`verify`], handing back the bytes it checked, so the caller parses those
+/// and not a second read. The same pass chains the first `mark` lines.
+pub(super) fn read_trusted(
+    mur_home: &Path,
+    agent: &str,
+    channel_id: &str,
+    pubkey: &[u8; 32],
+    mark: u64,
+) -> Result<TrustedLog, IntegrityError> {
     let bad = |why: String| IntegrityError::verdict(why);
     // An unfinished `mur channel repair` may have left an empty log and no
     // head, which would otherwise pass below as a never-written channel.
@@ -168,7 +178,12 @@ pub fn verify(
     })?;
     let Some(head) = head else {
         return if log.is_empty() {
-            Ok(())
+            let (chain, [at_mark]) = chain_log_at(&log, [mark]);
+            Ok(TrustedLog {
+                bytes: log,
+                chain,
+                at_mark,
+            })
         } else {
             Err(bad("log has records but no signed head".into()))
         };
@@ -179,13 +194,18 @@ pub fn verify(
     if !head.verify(pubkey) {
         return Err(bad("head signature does not verify".into()));
     }
-    if !covers(&log, &head) {
+    let (chain, [sealed, at_mark]) = chain_log_at(&log, [head.lines, mark]);
+    if !covers(sealed, &head) {
         return Err(bad(format!(
             "the last seal covered {} lines and the log no longer contains them unchanged; a record was removed or altered",
             head.lines
         )));
     }
-    Ok(())
+    Ok(TrustedLog {
+        bytes: log,
+        chain,
+        at_mark,
+    })
 }
 
 /// The hook run under the channel's append lock after each line is written:
@@ -201,14 +221,15 @@ pub fn seal_hook(
     Arc::new(move |input| {
         let dir = heads_dir(&mur_home, &agent);
         let bytes = read_log(&log_path(&mur_home, input.channel_id)?)?;
-        let full = chain_log(&bytes);
         let prior = read_head(&dir, input.channel_id)?;
+        let sealed_lines = prior.as_ref().map_or(0, |h| h.lines);
+        let (full, sealed) = chain_log_with_prefix(&bytes, sealed_lines);
         let pubkey = identity.verifying_key_bytes();
         // Never seal over a hole: the previous head must still be covered by
         // the log. A dedup hit re-runs the hook on an already sealed line,
         // which this lets through and re-seals to the same value.
         match &prior {
-            Some(h) if h.verify(&pubkey) && covers(&bytes, h) => {}
+            Some(h) if h.verify(&pubkey) && covers(sealed, h) => {}
             None if bytes.len() == input.record.len() => {}
             _ => bail!("decision log no longer matches its signed head; not sealing over it"),
         }
@@ -239,7 +260,7 @@ pub(crate) fn reseal_for_test(
     identity: &AgentIdentity,
 ) {
     let bytes = read_log(&log_path(mur_home, channel_id).unwrap()).unwrap();
-    let c = chain_log(&bytes);
+    let c = mur_channel::head::chain_log(&bytes);
     let head = Head::seal(
         identity,
         HeadFields {

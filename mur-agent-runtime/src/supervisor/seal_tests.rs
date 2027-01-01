@@ -31,6 +31,27 @@ fn stores_the_cli_creates_later_are_readable_on_a_fresh_home() {
     }
 }
 
+/// An sccache server left by the previous run would build in that run's sandbox
+/// (#3353). The retention pass alone keeps the socket: it is recent.
+#[test]
+fn boot_drops_the_sccache_socket_of_the_previous_run() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mur_home = tmp.path();
+    let agent_home = mur_home.join("agents").join("mur");
+    std::fs::create_dir_all(&agent_home).unwrap();
+    let scratch = crate::agent_paths::agent_scratch_dir(&agent_home).unwrap();
+    crate::agent_paths::ensure_scratch_dir(&scratch).unwrap();
+    let socket = scratch.join(crate::agent_paths::sccache_server::SOCKET_FILE);
+    let recent = scratch.join("notes.txt");
+    std::fs::write(&socket, "").unwrap();
+    std::fs::write(&recent, "").unwrap();
+
+    prune_agent_scratch(&agent_home, mur_home);
+
+    assert!(!socket.exists());
+    assert!(recent.exists());
+}
+
 /// #2533: a Hub GUI entry is never spawned, so a network policy on it must not
 /// bind the egress proxy. A real server with the same policy still does, so the
 /// test fails if the proxy decision stops looking at entries at all.

@@ -144,6 +144,8 @@ pub struct SpawnSpec<'a> {
     pub vault: Option<Arc<SecretVault>>,
     /// Held until the child exits (cross-agent cargo cap), then dropped.
     pub slot: Option<crate::tools::bash_cargo_slot::CargoSlot>,
+    /// Held just as long: a build may need the sccache server only late (#3353).
+    pub sccache: Option<crate::agent_paths::sccache_server::ServerHold>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -333,7 +335,7 @@ impl JobTable {
             done_tx,
             spec.vault,
             killed_by.clone(),
-            spec.slot,
+            (spec.slot, spec.sccache),
         ));
         jobs.insert(
             id.clone(),
@@ -627,7 +629,7 @@ async fn pump(
     done: watch::Sender<Option<Exit>>,
     vault: Option<Arc<SecretVault>>,
     killed_by: Arc<Mutex<Option<&'static str>>>,
-    slot: Option<crate::tools::bash_cargo_slot::CargoSlot>,
+    held: impl Send + 'static,
 ) {
     let spool = spool.map(|f| Arc::new(Mutex::new(f)));
     let a = tokio::spawn(copy_stream(
@@ -645,7 +647,7 @@ async fn pump(
         vault.as_ref().map(|v| v.masker()),
     ));
     let status = child.wait().await;
-    drop(slot);
+    drop(held);
     // Bounded drain: a grandchild holding the pipe open must not keep the
     // job "running" after the shell is gone. Dropping the handles detaches
     // the readers; they keep appending to the tail until EOF.

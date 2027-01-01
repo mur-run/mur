@@ -78,6 +78,7 @@ impl GuardedToolCall {
             return out;
         };
         let mut ctx = g.ctx.clone();
+        ctx.task_id = Some(task_id.to_string());
         ctx.turn_flags = g
             .turn_flags
             .lock()

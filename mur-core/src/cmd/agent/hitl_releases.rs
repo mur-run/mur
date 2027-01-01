@@ -40,6 +40,9 @@ const OVER_CEILING: &str = "> ceiling";
 /// Printed to stderr when signed shadow notes could not be parsed.
 const UNREADABLE_NOTES: &str = "warning: {n} signed shadow verdict(s) could not be read by this \
                                 version of MUR and are not listed";
+/// The same for the reviewer's own releases.
+const UNREADABLE_RELEASES: &str = "warning: {n} signed reviewer release(s) could not be read by \
+                                   this version of MUR and are not listed";
 const BYTE_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
 const BYTE_STEP: f64 = 1024.0;
 
@@ -70,11 +73,16 @@ pub struct ReviewerRelease {
     /// The reviewer's reason; `None` on a row that carries no verdict.
     pub reason: Option<String>,
     pub turn: Option<String>,
+    /// The model that released it, and the one an undo stops. `None` on a row
+    /// that carries no verdict.
+    pub model: Option<String>,
     /// The command that undoes it, by whether its turn has ended. `None` =
     /// no command does, and `undo_note` says why.
     pub undo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_note: Option<String>,
+    /// `undo` restores the whole turn, not this release alone.
+    pub turn_undo_only: bool,
     /// What `name_undo` decides from.
     #[serde(skip)]
     pub verdict: Option<ReviewerVerdict>,
@@ -169,6 +177,19 @@ pub fn unreadable_shadow_notes(
         .count()
 }
 
+/// Signed answers this build cannot parse that are, or may be, the reviewer's:
+/// one that names another surface is not counted.
+pub fn unreadable_releases(channel_id: &str, events: &[ChannelEvent], pubkey: &[u8; 32]) -> usize {
+    signed(channel_id, events, pubkey)
+        .filter(|e| e.kind == EventKind::HitlResponse)
+        .filter(|e| {
+            let surface = e.payload.get("surface").and_then(|s| s.as_str());
+            surface.is_none_or(|s| s == REVIEWER_SURFACE)
+        })
+        .filter(|e| serde_json::from_value::<HitlResponse>(e.payload.clone()).is_err())
+        .count()
+}
+
 /// Every signed `HitlResponse` the reviewer wrote, newest first.
 pub fn reviewer_releases(
     channel_id: &str,
@@ -183,9 +204,11 @@ pub fn reviewer_releases(
             at: r.issued_at,
             label: r.label,
             turn: r.reviewer_verdict.as_ref().and_then(|v| v.turn.clone()),
+            model: r.reviewer_verdict.as_ref().map(|v| v.model_id.clone()),
             reason: r.reviewer_verdict.as_ref().map(|v| v.reason.clone()),
             undo: None,
             undo_note: None,
+            turn_undo_only: false,
             verdict: r.reviewer_verdict,
             not_restorable: Vec::new(),
         })
@@ -217,6 +240,13 @@ pub(super) fn released_in_turn(
     Ok(found.into_iter().collect())
 }
 
+/// The releases on `log`, each with the undo that applies.
+pub(super) fn named_releases(log: &Log, mur_home: &Path, agent: &str) -> Vec<ReviewerRelease> {
+    let mut rows = reviewer_releases(&log.channel_id, &log.events, &log.pubkey);
+    name_undo(&mut rows, agent, &mur_home.join("agents").join(agent));
+    rows
+}
+
 /// Say which undo works for each row, or why none does.
 fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {
     let store = mur_track::UndoStore::new(agent_home);
@@ -227,6 +257,7 @@ fn name_undo(rows: &mut [ReviewerRelease], agent: &str, agent_home: &Path) {
         };
         r.undo = route.command(agent, &r.hitl_id);
         r.undo_note = route.note();
+        r.turn_undo_only = matches!(route, UndoRoute::Turn(_));
         let UndoRoute::Turn(turn) = &route else {
             continue;
         };
@@ -416,8 +447,13 @@ pub(super) fn report_view(
             }
         }
         View::Releases => {
-            let mut rows = reviewer_releases(id, events, key);
-            name_undo(&mut rows, agent, &mur_home.join("agents").join(agent));
+            let bad = unreadable_releases(id, events, key);
+            if bad > 0 {
+                warnings.push(UNREADABLE_RELEASES.replace("{n}", &bad.to_string()));
+            }
+            let rows = log
+                .as_ref()
+                .map_or_else(Vec::new, |l| named_releases(l, mur_home, agent));
             if json {
                 serde_json::to_string_pretty(&rows)? + "\n"
             } else if rows.is_empty() {

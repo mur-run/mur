@@ -77,17 +77,28 @@ pub fn chain_prefix(log: &[u8], n: u64) -> Option<ChainState> {
 /// the cost of one scan, which matters because the head check needs both on
 /// every anchored append.
 pub fn chain_log_with_prefix(log: &[u8], n: u64) -> (ChainState, Option<ChainState>) {
+    let (whole, [prefix]) = chain_log_at(log, [n]);
+    (whole, prefix)
+}
+
+/// [`chain_log_with_prefix`] for several prefix lengths, still in one pass.
+pub fn chain_log_at<const N: usize>(
+    log: &[u8],
+    marks: [u64; N],
+) -> (ChainState, [Option<ChainState>; N]) {
     let mut state = ChainState::genesis();
-    let mut prefix = (n == 0).then_some(state);
+    let mut at = marks.map(|n| (n == 0).then_some(state));
     let mut rest = log;
     while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
         state.extend(&rest[..nl]);
-        if state.lines == n {
-            prefix = Some(state);
+        for (slot, n) in at.iter_mut().zip(marks) {
+            if state.lines == n {
+                *slot = Some(state);
+            }
         }
         rest = &rest[nl + 1..];
     }
-    (state, prefix)
+    (state, at)
 }
 
 /// The signed fields of a head, before `ts` and `sig` are attached.

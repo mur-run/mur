@@ -44,7 +44,8 @@ pub enum FleetAction {
         #[arg(long = "loop")]
         loop_flag: bool,
         /// This run's goal in place of fleet.yaml's standing one (loop mode
-        /// only). fleet.yaml is left untouched.
+        /// only). fleet.yaml is left untouched. With `done_when: queue-empty`
+        /// it runs once, after the queued jobs.
         #[arg(long, value_name = "TEXT", requires = "loop_flag")]
         goal: Option<String>,
         /// Ignored since 2.79 (kept for old scripts); bounds are `mur fleet limits`
@@ -167,7 +168,8 @@ pub enum FleetAction {
     SetLoop {
         /// Fleet name
         name: String,
-        /// manual | interval:<dur> | cron:<5-field POSIX expr>
+        /// manual | interval:<dur> | cron:<5-field POSIX expr>. A schedule
+        /// needs --done-when marker:<TEXT> or queue-empty
         #[arg(long)]
         trigger: Option<String>,
         /// Ignored since 2.79 (kept for old scripts); bounds are `mur fleet limits`
@@ -181,6 +183,7 @@ pub enum FleetAction {
         budget_usd: Option<f64>,
         /// Completion policy: marker:<TEXT> (own-line sentinel), queue-empty
         /// (stop when nothing is queued), or leave unset for router judgment
+        /// (not with a schedule)
         #[arg(long)]
         done_when: Option<String>,
         /// Fewest characters a marker-mode final report needs before the run

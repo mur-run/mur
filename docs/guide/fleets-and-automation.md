@@ -72,15 +72,29 @@
   ([#1783](https://github.com/mur-run/mur/issues/1783)).
 - **Loop settings that can't quietly mean something else** — a fleet loop ends
   when its job queue drains, when a member emits an agreed marker on a line of
-  its own, or when the router judges it done. A marker-mode synthesis shorter
-  than `loop.min_synthesis_chars` (default 200; `0` disables) does not count,
-  so a run that only produced a preamble keeps going. A research report that
-  cites numbers it never lists does not count either; after
+  its own, or when the router judges it done: the first line of its reply is
+  `DONE` and nothing else, and none of the words `CONTINUE`, `NOT` and
+  `INCOMPLETE` appears in it. Bold or quotes around `DONE`, a full stop, a ✅
+  after it and a closed `<think>` block before it are fine. Any other reply, or
+  one that was cut off, runs another iteration. The settlement card MUR adds
+  under a reply is not read as part of it, but a command that is still running,
+  or edits that did not reach the project, also run another iteration. A
+  marker-mode synthesis that was cut off does not count; after two in a row the
+  run keeps the last one and ends as `report-cut-off`. One shorter than
+  `loop.min_synthesis_chars` (default 200; `0` disables) does not count either,
+  so a run that only produced a preamble keeps going. Nor does a research
+  report that cites numbers it never lists; after
   `loop.max_unsourced_reports` of them (default 2; `0` removes the bound) the
   run keeps the last report, names the unresolved citations and ends as
   `unsourced`, not as converged. `mur fleet set-loop` refuses a
   value that would be silently reinterpreted: a calendar date is not a deadline,
-  a cron expression that can never fire is not a schedule. `mur fleet stop`
+  a cron expression that can never fire is not a schedule. A `cron:` or
+  `interval:` trigger also needs a `done_when` the loop can check itself,
+  `marker:<TEXT>` or `queue-empty`: without one `set-loop` refuses the trigger,
+  the daemon does not start the fleet, and `mur fleet status <name>` gives the
+  reason and the command that fixes it. A fleet that ends on a marker and
+  reports briefly also needs `--min-synthesis-chars 0`, or it can repeat the
+  work until a limit stops it. `mur fleet stop`
   still ends everything, and ends it now: member turns in flight are
   cancelled, no further step starts, and the run is recorded `stopped` rather
   than `done`.
@@ -155,7 +169,8 @@
   one-line remedy.
 - **A goal for one run, without editing the fleet** — `mur fleet run <name>
   --loop --goal "<text>"` loops toward that goal instead of the standing one
-  in `fleet.yaml`, which is left untouched. An agent's `fleet_run` tool does
+  in `fleet.yaml`, which is left untouched. A `done_when: queue-empty` fleet
+  runs it once, after the queued jobs. An agent's `fleet_run` tool does
   the same with `goal`; its new `job` field is the one-shot task (passing
   `goal` alone used to run it as a one-shot job).
 - **`parallel_jobs` from a sandboxed agent goes through the daemon** — the
@@ -337,7 +352,9 @@
   revoked or re-enrolled ends as `policy_changed` and pushes nothing. Status
   lands in `~/.mur/git-push/status/<agent>/<request_id>.yaml`. Rejections carry
   a `code`: `agent_not_allowlisted` (agent missing from `git_push.agents`),
-  `not_enrolled`, or `enrollment_unavailable`. `mur git-push doctor` warns when
+  `not_enrolled`, `enrollment_unavailable`, or `internal_error` (a bug in the
+  broker; the request was dropped, see the `murmurd` log).
+  `mur git-push doctor` warns when
   the broker is on with an empty `git_push.agents`, or when that list names an
   agent that does not exist. An `https://` endpoint needs a login:
   `--username <user> --secret <path>`, where the token file is `0600`, owned
@@ -456,6 +473,13 @@ and pass the previous `content_digest` as `expect_digest`; `content_changed`
 means the page changed between reads, and the worker is told to start over. `MUR_RESEARCH_MAX_FETCH_CHARS` sets
 the part size (`0` removes the cap). `search` results are not exempt: large ones
 are compressed, and the worker opens them with `mur_retrieve`.
+
+`fetch` also reads PDFs that have a text layer, up to 20 MB and 1,000 pages. A
+scanned or password-protected PDF fails with the reason. When pages gave no
+text, the end of the file is missing, or the PDF has more than 3 MB of text, the
+text starts with a note saying so. A character the PDF's fonts do not identify,
+such as some math symbols, is shown as `�` and counted in that note.
+Numbers from charts and footnotes can appear in the middle of the text.
 
 `provision` / `run` remain as the flag-based advanced path. Egress is only ever granted in `setup`/`provision --grant-egress` (explicit consent); the smart run never touches grants.
 
@@ -591,6 +615,9 @@ known, when the next check is, and the single next step.
 
 `unknown` — the API rate-limited us, the run is not found yet, the process is
 gone without an exit record — is reported as exactly that, never as `failed`.
+A private GitHub repository answers "not found" to anyone without a credential,
+so a monitor on one needs `source.credential_ref` (for example `env:NAME`);
+when the first check gets no answer, `mur monitor add` prints the reason.
 Deadlines (stalled 20m · soft 3h · hard 8h) count from when the work really
 started. Full surface notes: `docs/architecture/runtime-overview.md` (the `mur monitor` section).
 

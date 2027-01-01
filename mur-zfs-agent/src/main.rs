@@ -18,7 +18,7 @@ fn handle(req: ZfsRequest) -> ZfsResponse {
                     let snap = zfs::zfs_snapshot(&ds, &format!("mur-parallel-base-{name}"))?;
                     let track_ds = format!("{ds}/mur-tracks/{name}");
                     let mount = zfs::zfs_clone(&snap, &track_ds)?;
-                    // Establish base snapshot for diff/promote.
+                    // Establish base snapshot for diff.
                     zfs::zfs_snapshot(&track_ds, "mur-base")?;
                     Ok(mount)
                 });
@@ -58,15 +58,6 @@ fn handle(req: ZfsRequest) -> ZfsResponse {
                 },
             }
         }
-        ZfsRequest::Promote { track, target } => {
-            // Faithful promote: modifications, additions, deletions, AND renames.
-            match zfs::promote_track(&track, &target) {
-                Ok(()) => ZfsResponse::Ok,
-                Err(e) => ZfsResponse::Error {
-                    message: e.to_string(),
-                },
-            }
-        }
         ZfsRequest::Destroy { track } => {
             match zfs::dataset_for_path(&track).and_then(|ds| zfs::zfs_destroy(&ds)) {
                 Ok(()) => ZfsResponse::Ok,
@@ -85,7 +76,7 @@ fn serve(socket_path: &str) -> Result<()> {
 
     let listener = UnixListener::bind(socket_path)?;
     // Lock the privileged socket to its owner: this daemon runs `zfs destroy -r`
-    // and fs::copy as root, and `bind()` obeys umask (often world-accessible).
+    // as root, and `bind()` obeys umask (often world-accessible).
     // 0600 keeps other local users out. (SO_PEERCRED same-uid checking is a libc
     // follow-on; 0600 already restricts connections to the owner uid.)
     #[cfg(unix)]

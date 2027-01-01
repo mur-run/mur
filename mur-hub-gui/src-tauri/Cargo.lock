@@ -7206,6 +7206,7 @@ dependencies = [
  "mur-compress",
  "mur-git-broker",
  "mur-mcp-proto",
+ "mur-model-catalog",
  "mur-open-items",
  "mur-pty",
  "mur-ssh-request",
@@ -7244,7 +7245,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "age",
  "anyhow",
@@ -7269,7 +7270,7 @@ dependencies = [
 
 [[package]]
 name = "mur-browser-request"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "chrono",
  "hex",
@@ -7284,7 +7285,7 @@ dependencies = [
 
 [[package]]
 name = "mur-channel"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7298,14 +7299,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "mur-common"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "age",
  "anyhow",
@@ -7360,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "mur-compress"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "blake3",
  "chrono",
@@ -7386,7 +7387,7 @@ dependencies = [
 
 [[package]]
 name = "mur-core"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7430,6 +7431,7 @@ dependencies = [
  "mur-common",
  "mur-compress",
  "mur-git-broker",
+ "mur-model-catalog",
  "mur-monitor",
  "mur-open-items",
  "mur-pty",
@@ -7490,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "mur-git-broker"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "chrono",
  "hex",
@@ -7510,7 +7512,7 @@ dependencies = [
 
 [[package]]
 name = "mur-gui-core"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7576,7 +7578,7 @@ dependencies = [
 
 [[package]]
 name = "mur-mcp-proto"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -7584,8 +7586,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mur-model-catalog"
+version = "2.116.7"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mur-monitor"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7601,7 +7612,7 @@ dependencies = [
 
 [[package]]
 name = "mur-open-items"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7612,7 +7623,7 @@ dependencies = [
 
 [[package]]
 name = "mur-pty"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "libc",
  "serde",
@@ -7622,7 +7633,7 @@ dependencies = [
 
 [[package]]
 name = "mur-ssh-request"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "chrono",
  "hex",
@@ -7636,7 +7647,7 @@ dependencies = [
 
 [[package]]
 name = "mur-track"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7652,7 +7663,7 @@ dependencies = [
 
 [[package]]
 name = "mur-trash"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7665,7 +7676,7 @@ dependencies = [
 
 [[package]]
 name = "mur-vlc"
-version = "2.116.6"
+version = "2.116.7"
 dependencies = [
  "fs2",
  "mur-common",

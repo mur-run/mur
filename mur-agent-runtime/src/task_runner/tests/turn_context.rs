@@ -232,3 +232,66 @@ fn a_trigger_does_not_change_which_skills_are_listed() {
     assert!(context.contains("body of below-the-cut"), "{context}");
     assert_eq!(before, ask("ok").system);
 }
+
+/// A memory saved with `remember`, as it is loaded from disk. `pinned` makes
+/// it a permanent instruction.
+fn remembered(name: &str, body: &str, pinned: bool) -> mur_common::skill::loader::LoadedSkill {
+    use mur_common::skill::lifecycle::{InjectionPolicy, NoteKind, set_injection_policy};
+    use mur_common::skill::loader::{LoadedSkill, SkillScope};
+    use mur_common::skill::note::{NoteSpec, note_manifest};
+    let mut manifest = note_manifest(&NoteSpec {
+        name,
+        description: body,
+        body,
+        kind: NoteKind::Rule,
+        publisher: "agent:test",
+    });
+    if pinned {
+        set_injection_policy(&mut manifest, InjectionPolicy::Required);
+    }
+    LoadedSkill {
+        name: name.into(),
+        manifest,
+        trust: mur_common::skill::types::TrustLevel::Sandboxed,
+        scope: SkillScope::Agent,
+        content_hash: String::new(),
+        dir: std::path::PathBuf::new(),
+    }
+}
+
+/// #3316: the skill list got shorter as the last model call got larger, and
+/// past 80% of an assumed 200k window the skills and the unpinned memories
+/// all went. That call can belong to any conversation the runner serves, so
+/// the system prompt of one conversation followed the size of another.
+#[test]
+fn the_size_of_the_last_call_leaves_the_system_prompt_alone() {
+    // Long enough that the five lines only just fit the default room.
+    let mut skills: Vec<_> = (0..SkillsConfig::default().max_skills_in_prompt)
+        .map(|i| {
+            let mut skill = listed_skill(&format!("skill-{i}"), "search");
+            skill.manifest.content.r#abstract = format!("line of skill-{i} {}", "x".repeat(300));
+            skill
+        })
+        .collect();
+    skills.push(remembered("a-rule", "REMEMBERED-RULE", false));
+    skills.push(remembered("a-pin", "PINNED-INSTRUCTION", true));
+    let runner = TaskRunner::new_stub_echo()
+        .with_system_prompt(Some("BASE".into()))
+        .with_skills(Arc::new(RuntimeSkills::build(skills)));
+    let ask = || {
+        runner
+            .assemble_system_prompt(None, "hello", None, None, None)
+            .system
+    };
+
+    let fresh = ask();
+    assert!(fresh.contains("line of skill-4"), "{fresh}");
+    assert!(fresh.contains("REMEMBERED-RULE"), "{fresh}");
+    assert!(fresh.contains("PINNED-INSTRUCTION"), "{fresh}");
+    for last_call in [30_000u64, 60_000, 120_000, 170_000, 400_000] {
+        runner
+            .last_input_tokens
+            .store(last_call, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(fresh, ask(), "after a model call of {last_call} tokens");
+    }
+}

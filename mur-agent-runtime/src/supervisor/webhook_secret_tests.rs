@@ -84,7 +84,7 @@ fn a_ref_without_a_colon_keeps_its_format_error() {
     assert_eq!(
         err,
         "transport.webhook.hmac_secret_ref must be `service:account`, `env:VAR`, \
-         `file:/path` or `keychain:service/account`, got `no-colon`"
+         `file:/path` or `keychain:service/account`"
     );
 }
 
@@ -231,9 +231,18 @@ fn parse_ref_keeps_the_secret_ref_syntax_error() {
     let err = parse_ref("keychain:no-slash").unwrap_err().to_string();
     assert_eq!(
         err,
-        "transport.webhook.hmac_secret_ref `keychain:no-slash`: invalid SecretRef syntax: \
-         keychain ref needs service/account: keychain:no-slash"
+        "transport.webhook.hmac_secret_ref: invalid SecretRef syntax: \
+         keychain ref needs `keychain:service/account`"
     );
+}
+
+#[test]
+fn a_malformed_ref_is_not_quoted() {
+    for pasted in ["hunter2", "keychain:hunter2"] {
+        let err = format!("{:?}", parse_ref(pasted).unwrap_err());
+        assert!(err.contains("hmac_secret_ref"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+    }
 }
 
 /// The read runs on a pre-seal leaf thread that must never spawn a child.

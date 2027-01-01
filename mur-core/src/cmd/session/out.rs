@@ -26,7 +26,7 @@ pub(crate) async fn cmd_out(action: Option<&str>, force: bool) -> anyhow::Result
             )
             .await
         {
-            eprintln!("  ⚠ Auto-push failed: {}", e);
+            eprintln!("  ⚠ Auto-push failed: {e:#}");
         }
     }
 

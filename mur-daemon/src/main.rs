@@ -1,12 +1,15 @@
 mod action_tick;
 mod bonjour;
 mod consumer;
+#[cfg(all(test, unix))]
+mod fake_agent;
 mod fleet_tick;
 mod inbox;
 mod lock;
 mod logging;
 mod mobile_server;
 mod monitor_tick;
+mod phone;
 mod reindex_requests;
 mod relay_client;
 mod shared_sweep;

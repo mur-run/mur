@@ -172,19 +172,47 @@ agent or worktree always starts from no server. Reproduced with sccache 0.14:
 server started first, 0 in 16. A socket file left behind by a killed server is
 not the cause — `--start-server` succeeds over it.
 
-**Fix** — the agent bash tool now starts the server on the agent's socket
-before any command that runs `cargo` or `sccache`, when nothing is listening
-there. Outside an agent, or with an older runtime, start it once yourself
-with the same environment the build will use:
+**Fix** — the agent bash tool starts the server on the agent's socket before
+any command that names `cargo` or `sccache`, and keeps it up until the command
+ends. This is best effort: when the server does not start within 15 seconds, the
+command runs anyway. It looks only at the command line: a script or `make` that
+calls `cargo` inside is not covered, and neither is a build that goes on in the
+background after the shell of the command has ended. For those, outside an
+agent, or with an older runtime, start it once yourself with the same
+environment the build will use:
 
 ```bash
 sccache --start-server
 cargo nextest run --workspace --no-fail-fast
 ```
 
-`sccache --show-stats` succeeding is a quick check that the server is up. The
-server exits after `SCCACHE_IDLE_TIMEOUT` seconds idle (sccache default 600);
-the agent re-checks before each build, so that needs no action.
+`sccache --show-stats` does not tell you whether a server is up: without one
+it prints zeros and still exits 0.
+
+### Build stops at `whisper-rs-sys` for 10 minutes or more (sccache before 0.18)
+
+**Symptom** — no output and no CPU use while `whisper-rs-sys` builds. The build
+goes on by itself 10 minutes or more later. Seen on macOS.
+
+**Cause** — no sccache server was running when ggml's first C file was
+compiled, so that compile started one from inside `make`. Such a server keeps
+the pipe of make's jobserver open, and `make` waits until the server exits,
+600 s after its last request (#3353; fixed in mozilla/sccache#2841). A server
+started before the build is not always enough: it also exits after 600 s
+without a request, and a local `rustc` does not go through sccache.
+
+**Fix** — update to sccache 0.18 or newer. With an older version, the agent
+bash tool avoids the stall for commands that name `cargo` or `sccache`, because
+it keeps the server up while they run. If that server could not be started, the
+stall can still happen. For a script or `make` that calls
+`cargo` inside, and outside an agent, start the server with a timeout longer
+than the build. In an agent, run both lines as one command. Do not stop the
+server in the same command as a build: the next check can be 3 minutes away.
+
+```bash
+sccache --stop-server   # an error here means none was running
+SCCACHE_IDLE_TIMEOUT=7200 sccache --start-server
+```
 
 ### `ort-sys` build script fails inside a sandbox (ONNX Runtime cache dir)
 

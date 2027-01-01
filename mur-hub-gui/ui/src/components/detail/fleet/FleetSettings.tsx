@@ -97,7 +97,14 @@ export function FleetSettings({ detail, onRefresh, onDelete, focusKnob, onLimits
     return () => {
       live = false;
     };
-  }, [detail.name, detail.loop_cfg?.trigger, detail.loop_cfg?.last_run]);
+  }, [
+    detail.name,
+    detail.loop_cfg?.trigger,
+    // The aggregator refuses a schedule whose finish rule cannot be checked, so
+    // fixing the rule alone changes the answer too.
+    detail.loop_cfg?.done_when,
+    detail.loop_cfg?.last_run,
+  ]);
 
   const loadedDoneWhen = detail.loop_cfg?.done_when ?? "";
   const loadedDonePolicy = parseDonePolicy(loadedDoneWhen);

@@ -114,7 +114,7 @@ fn all_four_readers_agree_on_whether_a_response_closed_the_request() {
         assert_eq!(row.hitl_pending, !closes, "index: {label}");
 
         // 2. the pending-gate listing
-        let open = crate::cmd::channel::pending_hitl_gates(home).unwrap();
+        let open = crate::cmd::channel::pending_hitl_gates(home).unwrap().gates;
         assert_eq!(!open.is_empty(), !closes, "pending list: {label}");
 
         // 3. the fleet rail

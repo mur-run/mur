@@ -299,6 +299,22 @@ async fn undo_restores_trips_and_then_names_the_turn_undo() {
         async move { h.handle(Some(p), &ctx).await }
     };
     let (missing, valid) = (AnswerProof::Missing, AnswerProof::Valid);
+    let open_only = |id: &str| {
+        let p = serde_json::json!({ "hitl_id": id, "open_only": true });
+        let ctx = RequestContext {
+            answer_proof: AnswerProof::Valid,
+            ..RequestContext::none()
+        };
+        let h = &h;
+        async move { h.handle(Some(p), &ctx).await }
+    };
+    // The turn ended after the Hub looked: nothing happens, no trip either.
+    let entry = h.releases.get(&id).unwrap();
+    h.releases.drop_turn("t1");
+    let e = format!("{:?}", open_only(&id).await.unwrap_err());
+    assert!(e.contains(mur_common::hitl::UNDO_NOT_OPEN), "{e}");
+    assert!(!r.store.reviewer_tripped("m").unwrap());
+    h.releases.record(&id, entry);
     assert!(undo(&id, missing).await.is_err(), "needs the owner's proof");
     assert!(undo("nope", valid).await.is_err(), "unknown id is an error");
     assert!(!r.store.reviewer_tripped("m").unwrap());

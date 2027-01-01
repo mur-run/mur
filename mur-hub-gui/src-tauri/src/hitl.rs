@@ -96,16 +96,23 @@ fn answers(reply: &Value) -> Vec<AnsweredView> {
 /// Activity panel — appends a signed HitlResponse to the channel, the same
 /// thing `mur channel approve` does on the CLI. Distinct from
 /// `agent_hitl_respond`, which answers an agent's in-chat tool gate.
+///
+/// Off the main thread: a sync command runs on it, and reading and signing a
+/// large channel log there freezes the window under the button just pressed.
 #[tauri::command]
-pub fn channel_hitl_respond(
+pub async fn channel_hitl_respond(
     channel_id: String,
     hitl_id: String,
     allow: bool,
     reason: Option<String>,
 ) -> Result<(), String> {
-    // `approve` takes `deny`, so invert.
-    mur_core::cmd::channel::approve_as(HUB_SURFACE, &channel_id, &hitl_id, !allow, reason)
-        .map_err(|e| format!("{e:#}"))
+    tokio::task::spawn_blocking(move || {
+        // `approve` takes `deny`, so invert.
+        mur_core::cmd::channel::approve_as(HUB_SURFACE, &channel_id, &hitl_id, !allow, reason)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("respond task failed: {e}"))?
 }
 
 /// One unresolved HITL gate for the Home unified inbox.
@@ -138,27 +145,44 @@ impl From<mur_core::cmd::channel::PendingHitlGate> for HitlRequestView {
     }
 }
 
-/// Pure(ish): list every unresolved HITL gate across all channels. Fail-open:
-/// any read error yields an empty list rather than propagating (the per-agent
-/// chat views remain the authoritative HITL surface; this is a convenience
-/// rollup). Shared by `hitl_pending_list` (Home inbox) and `panel_activities`
-/// (Activities tab, filtered by agent).
+/// The Home inbox's read of every channel.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PendingListView {
+    pub items: Vec<HitlRequestView>,
+    /// Channels that could not be read: `items` says nothing about them.
+    pub unreadable_channels: Vec<String>,
+}
+
+/// Every unresolved HITL gate across all channels.
+fn read_pending() -> Result<PendingListView, String> {
+    mur_core::cmd::channel::pending_hitl_gates(&crate::mur_home_path())
+        .map(|found| PendingListView {
+            items: found.gates.into_iter().map(HitlRequestView::from).collect(),
+            unreadable_channels: found.unreadable_channels,
+        })
+        .map_err(|e| {
+            tracing::warn!("failed to list pending approvals: {e:#}");
+            format!("{e:#}")
+        })
+}
+
+/// [`read_pending`], fail-open: a read error yields an empty list (the
+/// per-agent chat views remain the authoritative HITL surface; this is a
+/// convenience rollup). For `panel_activities` (Activities tab).
 pub fn pending_views() -> Vec<HitlRequestView> {
-    let home = crate::mur_home_path();
-    match mur_core::cmd::channel::pending_hitl_gates(&home) {
-        Ok(gates) => gates.into_iter().map(HitlRequestView::from).collect(),
-        Err(e) => {
-            tracing::warn!("pending_views: failed to fold channels: {e:#}");
-            vec![]
-        }
-    }
+    read_pending().unwrap_or_default().items
 }
 
 /// List every unresolved HITL gate across all channels, for the Home unified
-/// inbox.
+/// inbox. Off the main thread: it reads every channel log, and Home polls it.
+/// A failed read is an error, not an empty list: Home then keeps the cards it
+/// has instead of dropping approvals nobody answered. Channels that could not
+/// be read are named, so Home can do the same for theirs.
 #[tauri::command]
-pub fn hitl_pending_list() -> Result<Vec<HitlRequestView>, String> {
-    Ok(pending_views())
+pub async fn hitl_pending_list() -> Result<PendingListView, String> {
+    tokio::task::spawn_blocking(read_pending)
+        .await
+        .map_err(|e| format!("pending task failed: {e}"))?
 }
 
 #[cfg(test)]

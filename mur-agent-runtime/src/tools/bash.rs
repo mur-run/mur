@@ -349,8 +349,8 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
         // go too: they run, re-export or shadow a builtin before the proved
         // script's first line (#2908).
         crate::tools::bash_env::scrub_proved_env(&mut env, &command, self.ssh.as_ref());
-        // Parallel first compiles race to start the agent's own server (#1860).
-        crate::agent_paths::sccache_server::ensure_for(&command, &env).await;
+        // Compiles must not have to start the agent's own server (#1860, #3353).
+        let sccache = crate::agent_paths::sccache_server::hold_for(&command, &env).await;
         let slot = match super::bash_track::cargo_slot(self.agent.as_ref(), &command, timeout_secs)
             .await
         {
@@ -367,6 +367,7 @@ Call `bash_wait` to wait longer, `bash_kill` to stop it. Pass `timeout_secs: 0` 
                 spool_dir: &spool_dir,
                 vault: self.secrets.clone(),
                 slot,
+                sccache,
             })
             .map_err(|e| match e {
                 crate::tools::bash_jobs::JobError::Spawn(io) => {

@@ -81,6 +81,25 @@ fn import_roundtrip_installs_fleet_and_skill_at_low_trust() {
     );
 }
 
+/// #3312: the import is kept, so it must say that the schedule it brought will
+/// not start the fleet.
+#[test]
+fn import_says_when_the_schedule_it_brought_will_not_start_the_fleet() {
+    let summary = |done_when: &str| {
+        let fleet: Fleet = serde_yaml::from_str(&format!(
+            "name: dev\nchannel_id: fleet-dev\n\
+             loop: {{trigger: 'interval:30m', done_when: '{done_when}'}}\n"
+        ))
+        .unwrap();
+        import_summary(&fleet, &["pm".to_string()])
+    };
+    let refused = summary("");
+    assert!(refused.contains("Missing members: pm"), "{refused}");
+    assert!(refused.contains("schedule will not start it"), "{refused}");
+    assert!(refused.contains("mur fleet set-loop dev"), "{refused}");
+    assert!(!summary("queue-empty").contains("schedule"));
+}
+
 #[test]
 fn import_signed_bundle_reports_signature_verified() {
     // C1 (positive case): a normally signed bundle must report

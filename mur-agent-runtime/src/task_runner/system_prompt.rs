@@ -90,19 +90,6 @@ impl TaskRunner {
 
         self.turn_counter.fetch_add(1, Ordering::Relaxed);
 
-        let ctx_fill = {
-            // `last_input_tokens`, not `cumulative_input_tokens`: the lifetime
-            // total only grows, so it would trip the cutoff on every turn of a
-            // long session.
-            let last_call = self.last_input_tokens.load(Ordering::Relaxed);
-            let max = self
-                .skills_cfg
-                .adaptive
-                .as_ref()
-                .map(|a| a.model_max_context_tokens)
-                .unwrap_or(200_000);
-            context_fill_ratio(last_call, max)
-        };
         // Scope filter: project from the member's cwd repo root (shared detection
         // with the CLI hook); fleet from the turn's `fleet-<name>` channel id,
         // threaded in by the `channel/delegate` handler. Fleet- and project-scoped
@@ -117,7 +104,6 @@ impl TaskRunner {
             &skills.loaded,
             &self.skills_cfg,
             &self.memory_cfg,
-            ctx_fill,
             active_fleet,
             active_project.as_deref(),
             active_team,
@@ -204,6 +190,7 @@ impl TaskRunner {
         };
         let mut turn_ctx = ctx.clone();
         turn_ctx.turn_id = self.turn_counter.load(Ordering::Relaxed);
+        turn_ctx.task_id = Some(turn.to_string());
         let view = PromptView {
             system: Some(system.to_string()),
             messages: vec![serde_json::json!({"role": input.role, "content": text_of(input)})],

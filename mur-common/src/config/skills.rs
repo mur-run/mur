@@ -25,7 +25,6 @@ pub struct SkillsConfig {
     pub max_skills_in_prompt: usize,
     pub max_total_tokens: usize,
     pub priority_order: Vec<String>,
-    pub adaptive: Option<AdaptiveSkillsConfig>,
 
     /// When true (default), LLM-authored skills cannot auto-promote past
     /// `Emerging` until a human curates them (amendment A1). Set false to
@@ -65,7 +64,6 @@ impl Default for SkillsConfig {
             max_skills_in_prompt: 5,
             max_total_tokens: 2000,
             priority_order: vec!["agent".into(), "global".into()],
-            adaptive: Some(AdaptiveSkillsConfig::default()),
             require_human_curation_before_stable: default_require_human_curation(),
             lifecycle: SkillLifecycleConfig::default(),
             auto_upgrade: default_auto_upgrade(),
@@ -145,27 +143,6 @@ impl Default for SkillLifecycleConfig {
             archive_destroy_grace_days: 30,
             note_rule_half_life_factor: crate::skill::lifecycle::NOTE_RULE_HALF_LIFE_FACTOR,
             note_fact_half_life_factor: crate::skill::lifecycle::NOTE_FACT_HALF_LIFE_FACTOR,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AdaptiveSkillsConfig {
-    pub context_fill_decay: f64,
-    pub min_remaining_context_ratio: f64,
-    /// Model max context window in tokens. Used to compute
-    /// `context_fill_ratio = cumulative_input_tokens / model_max_context_tokens`.
-    /// Default 200_000 (Claude 3.5/4.x).
-    pub model_max_context_tokens: u64,
-}
-
-impl Default for AdaptiveSkillsConfig {
-    fn default() -> Self {
-        Self {
-            context_fill_decay: 1.5,
-            min_remaining_context_ratio: 0.20,
-            model_max_context_tokens: 200_000,
         }
     }
 }
@@ -446,7 +423,6 @@ mod skills_config_tests {
         let cfg: Config = serde_yaml_ng::from_str("{}").unwrap();
         assert_eq!(cfg.skills.max_skills_in_prompt, 5);
         assert_eq!(cfg.skills.max_total_tokens, 2000);
-        assert!(cfg.skills.adaptive.is_some());
     }
 
     #[test]
@@ -468,15 +444,20 @@ mod skills_config_tests {
         assert_eq!(cfg.skills.dev_discipline_index, DevDisciplineIndex::Always);
     }
 
-    /// `recent_fire_boost_turns` is gone (#3290). A config that still sets it
-    /// must load, with the settings next to it intact.
+    /// `skills.adaptive` is gone: first `recent_fire_boost_turns` (#3290),
+    /// then the rest of the block (#3316). A saved config spells out every
+    /// default, so most still have it. It must load, with the settings next
+    /// to it intact.
     #[test]
-    fn a_config_that_still_sets_the_removed_fire_boost_loads() {
+    fn a_config_that_still_has_the_removed_adaptive_block_loads() {
         let cfg: Config = serde_yaml_ng::from_str(
-            "skills:\n  adaptive:\n    recent_fire_boost_turns: 5\n    min_remaining_context_ratio: 0.3\n",
+            "skills:\n  max_skills_in_prompt: 7\n  adaptive:\n    context_fill_decay: 1.5\n    \
+             min_remaining_context_ratio: 0.2\n    recent_fire_boost_turns: 5\n    \
+             model_max_context_tokens: 200000\n  auto_upgrade: false\n",
         )
         .unwrap();
-        let adaptive = cfg.skills.adaptive.unwrap();
-        assert_eq!(adaptive.min_remaining_context_ratio, 0.3);
+        assert_eq!(cfg.skills.max_skills_in_prompt, 7);
+        assert!(!cfg.skills.auto_upgrade);
+        assert_eq!(cfg.skills.max_total_tokens, 2000);
     }
 }

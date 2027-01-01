@@ -15,12 +15,17 @@ use mur_common::config::{MemoryConfig, SkillsConfig};
 use mur_common::skill::loader::LoadedSkill;
 use mur_common::skill::types::{Category, HostId, Priority};
 
+mod memory;
+
 /// Heading of the Required-memory block. Pinned instructions outrank the
 /// persona's defaults; saying so in the prompt is what lets the model resolve
 /// a conflict (e.g. persona "mirror the user's language" vs a pinned
 /// "always reply in zh-TW") in the user's favour.
 pub(crate) const REQUIRED_HEADER: &str = "Permanent instructions (pinned by the user; \
      these OVERRIDE any conflicting default in your persona or style rules)";
+
+/// Smallest room the skill lines get, whatever `skills.max_total_tokens` says.
+const MIN_SKILL_LINE_ROOM: usize = 100;
 
 fn priority_val(p: &Priority) -> u8 {
     match p {
@@ -35,34 +40,26 @@ fn priority_val(p: &Priority) -> u8 {
 pub struct InjectionResult {
     pub system_addendum: String,
     pub injected_names: Vec<String>,
-    pub budget_skipped: bool,
 }
 
-// ponytail: 8 args, one over clippy's threshold. The honest fix is bundling
-// `active_fleet`/`active_project`/`active_team` into one `Scope` struct — they
-// always travel together — but that is mechanical churn across every call site
-// and belongs in its own commit, not this bug fix.
-#[allow(clippy::too_many_arguments)]
+/// What goes into the system prompt from the skills and memories on disk.
+///
+/// The result depends on those, the two configs and where the turn runs, and
+/// on nothing about the conversation: not its length, not what fired in it.
+/// The text sits in front of the history in the cached prompt prefix, so a
+/// line that comes or goes makes the next turn write the whole conversation
+/// to the cache again (#3290, #3316). The most it can add is
+/// `skills.max_total_tokens` bytes and the memory limits, which is small
+/// beside one such write.
 pub fn inject_layer2(
     skills: &[LoadedSkill],
     cfg: &SkillsConfig,
     mem: &MemoryConfig,
-    context_fill_ratio: f64,
     active_fleet: Option<&str>,
     active_project: Option<&str>,
     active_team: Option<&str>,
     session_dir: Option<&std::path::Path>,
 ) -> InjectionResult {
-    // Adaptive cutoff: when remaining context is too small, shed skills and
-    // BestEffort memories — but NEVER Required ones. This used to be an early
-    // `return`, placed before the Required split, so a long-lived runner
-    // (whose `cumulative_input_tokens` never resets) silently lost every
-    // permanent instruction once it crossed the threshold (plan invariant 2).
-    let budget_skipped = cfg
-        .adaptive
-        .as_ref()
-        .is_some_and(|ad| 1.0 - context_fill_ratio < ad.min_remaining_context_ratio);
-
     // Host + scope + not-on-demand. Split below into memories (always-on) and
     // trigger-gated skills.
     let visible: Vec<&LoadedSkill> = skills
@@ -111,23 +108,15 @@ pub fn inject_layer2(
     // reader of the policy tag; never match the tag inline here.
     //
     // Required means injection, NOT model compliance (plan invariant 4).
-    let (required, mut notes): (Vec<&LoadedSkill>, Vec<&LoadedSkill>) =
+    let (required, notes): (Vec<&LoadedSkill>, Vec<&LoadedSkill>) =
         all_notes.into_iter().partition(|s| {
             mur_common::skill::lifecycle::injection_policy(&s.manifest)
                 == Some(mur_common::skill::lifecycle::InjectionPolicy::Required)
         });
 
-    // Only BestEffort competes for the capped slots (plan invariant 1).
-    // ponytail: capped by max_in_prompt, same as skills; give notes
-    // their own config knob only if a real memory list starves.
-    notes.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut mem_dropped = notes.len().saturating_sub(mem.max_in_prompt);
-    notes.truncate(mem.max_in_prompt);
-    if budget_skipped {
-        // Disclosed below as "N more not shown" — no silent caps.
-        mem_dropped += notes.len();
-        notes.clear();
-    }
+    // Only BestEffort competes for the limited room (plan invariant 1).
+    let mem_saved = notes.len();
+    let memories = memory::select(notes, mem);
 
     // Filter: must have at least one `SessionStart` trigger that fires here
     // (`workspace_markers` gate it on the session's working directory).
@@ -142,85 +131,55 @@ pub fn inject_layer2(
         })
         .collect();
 
-    // Sort: trust desc, then priority asc, then name for determinism. Never by
-    // what happened in the conversation: this list is part of the cached prompt
-    // prefix, so a skill that moves, or pushes another one past the cut below,
-    // makes the next turn write the whole history to the cache again (#3290).
+    // Sort: trust desc, then priority desc, then name for determinism. Slots
+    // and room are handed out from the front, so `critical` has to come before
+    // `low` (#3317). Never by what happened in the conversation: this list is
+    // part of the cached prompt prefix, so a skill that moves, or pushes
+    // another one past the cut below, makes the next turn write the whole
+    // history to the cache again (#3290).
     candidates.sort_by(|a, b| {
         b.trust
             .cmp(&a.trust)
             .then_with(|| {
-                priority_val(&a.manifest.priority).cmp(&priority_val(&b.manifest.priority))
+                priority_val(&b.manifest.priority).cmp(&priority_val(&a.manifest.priority))
             })
             .then_with(|| a.name.cmp(&b.name))
     });
 
     candidates.truncate(cfg.max_skills_in_prompt);
-    if budget_skipped {
-        candidates.clear();
-    }
 
-    // Adaptive token budget (char-based proxy).
-    let budget = cfg
-        .adaptive
-        .as_ref()
-        .map(|ad| {
-            let remaining = 1.0 - context_fill_ratio;
-            ((cfg.max_total_tokens as f64) * remaining.powf(ad.context_fill_decay)) as usize
-        })
-        .unwrap_or(cfg.max_total_tokens)
-        .max(100);
+    // Room for the skill lines, in bytes of text despite the setting's name.
+    let budget = cfg.max_total_tokens.max(MIN_SKILL_LINE_ROOM);
 
     let mut spent = 0usize;
     let mut names = Vec::new();
 
-    // Memories draw on their OWN character budget. Sharing the skill budget
-    // would mean saving a memory silently evicts a bound skill.
-    let mut mem_spent = 0usize;
-    let mut mem_lines = Vec::new();
-
-    let note_body = |s: &LoadedSkill| -> String {
-        let body = s
-            .manifest
-            .content
-            .note
-            .as_deref()
-            .unwrap_or(&s.manifest.content.r#abstract);
-        format!("- {}: {}", s.name, body.trim())
-    };
-
     // Required first and unconditionally: no top-K, no char cap, no sort.
-    // Every Required memory is injected or none is (plan invariant 2) — the
-    // `max_chars` `continue` below must never be reachable for Required, or a
-    // permanent instruction would be silently dropped, which is exactly the
-    // failure this split exists to remove.
+    // Every Required memory is injected or none is (plan invariant 2), so
+    // `memory::select` never sees one: a permanent instruction it left out
+    // would be silently dropped, the failure this split exists to remove.
     //
-    // Required is a FIXED reservation: it is spent before BestEffort, so
-    // BestEffort yields to Required and never the reverse (plan §5).
+    // Required is a FIXED reservation with its own limit, checked before a
+    // turn is sent (`mur_compress::memory_budget`). It is not charged to
+    // `memory.max_chars` as well: pinning a few instructions then left no room
+    // for any other memory.
     let mut req_lines = Vec::new();
     for s in &required {
-        let line = note_body(s);
-        mem_spent += line.len() + 1;
-        req_lines.push(line);
+        req_lines.push(memory::full_line(s));
         names.push(s.name.clone());
     }
 
-    for s in notes {
-        let line = note_body(s);
-        if mem_spent + line.len() + 1 > mem.max_chars {
-            mem_dropped += 1;
-            continue;
-        }
-        mem_spent += line.len() + 1;
-        mem_lines.push(line);
-        names.push(s.name.clone());
-    }
+    // Memories have their OWN room. Sharing the skill budget would mean saving
+    // a memory silently evicts a bound skill.
+    let mem_dropped = mem_saved - memories.names.len();
+    let mut mem_lines = memories.lines;
+    names.extend(memories.names);
     // No silent caps: a memory the user saved and cannot see in the prompt is
     // indistinguishable from one that was never saved.
     if mem_dropped > 0 {
         mem_lines.push(format!(
-            "- ({mem_dropped} more memories not shown here — the user can list \
-             them all with /memories)"
+            "- ({mem_dropped} more memories not shown here — `recall` searches them, \
+             if you have that tool; the user can list them all with /memories)"
         ));
     }
 
@@ -240,10 +199,7 @@ pub fn inject_layer2(
         names.push(s.name.clone());
     }
     if lines.is_empty() && mem_lines.is_empty() && req_lines.is_empty() {
-        return InjectionResult {
-            budget_skipped,
-            ..Default::default()
-        };
+        return InjectionResult::default();
     }
     let mut system_addendum = String::new();
     if !lines.is_empty() {
@@ -275,9 +231,10 @@ pub fn inject_layer2(
     InjectionResult {
         system_addendum,
         injected_names: names,
-        budget_skipped,
     }
 }
 
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod tests;

@@ -261,6 +261,10 @@ fn add_succeeds_when_the_probe_is_unknown_for_a_non_credential_reason() {
     )
     .unwrap();
     assert!(out.contains("probe: unknown"), "{out}");
+    assert!(
+        out.contains("warning: the first check got no answer: "),
+        "the reason must be shown, not only the outcome: {out}"
+    );
     let list = go(
         d.path(),
         MonitorAction::List {

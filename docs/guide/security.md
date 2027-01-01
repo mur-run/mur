@@ -474,8 +474,10 @@
   destructive command, a yes
   MUR still remembers counts too. Outside a review session, MUR also remembers
   a no to a destructive command for 7 days and does not ask about that command
-  again in that time, so the question then gives the
+  again in that time. When the question names that command, it also gives the
   `mur agent hitl <agent> forget <hash>` to run if you want to allow it sooner.
+  If several requests were refused, the question names only one, and one that a
+  rule or a failed check stopped comes first.
   A request that a safety rule stopped, or that
   MUR could not check because the safety check failed, counts as refused as well.
   You are not asked about that request while this lasts. To end those questions,

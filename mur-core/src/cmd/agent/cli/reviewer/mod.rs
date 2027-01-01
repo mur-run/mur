@@ -45,14 +45,16 @@ pub(crate) struct OnState {
     pub(crate) pending: usize,
     /// Model failures in a row. Losing it on exit only delays a trip.
     failures: u32,
-    /// Gates the reviewer said did not match the request.
-    mismatches: HashSet<String>,
+    /// Gates the reviewer said did not match the request, by the model that
+    /// said it.
+    mismatches: HashMap<String, String>,
     tripped: bool,
 }
 
 impl OnState {
-    pub(crate) fn note_mismatch(&mut self, hitl_id: &str) {
-        self.mismatches.insert(hitl_id.to_string());
+    pub(crate) fn note_mismatch(&mut self, hitl_id: &str, model: &str) {
+        self.mismatches
+            .insert(hitl_id.to_string(), model.to_string());
     }
 }
 
@@ -88,6 +90,9 @@ pub struct ReviewerSession {
     /// The mode that actually runs, after [`config::mode_in_force`].
     pub mode: ReviewerMode,
     pub config: Option<ReviewerConfig>,
+    /// Set by [`ReviewerSession::for_tui`]: [`ReviewerSession::refresh`] reads
+    /// the mode and model from disk again.
+    follows_disk: bool,
     /// task_id -> who wrote that turn's opening text.
     origins: HashMap<String, TurnOrigin>,
     /// task_id -> the trusted messages of that turn, for `Keystroke` turns
@@ -133,6 +138,7 @@ impl ReviewerSession {
     ) -> (Self, Option<String>) {
         let mut s = Self {
             enabled: true,
+            follows_disk: true,
             ..Self::default()
         };
         let Ok((_, profile)) = crate::cmd::agent::load_profile_at(home, agent) else {
@@ -143,6 +149,30 @@ impl ReviewerSession {
         s.mode = mode;
         s.config = cfg;
         (s, why)
+    }
+
+    /// Read the mode and model again. Called before every gate, so a switch to
+    /// `off` (in the Hub, or by editing the profile) stops an open chat from
+    /// sending anything more to the model. Settings that cannot be read are
+    /// `off`: they may say so.
+    pub fn refresh(&mut self, home: &Path, agent: &str) {
+        if !self.follows_disk {
+            return;
+        }
+        let cfg = crate::cmd::agent::hitl_reviewer::configured(home, agent).unwrap_or_else(|e| {
+            tracing::warn!("reviewer is off, its settings cannot be read: {e:#}");
+            None
+        });
+        let model = |c: &Option<ReviewerConfig>| c.as_ref().and_then(|c| c.model.clone());
+        if model(&cfg) != model(&self.config) {
+            // What this session counted was about the other model. The signed
+            // trips are read again for the new one.
+            self.on.tripped = false;
+            self.on.failures = 0;
+            self.shadow.facts = Default::default();
+        }
+        self.mode = config::mode_in_force(cfg.as_ref(), home).0;
+        self.config = cfg;
     }
 
     /// Record who opened `task_id`. Only a `Keystroke` turn keeps its text.

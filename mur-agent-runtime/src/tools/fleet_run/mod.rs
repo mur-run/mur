@@ -91,7 +91,7 @@ cost_usd) and by `mur fleet stop`."
                     },
                     "goal": {
                         "type": "string",
-                        "description": "This run's goal, used in place of the fleet's standing goal for this run only (fleet.yaml is not changed). The fleet loops until the router converges on it or a limit trips. For deep-research: the research question."
+                        "description": "This run's goal, used in place of the fleet's standing goal for this run only (fleet.yaml is not changed). The fleet loops until the router converges on it or a limit trips; a `done_when: queue-empty` fleet runs it once. For deep-research: the research question."
                     },
                     "job": {
                         "type": "string",

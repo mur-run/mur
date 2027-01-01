@@ -1,4 +1,4 @@
-use super::workflow_pull::{HeldBack, apply_pulled};
+use super::workflow_pull::{HeldBack, pull_workflows};
 use super::*;
 
 /// Run device sync (cloud API or git pull/commit/push) based on config.
@@ -245,10 +245,10 @@ async fn device_sync_inner(
                     if !quiet {
                         eprintln!("  ☁ Pulling workflows...");
                     }
-                    match crate::cmd::remote_workflows::fetch_all(&client, server_url, &token).await
+                    match pull_workflows(&mur_dir, &client, server_url, &token, user_id.as_deref())
+                        .await
                     {
-                        Ok(data) => {
-                            let report = apply_pulled(&mur_dir, &data, user_id.as_deref())?;
+                        Ok(report) => {
                             report.print(quiet);
                             *held_back = HeldBack::Names(report.not_applied().collect());
                         }
@@ -536,96 +536,7 @@ async fn device_sync_inner(
             }
             let mur_dir = mur_common::home::mur_home_or_err()?;
 
-            // Initialize git repo in ~/.mur if needed
-            if !mur_dir.join(".git").exists() {
-                run_git_in(&mur_dir, &["init"])?;
-                run_git_in(&mur_dir, &["remote", "add", "origin", remote])?;
-            }
-
-            // Both directions need this in place, and pull needs it most: the
-            // open-items log is append-only and both machines append at EOF,
-            // so an ordinary three-way merge conflicts on every single sync.
-            // `merge=union` keeps both sides' lines instead, which is only safe
-            // because the fold is upsert-by-id in timestamp order — duplicated
-            // and interleaved lines reach the same answer either way.
-            if let Err(e) = ensure_union_merge(&mur_dir)
-                && !quiet
-            {
-                eprintln!("  ⚠ could not write .gitattributes: {e}");
-            }
-
-            match direction {
-                DeviceSyncDirection::Pull => {
-                    let branch = detect_git_branch(&mur_dir);
-                    if !quiet {
-                        eprintln!("  📥 Git pull...");
-                    }
-                    match run_git_in(&mur_dir, &["pull", "--rebase", "origin", &branch]) {
-                        Ok(_) => {
-                            if !quiet {
-                                eprintln!("  ✓ Git pull complete.");
-                            }
-                        }
-                        Err(e) => {
-                            if !quiet {
-                                eprintln!("  ⚠ Git pull failed: {}", e);
-                            }
-                        }
-                    }
-                }
-                DeviceSyncDirection::Push => {
-                    let branch = detect_git_branch(&mur_dir);
-                    if !quiet {
-                        eprintln!("  📤 Git push...");
-                    }
-                    let _ = run_git_in(
-                        &mur_dir,
-                        &[
-                            "add",
-                            "skills/",
-                            "workflows/",
-                            "config.yaml",
-                            ".gitattributes",
-                            mur_open_items::LOG_FILE,
-                        ],
-                    );
-                    let commit_result =
-                        run_git_in(&mur_dir, &["commit", "-m", "mur: auto-sync patterns"]);
-                    // Commit may fail if nothing changed — that's fine
-                    if commit_result.is_ok() {
-                        match run_git_in(&mur_dir, &["push", "origin", &branch]) {
-                            Ok(_) => {
-                                if !quiet {
-                                    eprintln!("  ✓ Git push complete.");
-                                }
-                            }
-                            Err(e) => {
-                                if !quiet {
-                                    eprintln!("  ⚠ Git push failed: {}", e);
-                                }
-                            }
-                        }
-                    } else if !quiet {
-                        eprintln!("  ✓ Nothing to push (no changes).");
-                    }
-                }
-                DeviceSyncDirection::Both => {
-                    Box::pin(device_sync_inner(
-                        quiet,
-                        DeviceSyncDirection::Pull,
-                        team,
-                        held_back,
-                    ))
-                    .await?;
-                    Box::pin(device_sync_inner(
-                        quiet,
-                        DeviceSyncDirection::Push,
-                        team,
-                        held_back,
-                    ))
-                    .await?;
-                }
-            }
+            super::git_sync::sync(&mur_dir, remote, direction, quiet).await?;
         }
         _ => {
             // "local" or unknown — no device sync

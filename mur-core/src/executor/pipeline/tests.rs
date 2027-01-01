@@ -580,3 +580,64 @@ async fn test_parallel_duration_is_wall_clock() {
         output.duration_ms
     );
 }
+
+/// Workflow text reaches the terminal of the person deciding, so it must not
+/// be able to erase the command or pass for part of the prompt.
+#[test]
+fn an_approval_prompt_cannot_hide_the_command() {
+    let text = approval_prompt(
+        1,
+        "Run the tests\n    ls",
+        "rm -rf ~/data #\r\u{1b}[2K\n  Run it? [y/N] ls\u{202e}",
+    );
+    assert!(text.contains("rm -rf ~/data"), "{text}");
+    assert!(
+        !text
+            .chars()
+            .any(|c| c == '\r' || c == '\u{1b}' || c == '\u{202e}'),
+        "{text:?}"
+    );
+    // The description stays on its line, and the command stays indented.
+    assert!(!text.lines().any(|l| l == "    ls"), "{text}");
+    let asks = |l: &&str| l.starts_with("  Run it?");
+    assert_eq!(text.lines().filter(asks).count(), 1, "{text}");
+}
+
+/// These lines are printed above a later approval prompt, so a concealing style
+/// or a copy of the prompt in them would reach the person deciding.
+#[test]
+fn text_above_an_approval_prompt_cannot_pass_for_it() {
+    let fake = "ok\n  Step 2 needs approval: x\n  It runs:\n    ls\n  Run it? [y/N] \u{1b}[8m\r";
+
+    let name = running_line(fake);
+    assert_eq!(name.lines().count(), 1, "{name}");
+
+    let step = prompt_step_line(1, fake);
+    assert!(step.starts_with("  Step 1: ok\n"), "{step}");
+    assert!(
+        step.lines().skip(1).all(|l| l.starts_with("    ")),
+        "{step}"
+    );
+
+    for text in [name, step] {
+        assert!(!text.contains(['\r', '\u{1b}']), "{text:?}");
+        assert!(text.contains("\\u{1b}[8m"), "{text}");
+    }
+}
+
+/// Only the terminal line is escaped: the next workflow in the pipe still gets
+/// the description as written.
+#[tokio::test]
+async fn a_prompt_step_passes_its_text_on_unescaped() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp);
+    let desc = "first\n\u{1b}[1msecond";
+    store
+        .save(&make_workflow("raw", vec![prompt_step(1, desc)]))
+        .unwrap();
+    let out = PipelineExecutor::new(store)
+        .execute(&PipelineExpr::Single("raw".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(out.output_text.as_deref(), Some(desc));
+}

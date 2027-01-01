@@ -19,10 +19,10 @@ use mur_compress::memory_budget::{
 /// separator overhead — never bare `content`".
 ///
 /// The expected value is a known-good literal taken from the production note
-/// builder in `mur-agent-runtime/src/skills/injector.rs`, which renders each
-/// memory as `- {name}: {body}`. If that format ever changes, this test must
-/// change with it: it is the contract that write-time projection and runtime
-/// injection measure the SAME string.
+/// builder, `full_line` in `mur-agent-runtime/src/skills/injector/memory.rs`,
+/// which renders each memory as `- {name}: {body}`. If that format ever
+/// changes, this test must change with it: it is the contract that write-time
+/// projection and runtime injection measure the SAME string.
 #[test]
 fn render_for_injection_matches_the_production_note_line() {
     assert_eq!(

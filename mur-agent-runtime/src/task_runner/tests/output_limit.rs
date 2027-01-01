@@ -1,6 +1,6 @@
 use super::*;
 use crate::llm::stub::SequenceLlm;
-use crate::llm::{LlmClient, LlmError, LlmRequest, LlmResponse, RichMessage};
+use crate::llm::{LlmClient, LlmError, LlmRequest, LlmResponse, RichMessage, StopReason};
 use crate::task_runner::output_limit::CUT_OFF_LIMIT;
 
 /// Plays a script, knows its ceiling, and keeps the requests it was sent.
@@ -129,4 +129,36 @@ async fn only_an_attended_reply_carries_the_notice() {
         let notices = shown.matches("cut off at the model's output limit").count();
         assert_eq!(notices, usize::from(attended), "{shown}");
     }
+}
+
+/// A full context window leaves the same unusable or partial reply behind.
+#[tokio::test]
+async fn a_full_context_window_is_handled_like_a_cut_off() {
+    let full = |resp: LlmResponse| LlmResponse {
+        stop_reason: StopReason::ContextFull,
+        ..resp
+    };
+    let script = vec![
+        full(truncated_tool_call_response("t")),
+        full(truncated_thinking_only_response()),
+        full(truncated_text_response("half")),
+    ];
+    let (task, seen) = run(script, true).await;
+    let last = |i: usize| text(seen[i].messages.last().unwrap()).to_string();
+    assert!(last(1).contains("middle of a tool call"), "{}", last(1));
+    assert!(last(2).contains("on thinking"), "{}", last(2));
+    let marked = format!("half{}", crate::llm::MAX_TOKENS_TRUNCATION_MARKER);
+    let shown = reply(&task);
+    assert!(shown.contains(&marked), "{shown}");
+    assert!(shown.contains("stopped at max_tokens"), "{shown}");
+    assert_eq!(task.usage.unwrap()["truncated"], true);
+
+    // The path without tools handles replies on its own.
+    let plain = SequenceLlm::new(vec![full(truncated_text_response("half"))]);
+    let runner = TaskRunner::with_llm(Arc::new(plain));
+    let outcome = runner.run_sync(loop_spec("go")).await;
+    let TaskOutcome::Completed(task) = outcome else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert!(reply(&task).contains(&marked), "{}", reply(&task));
 }

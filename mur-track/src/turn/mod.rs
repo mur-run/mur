@@ -12,6 +12,7 @@
 //! further, and a file the turn reverted to clean is still reported, so
 //! `promote` carries that reversal into the project.
 
+use crate::tree_path::{blocking_parent, files_below, is_real_dir};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -51,7 +52,7 @@ mod tests;
 
 /// Where tracks live, under the project root. Shared with the fleet backend
 /// so one `.gitignore` line covers both.
-pub const WORKTREES_DIR: &str = ".worktrees";
+pub use mur_common::worktree::WORKTREES_DIR;
 
 /// Name prefix of every runtime-created turn track. Reclaim relies on it to
 /// tell a half-created turn track (no base file yet) from a hand-made
@@ -254,7 +255,7 @@ impl TurnTrack {
             if !now.contains_key(rel) {
                 // Clean in the track now. Changed by the turn unless it is
                 // byte-identical to what the base recorded.
-                let current = fingerprint_path(&self.path.join(rel))?;
+                let current = fingerprint_at(&self.path, rel)?;
                 if &current != base_hash {
                     out.push(rel.clone());
                 }
@@ -278,27 +279,69 @@ impl TurnTrack {
     pub fn promote(&self) -> Result<PromoteOutcome> {
         let files = self.diff_files()?;
         self.check_promotable(&files)?;
+        // Before the first write: a copy that fails later has already removed
+        // the project's file.
+        for rel in &files {
+            if blocking_parent(&self.path, rel).is_none() {
+                check_copyable(&self.path.join(rel))?;
+            }
+        }
         let project_dirty = fingerprint_dirty(&self.project)?;
         let mut out = PromoteOutcome::default();
+        // Clean at create: changed iff it is dirty now.
+        let moved = |rel: &Path, now: &Option<String>| match self.base.get(rel) {
+            Some(base) => now != base,
+            None => project_dirty.contains_key(rel),
+        };
+        let turn_files: HashSet<PathBuf> = files.iter().cloned().collect();
         for rel in files {
             let src = self.path.join(&rel);
             let dst = self.project.join(&rel);
-            let project_now = fingerprint_path(&dst)?;
-            let project_moved = match self.base.get(&rel) {
-                Some(base) => &project_now != base,
-                // Clean at create: changed iff it is dirty now.
-                None => project_dirty.contains_key(&rel),
-            };
-            if project_moved {
-                if project_now == fingerprint_path(&src)? {
+            // Sorted, so a parent comes first. The project kept what it has
+            // there, and that need not be a directory.
+            if out.conflicts.iter().any(|c| rel.starts_with(c)) {
+                out.conflicts.push(rel);
+                continue;
+            }
+            let wanted = fingerprint_at(&self.path, &rel)?;
+            // Never through a symlink: that can write or delete outside the
+            // project.
+            if blocking_parent(&self.project, &rel).is_some() {
+                if wanted.is_none() {
                     out.promoted.push(rel);
                 } else {
                     out.conflicts.push(rel);
                 }
                 continue;
             }
-            match std::fs::symlink_metadata(&src) {
-                Ok(_) => {
+            let project_now = fingerprint_at(&self.project, &rel)?;
+            if moved(&rel, &project_now) {
+                if project_now == wanted {
+                    out.promoted.push(rel);
+                } else {
+                    out.conflicts.push(rel);
+                }
+                continue;
+            }
+            // Replacing a directory removes all of it, so all of it has to be
+            // what the turn saw: not an ignored file, not a newer edit.
+            if is_real_dir(&dst) {
+                let mut keep = false;
+                for file in files_below(&self.project, &rel)? {
+                    if !turn_files.contains(&file)
+                        || moved(&file, &fingerprint_at(&self.project, &file)?)
+                    {
+                        keep = true;
+                        break;
+                    }
+                }
+                if keep {
+                    out.conflicts.push(rel);
+                    continue;
+                }
+            }
+            match wanted {
+                Some(_) => {
                     if let Some(parent) = dst.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -309,7 +352,7 @@ impl TurnTrack {
                     }
                     copy_entry(&src, &dst)?;
                 }
-                Err(_) => {
+                None => {
                     if std::fs::symlink_metadata(&dst).is_ok() {
                         remove_any(&dst)?;
                     }
@@ -343,7 +386,10 @@ impl TurnTrack {
         }
         let deleted = files
             .iter()
-            .filter(|rel| std::fs::symlink_metadata(self.path.join(rel)).is_err())
+            .filter(|rel| {
+                blocking_parent(&self.path, rel).is_some()
+                    || std::fs::symlink_metadata(self.path.join(rel)).is_err()
+            })
             .count();
         if deleted < MASS_DELETE_MIN {
             return Ok(());
@@ -646,10 +692,19 @@ fn fingerprint_dirty(root: &Path) -> Result<BaseState> {
         {
             continue;
         }
-        let hash = fingerprint_path(&root.join(&rel))?;
+        let hash = fingerprint_at(root, &rel)?;
         state.insert(rel, hash);
     }
     Ok(state)
+}
+
+/// [`fingerprint_path`] of `rel` in the tree at `root`; `None` below a parent
+/// that is not a directory.
+fn fingerprint_at(root: &Path, rel: &Path) -> Result<Option<String>> {
+    if blocking_parent(root, rel).is_some() {
+        return Ok(None);
+    }
+    fingerprint_path(&root.join(rel))
 }
 
 /// SHA-256 of a file's bytes (or a symlink's target); `None` when absent.
@@ -672,7 +727,31 @@ fn fingerprint_path(p: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", h.finalize())))
 }
 
-/// Copy one non-directory entry, preserving symlinks as symlinks.
+/// Refuse what [`copy_entry`] cannot reproduce. A missing `from` is a deletion.
+fn check_copyable(from: &Path) -> Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(from) else {
+        return Ok(());
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        #[cfg(not(unix))]
+        bail!("symlinks in a turn track are unsupported on this platform");
+    } else if kind.is_dir() {
+        // git does not list what is inside one, so it would arrive empty.
+        if std::fs::symlink_metadata(from.join(".git")).is_ok() {
+            bail!(
+                "{} is a nested git repository; it cannot be promoted",
+                from.display()
+            );
+        }
+    } else if !kind.is_file() {
+        bail!("{} is not a regular file", from.display());
+    }
+    Ok(())
+}
+
+/// Copy one entry, preserving symlinks as symlinks. A directory is only
+/// created: the files in it are entries of their own.
 fn copy_entry(from: &Path, to: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
@@ -681,6 +760,8 @@ fn copy_entry(from: &Path, to: &Path) -> Result<()> {
             .with_context(|| format!("symlink {}", to.display()))?;
         #[cfg(not(unix))]
         bail!("symlinks in a turn track are unsupported on this platform");
+    } else if meta.is_dir() {
+        std::fs::create_dir(to).with_context(|| format!("create {}", to.display()))?;
     } else {
         std::fs::copy(from, to).with_context(|| format!("copy {}", from.display()))?;
     }

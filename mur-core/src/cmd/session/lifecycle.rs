@@ -61,7 +61,7 @@ pub(crate) async fn cmd_session_stop(_analyze: bool, _reflect: bool) -> Result<(
                 )
                 .await
             {
-                eprintln!("  ⚠ Auto-push failed: {}", e);
+                eprintln!("  ⚠ Auto-push failed: {e:#}");
             }
 
             // Interactive post-session menu (only in terminal)

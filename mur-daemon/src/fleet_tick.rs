@@ -11,11 +11,17 @@
 //! grammar as agent lifecycle schedules. A cron fleet fires on the NEXT
 //! schedule boundary after it is first seen (a baseline is stamped on first
 //! sight), never spuriously on enable.
+//!
+//! Nobody watches these runs, so a fleet is started only when its `done_when`
+//! is one the loop can check itself (`marker:<TEXT>` or `queue-empty`, #3312).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use chrono::{Local, TimeZone, Utc};
+use mur_core::cmd::fleet::done_policy::autorun_refusal;
 use mur_core::cmd::fleet::loop_run::parse_duration;
 use mur_core::cmd::fleet::store;
 
@@ -135,6 +141,7 @@ pub fn due_fleets(mur_home: &Path, now_unix: u64) -> Result<Vec<String>> {
             Err(_) => true, // fail-closed
         };
         if bounded
+            && autorun_refusal(&fleet).is_none()
             && is_due(trigger, read_last_run(mur_home, &name), now_unix)
             && !mur_core::cmd::fleet::control::is_stopped(mur_home, &name)
             // A paused fleet is waiting for an operator's `resume`; a fresh
@@ -147,6 +154,42 @@ pub fn due_fleets(mur_home: &Path, now_unix: u64) -> Result<Vec<String>> {
         }
     }
     Ok(due)
+}
+
+/// The scheduled fleets this daemon has already said it will not start, with
+/// the reason it gave.
+static REFUSED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Fleets that will not auto-run because of their `done_when` and whose reason
+/// is not in `told` yet. A refused `interval:` fleet stays due, so reporting it
+/// on every tick would fill the log.
+///
+/// `told` is left holding exactly the fleets refused now, so one that is fixed
+/// and later breaks again is reported again. A fleet that cannot be read on
+/// this tick keeps its entry, because that says nothing about its `done_when`.
+/// A stopped fleet is left out: the operator already knows it does not run.
+fn newly_refused(mur_home: &Path, told: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
+    let Ok(names) = store::list_fleets(mur_home) else {
+        return Vec::new();
+    };
+    let refused: BTreeMap<String, String> = names
+        .into_iter()
+        .filter(|name| !mur_core::cmd::fleet::control::is_stopped(mur_home, name))
+        .filter_map(|name| {
+            let why = match store::load_fleet(mur_home, &name) {
+                Ok(fleet) => autorun_refusal(&fleet),
+                Err(_) => told.get(&name).cloned(),
+            }?;
+            Some((name, why))
+        })
+        .collect();
+    let new = refused
+        .iter()
+        .filter(|(name, why)| told.get(*name) != Some(*why))
+        .map(|(name, why)| (name.clone(), why.clone()))
+        .collect();
+    *told = refused;
+    new
 }
 
 /// Is unattended fleet auto-run enabled? OFF unless `MUR_FLEET_AUTORUN` is set
@@ -169,6 +212,12 @@ pub fn tick(mur_home: &Path) {
     // OWASP Agentic ASI06 excessive agency). Opt in with `MUR_FLEET_AUTORUN=1`.
     if !auto_run_enabled(mur_home) {
         return;
+    }
+    {
+        let mut told = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, why) in newly_refused(mur_home, &mut told) {
+            tracing::warn!(fleet = %name, "fleet_tick: not auto-running — {why}");
+        }
     }
     let now = Utc::now().timestamp().max(0) as u64;
     // Give never-run cron fleets a baseline so they fire on the next boundary,
@@ -234,7 +283,7 @@ mod tests {
                 max_iterations: 3,
                 budget_usd: 0.0,
                 deadline: String::new(),
-                done_when: String::new(),
+                done_when: "queue-empty".into(),
                 min_synthesis_chars: None,
                 max_unsourced_reports: None,
             }),
@@ -479,6 +528,72 @@ mod tests {
     // genuine channel-store corruption. A *missing* channel reads as Ok(empty)
     // (inert, no directives possible), so it is intentionally not unit-tested
     // here — exercising the Err arm would require corrupting the on-disk log.
+
+    fn with_done_when(name: &str, trigger: &str, done_when: &str) -> Fleet {
+        let mut f = loop_fleet(name, trigger);
+        f.loop_cfg.as_mut().unwrap().done_when = done_when.into();
+        f
+    }
+
+    /// #3312: with nobody watching, a run may not depend on a model deciding
+    /// that it is finished. Fixed steps do not change that.
+    #[test]
+    fn a_schedule_without_a_checkable_done_when_is_never_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut stepped = with_done_when("stepped", "interval:1m", "");
+        stepped.procedure = serde_yaml_ng::from_str("[{id: s, member: pm, task: one}]").unwrap();
+        for f in [
+            with_done_when("empty", "interval:1m", ""),
+            with_done_when("emptycron", "cron:* * * * *", ""),
+            with_done_when("freetext", "interval:1m", "all_tasks_done"),
+            stepped,
+            with_done_when("marker", "interval:1m", "marker:DONE"),
+            with_done_when("queue", "interval:1m", "queue-empty"),
+            with_done_when("queuecron", "cron:* * * * *", "queue-empty"),
+        ] {
+            store::save_fleet(home, &f).unwrap();
+        }
+        establish_cron_baselines(home, 1000);
+        assert_eq!(
+            due_fleets(home, 1020).unwrap(),
+            vec!["marker", "queue", "queuecron"]
+        );
+    }
+
+    #[test]
+    fn a_refused_fleet_is_reported_once_until_it_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let save = |done_when: &str| {
+            store::save_fleet(home, &with_done_when("docs", "interval:1m", done_when)).unwrap()
+        };
+        let mut told = BTreeMap::new();
+
+        save("");
+        let first = newly_refused(home, &mut told);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].1.contains("set-loop docs"), "{first:?}");
+        assert!(newly_refused(home, &mut told).is_empty(), "not every tick");
+        std::fs::write(store::fleet_path(home, "docs"), "{").unwrap();
+        assert!(newly_refused(home, &mut told).is_empty());
+        save("");
+        assert!(newly_refused(home, &mut told).is_empty(), "same reason");
+
+        save("marker:DONE");
+        assert!(newly_refused(home, &mut told).is_empty());
+        save("");
+        assert_eq!(newly_refused(home, &mut told).len(), 1, "it broke again");
+    }
+
+    #[test]
+    fn a_stopped_fleet_is_not_reported_as_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        store::save_fleet(home, &with_done_when("docs", "interval:1m", "")).unwrap();
+        mur_core::cmd::fleet::control::cmd_fleet_stop(home, "docs").unwrap();
+        assert!(newly_refused(home, &mut BTreeMap::new()).is_empty());
+    }
 
     /// §5 after the loop switch: every fleet is bounded by its resolved
     /// deadline (built-in 1h when nothing is set), so a local fleet with no

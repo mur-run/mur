@@ -466,8 +466,13 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
 
   function handleTextareaChange(e: React.ChangeEvent<HTMLTextAreaElement>) {
     setInput(e.target.value);
+    // While the field is measured it is one line high, and the log so much taller.
+    // At its end, WebKit scrolls the log for that moment and leaves it there.
+    const log = approvals.logProps.ref.current;
+    const top = log?.scrollTop ?? 0;
     e.target.style.height = "auto";
     e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
+    if (log && log.scrollTop !== top) log.scrollTop = top;
   }
 
   return (
@@ -533,7 +538,7 @@ export function ChatTab({ agentName, displayName, aboveCompose, channelId }: Pro
             {group.map((req) => (
               // A chat is only open against a running agent, so a profile write
               // made from here always needs the restart to land.
-              <div key={req.hitl_id} ref={approvals.cardRef(req.hitl_id)}>
+              <div key={req.hitl_id} data-hitl-id={req.hitl_id}>
                 <HitlCard request={req} perms={perms} isRunning={true} {...approvals.cardProps(req)} />
               </div>
             ))}
