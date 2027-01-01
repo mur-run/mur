@@ -61,7 +61,7 @@ The manifest fields, as enforced by the validator
 | `content.context` / `procedure` / `command` / `note` | exactly one | The full body (Layer 3). Which one is allowed depends on `category`. |
 | `tags` | no | Free-form strings, used by search. |
 | `triggers` | no | When the body is injected (see Progressive disclosure). |
-| `priority` | no | `low` / `normal` (default) / `high` / `critical`. |
+| `priority` | no | `low` / `normal` (default) / `high` / `critical`. Decides which skills keep a place in the prompt when there is not room for all of them (see Progressive disclosure). |
 | `requires` / `mcp_requirements` | no | Declared dependencies / MCP tool capabilities. |
 
 **Category ↔ content mode** — the validator requires the body to match the
@@ -119,9 +119,9 @@ is metadata only; it costs nothing per turn.
 
 **Layer 2 — the abstract.** `content.abstract` is injected into the system
 prompt every turn, but it is **budget-capped**. The injector
-(`mur-agent-runtime/src/skills/injector.rs`) only considers skills that declare
-a `session_start` trigger, sorts them by trust then priority, and then trims to
-the configured budget:
+(`mur-agent-runtime/src/skills/injector/mod.rs`) only considers skills that
+declare a `session_start` trigger, sorts them by trust and then by priority
+(`critical` first, `low` last), and then trims to the configured budget:
 
 - `max_skills_in_prompt` — default **5**
 - `max_total_tokens` — default **2000**

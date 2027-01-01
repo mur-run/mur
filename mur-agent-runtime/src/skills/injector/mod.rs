@@ -131,15 +131,17 @@ pub fn inject_layer2(
         })
         .collect();
 
-    // Sort: trust desc, then priority asc, then name for determinism. Never by
-    // what happened in the conversation: this list is part of the cached prompt
-    // prefix, so a skill that moves, or pushes another one past the cut below,
-    // makes the next turn write the whole history to the cache again (#3290).
+    // Sort: trust desc, then priority desc, then name for determinism. Slots
+    // and room are handed out from the front, so `critical` has to come before
+    // `low` (#3317). Never by what happened in the conversation: this list is
+    // part of the cached prompt prefix, so a skill that moves, or pushes
+    // another one past the cut below, makes the next turn write the whole
+    // history to the cache again (#3290).
     candidates.sort_by(|a, b| {
         b.trust
             .cmp(&a.trust)
             .then_with(|| {
-                priority_val(&a.manifest.priority).cmp(&priority_val(&b.manifest.priority))
+                priority_val(&b.manifest.priority).cmp(&priority_val(&a.manifest.priority))
             })
             .then_with(|| a.name.cmp(&b.name))
     });
