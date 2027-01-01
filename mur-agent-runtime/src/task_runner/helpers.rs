@@ -12,7 +12,7 @@ use super::*;
 /// MIME of the per-turn ledger Data part on every reply. No client renders
 /// it today (grepped 2026-09-19); `remember_turn` reads it back, and the Hub
 /// gets a free per-turn record when it wants one.
-pub(super) const TURN_LEDGER_MIME: &str = "application/vnd.mur.turn-ledger+json";
+pub(super) const TURN_LEDGER_MIME: &str = crate::turn_ledger::MIME;
 
 /// `Task.usage` key set on a failed or cancelled turn the runtime remembered
 /// (#2071). A client that sees it may thread its next turn onto this task id;

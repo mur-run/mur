@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
 use super::guarded_steps::{
-    JobExit, UnsourcedReports, commander_gate, finish_run, gives_up_on_sources, goal_reached,
+    JobExit, RejectedReports, commander_gate, finish_run, gives_up_on_report, goal_reached,
     settle_iteration_exit, synthesis_turn,
 };
 use super::meter::{iteration_cost, settle_iteration};
@@ -192,7 +192,7 @@ async fn run_guarded_inner(
     // A resume keeps the original baseline, so a marker written before the
     // pause by this same run still counts.
     let start_seq = resume.as_ref().map_or(last_seq, |r| r.start_seq);
-    let mut unsourced_reports = UnsourcedReports::default();
+    let mut rejected_reports = RejectedReports::default();
     let mut iteration = resume.as_ref().map_or(0, |r| r.iteration);
     // Before `commit_resume`: until then the pause keeps the job from being
     // reconciled away, and an error here leaves the run resumable.
@@ -770,8 +770,8 @@ async fn run_guarded_inner(
         if converged {
             break LoopStop::Converged;
         }
-        if gives_up_on_sources(&fleet, &synthesis.missing, &mut unsourced_reports) {
-            break LoopStop::Unsourced;
+        if let Some(stop) = gives_up_on_report(&fleet, &synthesis, &mut rejected_reports) {
+            break stop;
         }
     };
 
@@ -787,7 +787,7 @@ async fn run_guarded_inner(
         stop,
         iteration,
         spent,
-        &unsourced_reports.missing,
+        &rejected_reports.missing,
     )
     .await;
 

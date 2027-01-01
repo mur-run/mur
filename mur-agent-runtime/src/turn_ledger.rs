@@ -253,6 +253,9 @@ impl StopKind {
     }
 }
 
+/// MIME of the Data part that carries a turn's ledger on its reply.
+pub const MIME: &str = "application/vnd.mur.turn-ledger+json";
+
 /// The turn's accounting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnLedger {

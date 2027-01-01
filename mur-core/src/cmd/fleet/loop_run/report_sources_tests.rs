@@ -1,8 +1,8 @@
 //! A report whose numbered citations point nowhere must not end the run, and
 //! a run with its own goal must not be planned from an earlier run's trouble.
 
-use super::guarded_steps::{UnsourcedReports, gives_up_on_sources};
-use super::synth::{Synthesis, compose_report};
+use super::guarded_steps::{RejectedReports, gives_up_on_sources};
+use super::synth::{Reply, Synthesis, compose_report};
 use super::*;
 use crate::executor::dag::TokenUsage;
 
@@ -58,7 +58,7 @@ fn synthesize(
             output: 1,
             ..Default::default()
         };
-        Ok((text.to_string(), usage))
+        Ok((Reply::Whole(text.to_string()), usage))
     };
     let (text, synthesis) = compose_report(
         &mut ask,
@@ -109,6 +109,66 @@ fn a_failed_or_empty_repair_keeps_the_first_report_and_its_bill() {
     assert_eq!((text.as_str(), tokens), (UNSOURCED, 11));
     let (text, tokens, _) = compose(&[UNSOURCED, "ok"], true);
     assert_eq!((text.as_str(), tokens), (UNSOURCED, 22));
+}
+
+/// A turn that failed or was cancelled left no report and one that was cut
+/// short left part of one, so neither may carry the marker, however low the
+/// fleet sets the length it asks for and even if the model wrote it. As a
+/// repair, both keep the first report. Every turn is billed.
+#[test]
+fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
+    let usage = || TokenUsage {
+        input: 10,
+        output: 1,
+        ..Default::default()
+    };
+    let whole = |text: &str| Reply::Whole(text.to_string());
+    let cut = |text: &str| Reply::Cut(text.to_string());
+    let signed = format!("{SOURCED}\n{MARKER}");
+    // (the turns' replies, the recorded text, its missing sources, the bill)
+    let cases = [
+        (vec![Reply::Failed], "", vec![], 11),
+        (vec![cut("")], "", vec![], 11),
+        (vec![cut(SOURCED)], SOURCED, vec![], 11),
+        (vec![cut(&signed)], SOURCED, vec![], 11),
+        // Not worth a second turn: the whole report has to be written again.
+        (vec![cut(UNSOURCED)], UNSOURCED, vec![], 11),
+        (
+            vec![whole(UNSOURCED), Reply::Failed],
+            UNSOURCED,
+            vec![1, 2],
+            22,
+        ),
+        (
+            vec![whole(UNSOURCED), cut(&signed)],
+            UNSOURCED,
+            vec![1, 2],
+            22,
+        ),
+    ];
+    for (turns, report, missing, tokens) in cases {
+        let what = format!("{turns:?}");
+        let billed = std::cell::Cell::new(0);
+        let mut turns = turns.into_iter();
+        let (text, synthesis) = compose_report(
+            &mut |_| Ok((turns.next().unwrap(), usage())),
+            "goal",
+            MARKER,
+            "the evidence",
+            0,
+            &|| true,
+            &|u| billed.set(billed.get() + u.total()),
+        )
+        .unwrap();
+        assert!(!converges(&text), "{what}");
+        assert_eq!(
+            (text.as_str(), synthesis.missing),
+            (report, missing),
+            "{what}"
+        );
+        let bill = (synthesis.usage.total(), billed.get());
+        assert_eq!(bill, (tokens, tokens), "{what}");
+    }
 }
 
 #[test]
@@ -180,7 +240,7 @@ fn fleet_with_bound(bound: Option<u32>) -> Fleet {
 /// The iteration at which a run whose every report is `reply` gives up.
 fn gives_up_at(bound: Option<u32>, reply: &str) -> Option<u32> {
     let fleet = fleet_with_bound(bound);
-    let mut reports = UnsourcedReports::default();
+    let mut reports = RejectedReports::default();
     (1..=10).find(|_| {
         let (_, synthesis, _) = synthesize(&[reply, reply], &|| true, &|_| {});
         gives_up_on_sources(&fleet, &synthesis.missing, &mut reports)
@@ -190,7 +250,7 @@ fn gives_up_at(bound: Option<u32>, reply: &str) -> Option<u32> {
 #[test]
 fn giving_up_keeps_the_last_reports_unresolved_citations() {
     let fleet = fleet_with_bound(Some(2));
-    let mut reports = UnsourcedReports::default();
+    let mut reports = RejectedReports::default();
     assert!(!gives_up_on_sources(&fleet, &[1, 2], &mut reports));
     assert!(!gives_up_on_sources(&fleet, &[], &mut reports));
     assert!(gives_up_on_sources(&fleet, &[2], &mut reports));
