@@ -45,7 +45,7 @@ fn prompt_step_line(order: u32, description: &str) -> String {
 }
 
 /// `s` escaped, with its later lines indented under the first.
-fn indented(s: &str) -> String {
+pub(super) fn indented(s: &str) -> String {
     escape(s).replace('\n', "\n    ")
 }
 
