@@ -67,8 +67,8 @@ fn resolve_api_key(cfg: &mur_common::config::Config) -> (String, Option<String>)
                     ));
                 }
             },
-            // Not `raw`: what is not a ref is most likely the key itself.
-            Err(e) => misses.push(format!("api_key_ref is not valid ({})", e.log_reason())),
+            // Not `raw`: it may be a key pasted in place of a ref.
+            Err(e) => misses.push(format!("api_key_ref is not usable ({e})")),
         }
     }
 
@@ -521,6 +521,29 @@ mod tests {
                 );
             }
             _ => panic!("expected OpenAI provider"),
+        }
+    }
+
+    /// The hint ends up in the HTTP error, which users and agents read.
+    #[cfg(unix)]
+    #[test]
+    fn key_hint_never_quotes_a_pasted_key_or_a_command_line() {
+        let mut envg = mur_common::test_env::EnvGuard::hold();
+        envg.set_var("OPENAI_API_KEY", "");
+        for (key_ref, why) in [
+            ("sk-hunter2", "missing scheme"),
+            ("hunter2:tail", "unknown scheme"),
+            ("cmd:false --token=hunter2", "cmd failed with status 1"),
+            ("cmd:true --token=hunter2", "resolved to an empty secret"),
+        ] {
+            let mut cfg = mur_common::config::Config::default();
+            cfg.embedding.provider = "openai".into();
+            cfg.embedding.api_key_ref = Some(key_ref.into());
+            let (key, hint) = resolve_api_key(&cfg);
+            let hint = hint.expect("an unusable ref must produce a hint");
+            assert!(key.is_empty());
+            assert!(hint.contains(why), "{hint}");
+            assert!(!hint.contains("hunter2"), "{hint}");
         }
     }
 

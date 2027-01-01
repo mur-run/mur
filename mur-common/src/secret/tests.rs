@@ -87,6 +87,33 @@ fn rejects_unknown_scheme() {
     assert!(r.is_err());
 }
 
+/// A key pasted in place of a ref must not come back in the error.
+#[test]
+fn a_parse_error_never_quotes_the_input() {
+    for (input, why) in [
+        ("sk-hunter2", "missing scheme"),
+        ("hunter2:tail", "unknown scheme"),
+        ("keychain:hunter2", "needs `keychain:service/account`"),
+    ] {
+        let e = input.parse::<SecretRef>().unwrap_err();
+        for text in [format!("{e}"), format!("{e:?}")] {
+            assert!(text.contains(why), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unbalanced_cmd_ref_is_not_quoted() {
+    let e = SecretRef::Cmd("vault --token='hunter2".into())
+        .resolve()
+        .await
+        .unwrap_err();
+    let text = format!("{e} {e:?}");
+    assert!(text.contains("split cmd"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
 #[test]
 fn round_trip_serde() {
     let cases = [

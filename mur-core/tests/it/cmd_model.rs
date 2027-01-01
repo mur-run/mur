@@ -84,14 +84,12 @@ fn add_with_invalid_secret_errors() {
             "--model",
             "m",
             "--secret",
-            "bogus:x",
+            "hunter2:x",
         ],
     );
     assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unknown scheme")
-            || String::from_utf8_lossy(&out.stderr).contains("invalid SecretRef"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown scheme"), "stderr: {stderr}");
+    // It may be a key typed in place of a ref.
+    assert!(!stderr.contains("hunter2"), "stderr: {stderr}");
 }
