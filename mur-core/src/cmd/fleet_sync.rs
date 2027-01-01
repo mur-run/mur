@@ -13,7 +13,7 @@ use std::time::Duration;
 mod apply;
 pub use apply::{ApplyReport, apply_fleet_pull};
 mod conflict;
-pub use conflict::Prefer;
+pub use conflict::{Hold, Prefer, Skipped};
 pub(crate) mod device_local;
 mod profile_secrets;
 use profile_secrets::profile_for_upload;
@@ -34,10 +34,9 @@ pub struct FleetManifestEntry {
     /// Until one does, pushing the local copy would overwrite it unseen.
     #[serde(default)]
     pub held: bool,
-    /// It is held because the pull could not apply it, not because the user has to
-    /// choose. An unedited one is then an old version, which nobody wants to keep.
+    /// Why it is held.
     #[serde(default)]
-    pub failed: bool,
+    pub hold: Hold,
 }
 
 pub(crate) fn load_manifest(path: &Path) -> FleetManifest {
@@ -243,12 +242,11 @@ pub fn build_fleet_skill_changes(
 }
 
 fn profile_slug(body: &str) -> String {
-    for line in body.lines() {
-        if let Some(rest) = line.strip_prefix("name:") {
-            return rest.trim().to_string();
-        }
-    }
-    "unknown".into()
+    let Some(name) = body.lines().find_map(|line| line.strip_prefix("name:")) else {
+        return "unknown".into();
+    };
+    // YAML has to quote some names, such as `123`.
+    serde_yaml_ng::from_str(name).unwrap_or_else(|_| name.trim().to_string())
 }
 
 /// The file's content, or `None` only when there is no such file.
@@ -274,11 +272,13 @@ fn version_path(mur_dir: &Path, etype: FleetEntityType) -> PathBuf {
     mur_dir.join(format!(".fleet_version_{}", etype.path_segment()))
 }
 
-fn read_version(mur_dir: &Path, etype: FleetEntityType) -> i64 {
-    std::fs::read_to_string(version_path(mur_dir, etype))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+/// 0 on a device that never synced, `None` when the file is damaged.
+fn read_version(mur_dir: &Path, etype: FleetEntityType) -> Option<i64> {
+    match read_if_exists(&version_path(mur_dir, etype)) {
+        Ok(None) => Some(0),
+        Ok(Some(text)) => text.trim().parse().ok(),
+        Err(_) => None,
+    }
 }
 
 fn manifest_path(mur_dir: &Path, etype: FleetEntityType) -> PathBuf {
@@ -290,7 +290,9 @@ fn manifest_path(mur_dir: &Path, etype: FleetEntityType) -> PathBuf {
 /// A lost or damaged manifest no longer says what is held, and a push would
 /// overwrite that unseen. So this device then starts over from version 0, where
 /// the server refuses a push until a pull has compared everything again.
-/// `force_local` skips that check, so it is an error until then.
+/// `force_local` skips that check, so it is an error until then. Nothing is
+/// written here: after a pull that fails, this must not look like a device that
+/// never synced.
 fn load_state(
     mur_dir: &Path,
     etype: FleetEntityType,
@@ -299,13 +301,13 @@ fn load_state(
     let path = manifest_path(mur_dir, etype);
     let version = read_version(mur_dir, etype);
     let manifest = match read_if_exists(&path) {
-        Ok(None) if version == 0 => Some(FleetManifest::new()),
+        Ok(None) if version == Some(0) => Some(FleetManifest::new()),
         Ok(Some(text)) => serde_json::from_str(&text).ok(),
         // Builds before 2.116.2 did not write one on a pull either.
         Ok(None) | Err(_) => None,
     };
     if let Some(manifest) = manifest {
-        return Ok((manifest, version));
+        return Ok((manifest, version.unwrap_or(0)));
     }
     if force_local {
         bail!(
@@ -319,7 +321,6 @@ fn load_state(
         "  ⚠ {} is missing or damaged, so everything is compared with the server again",
         path.display()
     );
-    std::fs::write(version_path(mur_dir, etype), "0")?;
     Ok((FleetManifest::new(), 0))
 }
 
@@ -387,15 +388,15 @@ fn retain_unapplied(ents: &mut Vec<FleetEntity>, manifest: &FleetManifest, store
 }
 
 /// Hold the entities a pull skipped and release the ones it applied.
-fn update_held(manifest: &mut FleetManifest, ents: &[FleetEntity], skipped: &[(String, String)]) {
+fn update_held(manifest: &mut FleetManifest, ents: &[FleetEntity], skipped: &[Skipped]) {
     for e in ents {
-        let reason = skipped.iter().find(|(id, _)| *id == e.logical_id);
-        let failed = reason.is_some_and(|(_, reason)| !conflict::is_clash(reason));
-        let new = (reason.is_some(), failed);
-        let old = manifest.get(&e.logical_id).map(|m| (m.held, m.failed));
+        let hold = skipped.iter().find(|s| s.id == e.logical_id);
+        let hold = hold.map(|s| s.hold);
+        let new = (hold.is_some(), hold.unwrap_or_default());
+        let old = manifest.get(&e.logical_id).map(|m| (m.held, m.hold));
         if new != old.unwrap_or_default() {
             let entry = manifest.entry(e.logical_id.clone()).or_default();
-            (entry.held, entry.failed) = new;
+            (entry.held, entry.hold) = new;
         }
     }
 }
@@ -409,35 +410,44 @@ fn release_gone(manifest: &mut FleetManifest, all: &[FleetEntity]) -> bool {
     manifest.len() != before
 }
 
-fn drop_held(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
-    changes.retain(|c| {
-        let held = manifest.get(&c.logical_id).is_some_and(|m| m.held);
-        if held {
-            eprintln!(
-                "  ⚠ {}: not uploaded, the server has a version that is not on this device \
-                 (--force-local replaces it)",
-                conflict::label(etype, &c.logical_id, c.payload.as_deref())
-            );
+/// Why not even --force-local uploads `c`. It is there to keep the edits that the
+/// user was asked about. So it must not replace a newer version with an old one,
+/// nor an agent that only has another name.
+fn never_uploaded(m: &FleetManifestEntry, c: &FleetChange) -> Option<&'static str> {
+    let body = c.payload.as_deref().unwrap_or_default();
+    match m.hold {
+        Hold::Renamed => Some("it has another name on the server"),
+        Hold::Failed if m.content_hash.is_empty() => {
+            Some("the server's version could not be downloaded and may be newer")
         }
-        !held
-    });
+        Hold::Failed if device_local::is_hash_of(&m.content_hash, &c.content_hash, body) => {
+            Some("it was not edited here and the server has a newer version")
+        }
+        Hold::Failed | Hold::Choice => None,
+    }
 }
 
-/// Leave out what was not edited here and whose newer version could not be
-/// downloaded. --force-local is there to keep edits, not old versions.
-fn drop_outdated(etype: FleetEntityType, changes: &mut Vec<FleetChange>, manifest: &FleetManifest) {
+/// Leave out what is held, except what `force_local` settles.
+fn drop_held(
+    etype: FleetEntityType,
+    changes: &mut Vec<FleetChange>,
+    manifest: &FleetManifest,
+    force_local: bool,
+) {
     changes.retain(|c| {
-        let body = c.payload.as_deref().unwrap_or_default();
-        let outdated = manifest.get(&c.logical_id).is_some_and(|m| {
-            m.failed && device_local::is_hash_of(&m.content_hash, &c.content_hash, body)
-        });
-        if outdated {
-            eprintln!(
-                "  ⚠ {}: not uploaded, it was not edited here and the server has a newer version",
-                conflict::label(etype, &c.logical_id, c.payload.as_deref())
-            );
-        }
-        !outdated
+        let Some(m) = manifest.get(&c.logical_id).filter(|m| m.held) else {
+            return true;
+        };
+        let why = match never_uploaded(m, c) {
+            Some(why) => why,
+            None if force_local => return true,
+            None => {
+                "the server has a version that is not on this device (--force-local replaces it)"
+            }
+        };
+        let label = conflict::label(etype, &c.logical_id, c.payload.as_deref());
+        eprintln!("  ⚠ {label}: not uploaded, {why}");
+        false
     });
 }
 
@@ -558,11 +568,7 @@ pub async fn fleet_push(
         let (mut manifest, base_version) = load_state(mur_dir, etype, force_local)?;
         conflict::forget_refused(&mut manifest);
         let mut changes = build_changes(mur_dir, etype, &manifest)?;
-        if force_local {
-            drop_outdated(etype, &mut changes, &manifest);
-        } else {
-            drop_held(etype, &mut changes, &manifest);
-        }
+        drop_held(etype, &mut changes, &manifest, force_local);
         // The server answers an empty push with a version it does not store.
         if changes.is_empty() {
             return Ok(None);

@@ -165,7 +165,7 @@ fn a_skill_whose_events_cannot_be_merged_stays_as_it_is() {
     }
     let report = apply_fleet_pull(mur.path(), FleetEntityType::Skill, &[pulled_skill()]).unwrap();
     assert_eq!((report.written, report.skipped.len()), (0, 1));
-    let reason = &report.skipped[0].1;
+    let reason = &report.skipped[0].reason;
     assert!(reason.contains("events.jsonl"), "{reason}");
     for (file, text) in files {
         assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), text);
@@ -189,6 +189,58 @@ async fn a_server_that_never_answers_does_not_block_a_sync() {
     };
     let failed = tokio::time::timeout(REQUEST_TIMEOUT * 20, both).await;
     assert_eq!(failed.expect("it still waits"), [true, true]);
+}
+
+/// One that lost a file must not look like one that never synced. Nor may it do so
+/// after a plain sync that fails, so nothing is written yet.
+#[test]
+fn a_device_that_lost_its_state_is_not_a_new_one() {
+    let etype = FleetEntityType::AgentProfile;
+    for (version, manifest, may_force) in [
+        (None, None, true),
+        (Some("0"), None, true),
+        (Some("3"), None, false),
+        (Some("?"), None, false),
+        (Some("3"), Some("{ damaged"), false),
+        (None, Some("{ damaged"), false),
+        (Some("?"), Some("{}"), true),
+        (Some("3"), Some("{}"), true),
+    ] {
+        let mur = tempdir().unwrap();
+        let paths = [
+            version_path(mur.path(), etype),
+            manifest_path(mur.path(), etype),
+        ];
+        for (path, text) in paths.iter().zip([version, manifest]) {
+            text.map(|text| fs::write(path, text).unwrap());
+        }
+        let case = format!("version {version:?}, manifest {manifest:?}");
+        let (_, from) = load_state(mur.path(), etype, false).unwrap();
+        assert_eq!(from == 3, version == Some("3") && may_force, "{case}");
+        assert_eq!(
+            load_state(mur.path(), etype, true).is_ok(),
+            may_force,
+            "{case}"
+        );
+        let left = paths.map(|path| fs::read_to_string(path).ok());
+        assert_eq!(
+            left.each_ref().map(Option::as_deref),
+            [version, manifest],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_name_is_read_as_yaml() {
+    for (line, name) in [
+        ("x", "x"),
+        ("'123'", "123"),
+        ("123", "123"),
+        ("x # mine", "x"),
+    ] {
+        assert_eq!(profile_slug(&format!("id: a\nname: {line}\n")), name);
+    }
 }
 
 #[test]

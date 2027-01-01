@@ -31,9 +31,27 @@ pub enum Prefer {
     Server,
 }
 
-/// Whether the user can settle what was left for `reason` by choosing a version.
-pub(super) fn is_clash(reason: &str) -> bool {
-    [TWO_VERSIONS, LOGIN_LOST].contains(&reason)
+/// Why a pull left the server's version of an entity where it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// Both sides have their own, and the user can choose one. Older builds did not
+    /// record why, and a pull finds out again before anything is uploaded.
+    #[default]
+    Choice,
+    /// It could not be applied, for example because it needs a newer MUR.
+    Failed,
+    /// An agent has one name here and another one on the server. Only the names can
+    /// settle that, no version is the better one.
+    Renamed,
+}
+
+/// An entity that a pull left as it was on this device.
+#[derive(Debug)]
+pub struct Skipped {
+    pub id: String,
+    pub hold: Hold,
+    pub reason: String,
 }
 
 /// Tell the user which of the `pulled` entities replaced an edit, and which were
@@ -55,15 +73,16 @@ pub(super) fn print_report(
             copy.display()
         );
     }
-    for (id, reason) in &report.skipped {
+    for Skipped { id, hold, reason } in &report.skipped {
         let label = label(id);
-        if prefer == Prefer::Local && is_clash(reason) {
+        if prefer == Prefer::Local && *hold == Hold::Choice {
             eprintln!("  {label}: keeping this device's version");
         } else {
             eprintln!("  ⚠ {label}: not downloaded, yours is unchanged: {reason}");
         }
     }
-    if prefer == Prefer::Neither && report.skipped.iter().any(|(_, reason)| is_clash(reason)) {
+    let mut holds = report.skipped.iter().map(|s| s.hold);
+    if prefer == Prefer::Neither && holds.any(|hold| hold == Hold::Choice) {
         eprintln!("{HOW_TO_SETTLE}");
     }
 }
@@ -126,7 +145,7 @@ pub(super) enum Decision {
     /// The server has nothing new. This device's may be a new edit.
     Keep,
     /// Leave both as they are, for this reason.
-    Leave(String),
+    Leave(Hold, String),
 }
 
 /// Decides between this device's version of an entity and the server's.
@@ -148,17 +167,13 @@ impl Resolver<'_> {
         base.filter(|hash| !hash.is_empty())
     }
 
-    /// For an agent that is called `there` on the server and `here` on this
-    /// device. Writing it would make a second agent with the same id, and each
-    /// sync would then upload the other one.
-    pub(super) fn decide_renamed(&self, e: &FleetEntity, here: &str, there: &str) -> Decision {
+    /// For an agent whose name leads to another place here, see
+    /// `device_local::name_clash`. Writing it would mix up two agents.
+    pub(super) fn decide_renamed(&self, e: &FleetEntity, reason: String) -> Decision {
         if self.base(e) == Some(e.content_hash.as_str()) {
             return Decision::Keep;
         }
-        Decision::Leave(format!(
-            "it is called `{here}` on this device. Run `mur agent rename {here} {there}`, then \
-             sync again"
-        ))
+        Decision::Leave(Hold::Renamed, reason)
     }
 
     /// `loses_login` says that applying `e` would remove a login from `local`
@@ -185,7 +200,7 @@ impl Resolver<'_> {
             return Ok(Decision::Apply(None));
         };
         if self.prefer != Prefer::Server {
-            return Ok(Decision::Leave(reason.to_string()));
+            return Ok(Decision::Leave(Hold::Choice, reason.to_string()));
         }
         let label = label(self.etype, &e.logical_id, e.payload.as_deref());
         let copy = save_copy(self.mur_dir, &label, &local.text)?;
@@ -238,10 +253,10 @@ pub(super) fn forget_refused(manifest: &mut FleetManifest) {
 pub(super) fn record_pulled(
     manifest: &mut FleetManifest,
     pulled: &[FleetEntity],
-    skipped: &[(String, String)],
+    skipped: &[Skipped],
 ) {
     for e in pulled {
-        if e.deleted || e.payload.is_none() || skipped.iter().any(|(id, _)| *id == e.logical_id) {
+        if e.deleted || e.payload.is_none() || skipped.iter().any(|s| s.id == e.logical_id) {
             continue;
         }
         let entry = manifest.entry(e.logical_id.clone()).or_default();

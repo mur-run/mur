@@ -99,6 +99,29 @@ pub fn private_key_dir(dir: &Path) -> PathBuf {
     mur_home.join("keys").join(name)
 }
 
+/// Move the private key of the agent at `old` to where the one at `new` is looked
+/// for, because that depends on the name. Returns whether there was one to move.
+///
+/// Refuses when a key is there already: one of the two would be lost, or the agent
+/// would sign as another one. The exception is its own key, which older builds left
+/// behind when they renamed the agent away from `new`.
+pub fn rename_private_key(old: &Path, new: &Path) -> Result<bool, IdentityError> {
+    let (from, to) = (private_key_dir(old), private_key_dir(new));
+    if to.join("identity.key").exists() {
+        let public = fs::read_to_string(old.join("identity.pub")).unwrap_or_default();
+        let is_own = AgentIdentity::load(new).is_ok_and(|key| key.pubkey_text() == public.trim());
+        if is_own && !from.join("identity.key").exists() {
+            return Ok(false);
+        }
+        return Err(IdentityError::Exists(to.display().to_string()));
+    }
+    match fs::rename(&from, &to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Move one agent's private key out of the agents tree (#850 option (c), step 2).
 ///
 /// Scoped to a SINGLE agent on purpose. Every agent runs this for its own key at

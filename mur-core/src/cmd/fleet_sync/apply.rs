@@ -4,7 +4,7 @@
 //! file, on what the file holds at that moment. The download took a while, and an
 //! edit that another command saved meanwhile must not get lost.
 
-use super::conflict::{Decision, Local, Prefer, Resolver};
+use super::conflict::{Decision, Hold, Local, Prefer, Resolver, Skipped};
 use super::profile_secrets::{loses_fetch_login, profile_for_device};
 use super::{FleetManifest, device_local, model_url, profile_slug, read_if_exists};
 use crate::store::{entitlements_pin, user_files};
@@ -26,8 +26,8 @@ pub struct ApplyReport {
     pub keys_generated: usize,
     /// logical_ids whose model-binding secret-ref does not resolve locally.
     pub unresolved_secrets: Vec<String>,
-    /// Entities left as they were on this device, as `(logical_id, reason)`.
-    pub skipped: Vec<(String, String)>,
+    /// Entities left as they were on this device.
+    pub skipped: Vec<Skipped>,
     /// Copies of the edits that were replaced, as `(logical_id, path)`.
     pub saved: Vec<(String, PathBuf)>,
 }
@@ -35,14 +35,18 @@ pub struct ApplyReport {
 impl ApplyReport {
     /// One entity that fails must not stop the others.
     fn add(&mut self, e: &FleetEntity, decision: Result<Decision>) {
-        match decision.unwrap_or_else(|err| Decision::Leave(format!("{err:#}"))) {
+        let failed = |err| Decision::Leave(Hold::Failed, format!("{err:#}"));
+        match decision.unwrap_or_else(failed) {
             Decision::Apply(copy) => {
                 self.written += 1;
                 let copy = copy.map(|path| (e.logical_id.clone(), path));
                 self.saved.extend(copy);
             }
             Decision::Keep => {}
-            Decision::Leave(reason) => self.skipped.push((e.logical_id.clone(), reason)),
+            Decision::Leave(hold, reason) => {
+                let id = e.logical_id.clone();
+                self.skipped.push(Skipped { id, hold, reason });
+            }
         }
     }
 }
@@ -89,8 +93,8 @@ fn apply_profile(
     report: &mut ApplyReport,
 ) -> Result<Decision> {
     let name = profile_slug(body);
-    if let Some(here) = device_local::other_name(resolver.mur_dir, &e.logical_id, &name) {
-        return Ok(resolver.decide_renamed(e, &here, &name));
+    if let Some(reason) = device_local::name_clash(resolver.mur_dir, e, &name) {
+        return Ok(resolver.decide_renamed(e, reason));
     }
     let dir = resolver.mur_dir.join("agents").join(name);
     let path = dir.join("profile.yaml");
@@ -115,14 +119,15 @@ fn apply_profile(
         // The private half moved to `keys/<name>/` (#850 option (c));
         // checking the old path here would report every migrated agent
         // as keyless and try to mint a second identity for it.
-        if !mur_common::identity::private_key_dir(&dir)
-            .join("identity.key")
-            .exists()
-        {
+        let private = mur_common::identity::private_key_dir(&dir).join("identity.key");
+        let public = dir.join("identity.pub");
+        // An agent that has only its public key lost the other one. A new pair
+        // would replace what others know it by, which is up to `mur agent rekey`.
+        if !private.exists() && (local.is_none() || !public.exists()) {
             generate_device_identity_key(&dir)?;
             report.keys_generated += 1;
         }
-        let own_key = read_if_exists(&dir.join("identity.pub"))?;
+        let own_key = read_if_exists(&public)?;
         Ok(Some(match own_key.filter(|_| local.is_none()) {
             Some(own) => device_local::with_own_key(&new, &own)?,
             None => new,
@@ -216,7 +221,7 @@ fn apply_skill(e: &FleetEntity, payload: &str, resolver: &Resolver) -> Result<De
             Some(text) => resolver.decide(e, &Local::skill(text), false)?,
             None => Decision::Apply(None),
         };
-        if matches!(decision, Decision::Leave(_)) {
+        if matches!(decision, Decision::Leave(..)) {
             return Ok(None);
         }
         std::fs::create_dir_all(&dir)?;

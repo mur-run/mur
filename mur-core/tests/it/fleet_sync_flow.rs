@@ -90,6 +90,12 @@ impl Device {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("profile.yaml"), profile(name, text)).unwrap();
     }
+    /// An agent `name` with this id. `edit` gives it one made of its name.
+    fn make(&self, name: &str, id: &str, note: &str) {
+        self.edit(name, "");
+        let path = self.home().join("agents").join(name).join("profile.yaml");
+        std::fs::write(path, format!("id: {id}\nname: {name}\nnote: {note}\n")).unwrap();
+    }
     /// The settings devices share. A profile that a pull created also names a
     /// key, which must be the one of this device.
     fn read(&self, name: &str) -> String {
@@ -140,9 +146,10 @@ impl Device {
         };
         std::fs::read_to_string(self.home().join(file)).unwrap()
     }
-    /// As `mur agent rename` does it: the id stays.
+    /// As `mur agent rename` does it: the id and the key stay.
     fn rename(&self, from: &str, to: &str) {
         let agents = self.home().join("agents");
+        mur_common::identity::rename_private_key(&agents.join(from), &agents.join(to)).unwrap();
         let path = agents.join(from).join("profile.yaml");
         let body = std::fs::read_to_string(&path).unwrap();
         let body = body.replace(&format!("name: {from}\n"), &format!("name: {to}\n"));

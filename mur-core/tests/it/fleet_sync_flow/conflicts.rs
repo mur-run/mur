@@ -4,6 +4,8 @@ use super::*;
 use std::process::Stdio;
 use std::time::Duration;
 
+const EVERY_WAY: [Prefer; 3] = [Prefer::Neither, Prefer::Local, Prefer::Server];
+
 /// What else `mur sync fleet` asks a server that only has agents.
 async fn serve_the_command(server: &MockServer) {
     let nothing = serde_json::json!({"entities": null, "version": 0});
@@ -191,6 +193,9 @@ async fn a_lost_manifest_allows_no_force_before_a_plain_sync() {
                 let error = error.to_string();
                 assert!(error.contains("`mur sync fleet` first"), "{error}");
             }
+            // One that does not get through has compared nothing.
+            let plain = fleet_pull("http://127.0.0.1:1", "tok", b.home(), b.2, Prefer::Neither);
+            assert!(plain.await.is_err());
         }
         assert_eq!(store.payload("id-x"), profile("x", "newer"));
 
@@ -214,85 +219,168 @@ async fn an_agent_renamed_here_replaces_no_newer_version() {
             b.pull().await;
         }
         b.rename("x", "mine");
-        let agents = b.home().join("agents");
         if made_again {
-            b.edit("x", "");
-            let new = "id: new-id\nname: x\nnote: new\n";
-            std::fs::write(agents.join("x/profile.yaml"), new).unwrap();
+            b.make("x", "new-id", "new");
         }
 
-        for _ in 0..2 {
-            b.pull().await;
-            let case = format!("made again: {made_again}, pull first: {pull_first}");
-            assert_eq!(b.push().await, None, "{case}");
+        for prefer in EVERY_WAY {
+            let case = format!("{prefer:?}, again: {made_again}, pull first: {pull_first}");
+            b.pull_with(prefer).await;
+            let pushed = b.try_push(prefer == Prefer::Local).await.unwrap();
+            assert_eq!(pushed, None, "{case}");
+            assert_eq!(
+                b.read("mine"),
+                "id: id-x\nname: mine\nnote: from b\n",
+                "{case}"
+            );
         }
 
         assert_eq!(store.payload("id-x"), profile("x", "from a"));
-        let mine = std::fs::read_to_string(agents.join("mine/profile.yaml")).unwrap();
-        assert_eq!(mine, "id: id-x\nname: mine\nnote: from b\n");
         a.pull().await;
         assert_eq!(a.read("x"), profile("x", "from a"));
+        // The way out that the message names.
         if made_again {
             assert_eq!(b.held(), ["id-x", "new-id"]);
-            continue;
+            assert_eq!(b.read("x"), "id: new-id\nname: x\nnote: new\n");
+            b.rename("x", "other");
+        } else {
+            assert_eq!(b.held(), ["id-x"]);
+            let second = b.home().join("agents/x");
+            assert!(!second.exists(), "a second agent with this id");
         }
-        assert_eq!(b.held(), ["id-x"]);
-        assert!(!agents.join("x").exists(), "a second agent with this id");
-        // The way out that the message names.
         b.rename("mine", "x");
         b.pull_with(Prefer::Server).await;
         assert_eq!(b.read("x"), profile("x", "from a"));
         assert!(b.copies().concat().contains("from b"));
-        assert_eq!((b.push().await, b.held()), (None, vec![]));
+        assert_eq!(b.push().await, made_again.then_some(3));
+        assert_eq!(b.held(), [""; 0]);
     }
 }
 
 #[tokio::test]
 async fn an_agent_renamed_elsewhere_waits_for_the_same_name_here() {
+    for (edited_there, edited_here) in [(false, false), (true, false), (false, true)] {
+        let (_server, store, a, b) = two_devices().await;
+        a.rename("x", "mine");
+        let there = if edited_there { "from a" } else { "old" };
+        a.make("mine", "id-x", there);
+        assert_eq!(a.push().await, Some(2));
+        let here = if edited_here { "from b" } else { "old" };
+        b.edit("x", here);
+        let renamed = store.payload("id-x");
+
+        for prefer in EVERY_WAY {
+            b.pull_with(prefer).await;
+            let pushed = b.try_push(prefer == Prefer::Local).await.unwrap();
+            assert_eq!(
+                (pushed, b.held()),
+                (None, vec!["id-x".into()]),
+                "{prefer:?}"
+            );
+        }
+        assert_eq!(store.payload("id-x"), renamed);
+        assert!(!b.home().join("agents/mine").exists());
+        assert_eq!(b.read("x"), profile("x", here));
+
+        // The name counts as an edit. With another one the user has to choose.
+        b.rename("x", "mine");
+        b.pull().await;
+        assert_eq!(b.held().is_empty(), here == there);
+        b.pull_with(Prefer::Server).await;
+        assert_eq!(b.read("mine"), renamed);
+        let copies = b.copies().concat();
+        assert_eq!(copies.contains(&format!("note: {here}")), here != there);
+        assert_eq!((b.push().await, b.held()), (None, vec![]));
+    }
+}
+
+/// Another agent here already has the name that the one there got.
+#[tokio::test]
+async fn an_agent_renamed_elsewhere_is_not_mixed_up_with_another_one() {
+    let (_server, store, a, b) = two_devices().await;
+    b.make("mine", "id-of-b", "from b");
+    assert_eq!(b.push().await, Some(2));
+    a.rename("x", "mine");
+    assert_eq!(a.try_push(true).await.unwrap(), Some(3));
+
+    for prefer in EVERY_WAY {
+        b.pull_with(prefer).await;
+        assert_eq!(b.try_push(prefer == Prefer::Local).await.unwrap(), None);
+        assert_eq!(b.held(), ["id-of-b", "id-x"], "{prefer:?}");
+        assert_eq!(b.read("mine"), "id: id-of-b\nname: mine\nnote: from b\n");
+        assert_eq!(b.read("x"), profile("x", "old"));
+    }
+
+    b.rename("mine", "other");
+    b.rename("x", "mine");
+    b.pull().await;
+    assert_eq!(b.push().await, Some(4));
+    assert_eq!(b.held(), [""; 0]);
+    let other = "id: id-of-b\nname: other\nnote: from b\n";
+    assert_eq!(store.payload("id-of-b"), other);
+    a.pull().await;
+    assert_eq!((a.read("other"), a.held()), (other.into(), vec![]));
+}
+
+/// The new `x` is not the one that this device has under that name.
+#[tokio::test]
+async fn an_agent_renamed_and_made_again_elsewhere_stays_two_agents() {
     let (_server, store, a, b) = two_devices().await;
     a.rename("x", "mine");
+    a.make("x", "new-id", "new");
     assert_eq!(a.push().await, Some(2));
-    let renamed = store.payload("id-x");
 
-    b.pull().await;
-    let forced = b.try_push(true).await.unwrap();
+    for prefer in EVERY_WAY {
+        b.pull_with(prefer).await;
+        assert_eq!(b.try_push(prefer == Prefer::Local).await.unwrap(), None);
+        assert_eq!(b.held(), ["id-x", "new-id"], "{prefer:?}");
+        assert_eq!(b.read("x"), profile("x", "old"));
+    }
 
-    assert_eq!(forced, None, "the `x` here is the old version");
-    assert_eq!(store.payload("id-x"), renamed);
-    assert!(!b.home().join("agents/mine").exists());
-    assert_eq!(b.read("x"), profile("x", "old"));
-    assert_eq!(b.held(), ["id-x"]);
     b.rename("x", "mine");
     b.pull().await;
     assert_eq!((b.push().await, b.held()), (None, vec![]));
+    assert_eq!(b.read("mine"), store.payload("id-x"));
+    assert_eq!(b.read("x"), store.payload("new-id"));
 }
 
-/// The version on the server needs a newer MUR. The flag is there to keep edits,
-/// and this device has none.
+/// The version on the server needs a newer MUR. The flag is there to keep edits.
+/// Without the manifest nothing shows whether this device has one.
 #[tokio::test]
 async fn a_forced_push_leaves_out_what_only_failed_to_download() {
-    let (_server, store, a, b) = two_devices().await;
-    a.edit("y", "from a");
-    a.push().await;
-    let newer = profile("x", "newer") + "notifications: {on_error: [{target: pager}]}\n";
-    {
-        let mut ents = store.0.lock().unwrap();
-        let x = ents.iter_mut().find(|e| e.logical_id == "id-x").unwrap();
-        (x.content_hash, x.version) = ("newer".into(), 3);
-        x.payload = Some(newer.clone());
+    for manifest_lost in [false, true] {
+        let (_server, store, a, b) = two_devices().await;
+        a.edit("y", "from a");
+        a.push().await;
+        let newer = profile("x", "newer") + "notifications: {on_error: [{target: pager}]}\n";
+        {
+            let mut ents = store.0.lock().unwrap();
+            let x = ents.iter_mut().find(|e| e.logical_id == "id-x").unwrap();
+            (x.content_hash, x.version) = ("newer".into(), 3);
+            x.payload = Some(newer.clone());
+        }
+        b.edit("y", "from b");
+        if manifest_lost {
+            b.lose_manifest(None);
+        }
+        b.pull().await;
+        assert_eq!(b.held(), ["id-x", "id-y"]);
+
+        assert_eq!(b.try_push(true).await.unwrap(), Some(4));
+
+        assert_eq!(store.payload("id-y"), profile("y", "from b"));
+        assert_eq!(store.payload("id-x"), newer);
+        assert_eq!(b.held(), ["id-x"]);
+        b.edit("x", "from b");
+        let forced = b.try_push(true).await.unwrap();
+        assert_eq!(forced, (!manifest_lost).then_some(5));
+        let kept = if manifest_lost {
+            newer
+        } else {
+            profile("x", "from b")
+        };
+        assert_eq!(store.payload("id-x"), kept);
     }
-    b.edit("y", "from b");
-    b.pull().await;
-    assert_eq!(b.held(), ["id-x", "id-y"]);
-
-    assert_eq!(b.try_push(true).await.unwrap(), Some(4));
-
-    assert_eq!(store.payload("id-y"), profile("y", "from b"));
-    assert_eq!(store.payload("id-x"), newer);
-    assert_eq!(b.held(), ["id-x"]);
-    b.edit("x", "from b");
-    assert_eq!(b.try_push(true).await.unwrap(), Some(5));
-    assert_eq!(store.payload("id-x"), profile("x", "from b"));
 }
 
 /// The hold is under the id that the agent has here, and the server has another.
