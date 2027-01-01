@@ -10,7 +10,8 @@ const gate = {
   summary: "echo", action: "echo", note: null,
 };
 let pending: object[] = [];
-let list: () => Promise<unknown> = () => Promise.resolve(pending);
+const found = (items: object[], unreadable_channels: string[] = []) => ({ items, unreadable_channels });
+let list: () => Promise<unknown> = () => Promise.resolve(found(pending));
 let answer: () => Promise<unknown> = () => Promise.resolve(null);
 const invoke = vi.fn((cmd: string, _args?: unknown): Promise<unknown> => {
   if (cmd === "hitl_pending_list") return list();
@@ -31,11 +32,15 @@ Object.defineProperty(globalThis, "localStorage", {
 });
 
 /** Wired as DashboardApp wires it. */
-function Home() {
-  const { items, refresh } = useInbox();
+let showHome: (on: boolean) => void = () => {};
+function Dashboard() {
+  const [on, setOn] = useState(true);
+  showHome = setOn;
+  const { items, hitlIncomplete, refresh } = useInbox();
   const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
-  return (
+  return on && (
     <NeedsYou
+      incomplete={hitlIncomplete}
       items={visibleInboxItems(items, gone)}
       onRefresh={refresh}
       onDismiss={(it) => setGone((s) => new Set(s).add(`${it.kind}:${it.id}`))}
@@ -44,6 +49,7 @@ function Home() {
   );
 }
 const cards = () => document.querySelectorAll(".hitl-card").length;
+const notice = () => document.querySelector("[role=status]") !== null;
 const poll = () => act(async () => void (await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)));
 const deny = () => act(async () => document.querySelector<HTMLElement>(".hitl-card__btn--deny")!.click());
 
@@ -51,10 +57,10 @@ let root: Root;
 beforeEach(async () => {
   vi.useFakeTimers();
   pending = [];
-  list = () => Promise.resolve(pending);
+  list = () => Promise.resolve(found(pending));
   answer = () => Promise.resolve(null);
   root = createRoot(document.body.appendChild(document.createElement("div")));
-  await act(async () => root.render(<LanguageProvider><Home /></LanguageProvider>));
+  await act(async () => root.render(<LanguageProvider><Dashboard /></LanguageProvider>));
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -92,7 +98,7 @@ it("keeps the card when the answer was not recorded", async () => {
 
 it("ignores a slow scan that finishes after a newer one", async () => {
   const finish: ((rows: object[]) => void)[] = [];
-  list = () => new Promise((resolve) => finish.push(resolve));
+  list = () => new Promise((resolve) => finish.push((rows) => resolve(found(rows))));
   await poll();
   await poll();
   await act(async () => finish[1]([gate]));
@@ -107,4 +113,66 @@ it("keeps the cards when a scan fails", async () => {
   list = () => Promise.reject("unreadable");
   await poll();
   expect(cards()).toBe(1);
+});
+
+it("keeps the card of a channel it could not read, and only that one", async () => {
+  pending = [gate, { ...gate, channel_id: "other", hitl_id: "g2" }];
+  await poll();
+  expect(cards()).toBe(2);
+  expect(notice()).toBe(false);
+  list = () => Promise.resolve(found([], ["wf"]));
+  await poll();
+  await poll();
+  expect(cards()).toBe(1);
+  expect(notice()).toBe(true);
+  list = () => Promise.resolve(found([]));
+  await poll();
+  expect(cards()).toBe(0);
+  expect(notice()).toBe(false);
+});
+
+it("says so when the approvals could not be read and there is no card to keep", async () => {
+  list = () => Promise.reject("unreadable");
+  await poll();
+  expect(cards()).toBe(0);
+  expect(notice()).toBe(true);
+  list = () => Promise.resolve(found([]));
+  await poll();
+  expect(notice()).toBe(false);
+});
+
+it("takes no second answer after leaving Home and coming back", async () => {
+  pending = [gate];
+  await poll();
+  await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+  let recorded: (v: null) => void = () => {};
+  answer = () => new Promise((resolve) => (recorded = resolve));
+  invoke.mockClear();
+  await deny();
+  await act(async () => showHome(false));
+  await act(async () => showHome(true));
+  await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+  const allow = document.querySelector<HTMLButtonElement>(".hitl-card__btn--allow")!;
+  expect(allow.disabled).toBe(true);
+  await act(async () => allow.click());
+  expect(invoke.mock.calls.filter(([c]) => c === "channel_hitl_respond")).toHaveLength(1);
+  await act(async () => recorded(null));
+  expect(cards()).toBe(0);
+});
+
+it("shows an answer that failed while Home was closed, until it has been seen", async () => {
+  pending = [gate];
+  await poll();
+  await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+  let fail: (e: string) => void = () => {};
+  answer = () => new Promise((_, reject) => (fail = reject));
+  await deny();
+  await act(async () => showHome(false));
+  await act(async () => fail("no such request"));
+  await act(async () => showHome(true));
+  expect(document.body.textContent).toContain("no such request");
+  await act(async () => showHome(false));
+  await act(async () => showHome(true));
+  expect(cards()).toBe(1);
+  expect(document.body.textContent).not.toContain("no such request");
 });

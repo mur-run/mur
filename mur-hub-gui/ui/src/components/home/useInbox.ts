@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAgents } from "../../context/AgentContext";
@@ -11,7 +11,7 @@ import { pendingToItem as browserPendingToItem } from "../browser/browserModel";
 
 export const POLL_INTERVAL_MS = 30_000;
 
-/** Raw shape of `hitl_pending_list()` items (`HitlRequestView`, hitl.rs). */
+/** Raw shape of `hitl_pending_list()` `items` (`HitlRequestView`, hitl.rs). */
 export interface RawHitl {
   channel_id: string;
   hitl_id: string;
@@ -19,6 +19,13 @@ export interface RawHitl {
   summary: string;
   risk: string;
   ts: string;
+}
+
+/** Raw shape of `hitl_pending_list()` (`PendingListView`, hitl.rs). */
+export interface RawHitlList {
+  items: RawHitl[];
+  /** Channels that could not be read: `items` says nothing about them. */
+  unreadable_channels: string[];
 }
 
 /** Raw shape of `install_inbox_list()` items (`InstallRequestView`, install_inbox.rs). */
@@ -167,12 +174,15 @@ function filterNulls<T>(items: (T | null)[]): T[] {
  * Aggregates the five inbox sources (HITL approvals, install requests,
  * companion bridge messages, blocked skill upgrades, SSH requests) into one sorted,
  * deduplicated `InboxItem[]`. Per-source failures are swallowed so one
- * broken source doesn't blank the others.
+ * broken source doesn't blank the others. `hitlIncomplete`: the last look for
+ * approvals failed, or could not read every channel, so some may be missing.
  */
-export function useInbox(): { items: InboxItem[]; refresh: () => void } {
+export function useInbox(): { items: InboxItem[]; hitlIncomplete: boolean; refresh: () => void } {
   const { agents } = useAgents();
   const { lang } = useT();
-  const [hitlItems, setHitlItems] = useState<InboxItem[]>([]);
+  const [hitlRows, setHitlRows] = useState<RawHitl[]>([]);
+  const [hitlIncomplete, setHitlIncomplete] = useState(false);
+  const hitlItems = useMemo(() => filterNulls(hitlRows.map((r) => hitlToItem(r, lang))), [hitlRows, lang]);
   const [installItems, setInstallItems] = useState<InboxItem[]>([]);
   const [companionItems, setCompanionItems] = useState<InboxItem[]>([]);
   const [blockedItems, setBlockedItems] = useState<InboxItem[]>([]);
@@ -181,20 +191,27 @@ export function useInbox(): { items: InboxItem[]; refresh: () => void } {
   const agentNamesRef = useRef<string[]>([]);
   agentNamesRef.current = agents.map((a) => a.name);
 
-  const hitlScan = useRef({ started: 0, shown: 0 });
+  const hitlScan = useRef({ started: 0, shown: 0, failed: 0 });
   const refreshHitl = useCallback(() => {
     // Scans overlap and can finish out of order. One that started before the
     // scan on screen is older news: it would hide a new gate or bring back an
     // answered one.
     const scan = ++hitlScan.current.started;
-    invoke<RawHitl[]>("hitl_pending_list")
-      .then((raw) => {
+    invoke<RawHitlList>("hitl_pending_list")
+      .then(({ items, unreadable_channels }) => {
         if (scan < hitlScan.current.shown) return;
         hitlScan.current.shown = scan;
-        setHitlItems(filterNulls(raw.map((r) => hitlToItem(r, lang))));
+        // A card of a channel that could not be read stays: nobody answered it.
+        const unread = new Set(unreadable_channels);
+        setHitlRows((shown) => [...items, ...shown.filter((r) => unread.has(r?.channel_id))]);
+        if (scan > hitlScan.current.failed) setHitlIncomplete(unread.size > 0);
       })
-      .catch(() => {});
-  }, [lang]);
+      .catch(() => {
+        if (scan < hitlScan.current.shown) return;
+        hitlScan.current.failed = Math.max(scan, hitlScan.current.failed);
+        setHitlIncomplete(true);
+      });
+  }, []);
 
   const refreshInstall = useCallback(() => {
     invoke<RawInstall[]>("install_inbox_list")
@@ -294,5 +311,5 @@ export function useInbox(): { items: InboxItem[]; refresh: () => void } {
 
   const items = mergeInbox([hitlItems, installItems, companionItems, blockedItems, sshItems, browserItems]);
 
-  return { items, refresh };
+  return { items, hitlIncomplete, refresh };
 }

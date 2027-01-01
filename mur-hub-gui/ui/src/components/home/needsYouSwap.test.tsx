@@ -57,7 +57,7 @@ function Home() {
   refresh = (ids) => setItems(ids.map(gate));
   return (
     <div className="home-page">
-      <NeedsYou items={items} onRefresh={() => setItems((l) => l.filter((i) => !approved().includes((i.payload as { hitl_id: string }).hitl_id)))} onDismiss={() => {}} onPeekAgent={() => {}} />
+      <NeedsYou items={items} incomplete={false} onRefresh={() => setItems((l) => l.filter((i) => !approved().includes((i.payload as { hitl_id: string }).hitl_id)))} onDismiss={() => {}} onPeekAgent={() => {}} />
       <section id="below" />
     </div>
   );
@@ -154,11 +154,13 @@ it("an error that goes away holds back the card that moves up", async () => {
   await failFirst();
   await resized();
   await wait(1000);
-  invoke.mockImplementationOnce(() => new Promise(() => {}));
+  let recorded: (v: null) => void = () => {};
+  invoke.mockImplementationOnce(() => new Promise((resolve) => (recorded = resolve)));
   await approve(0);
   await resized();
   await approve(1);
   expect(approved()).toEqual(["g1"]);
+  await act(async () => recorded(null)); // an answer outlives its card, and so this test
 });
 
 it("text that wraps differently holds back the buttons it moves inside the first card", async () => {

@@ -1155,6 +1155,7 @@ export const en = {
   "home.upgrade.dismiss": "Dismiss",
   "home.hitl.approve": "Approve",
   "home.hitl.deny": "Deny",
+  "home.hitl.incomplete": "MUR could not read every channel, so some approvals may be missing or out of date here. It keeps trying.",
   "home.inbox.hitlTitle": "{agent}: approval needed",
   "home.inbox.hitlRisk": "Risk: {risk}",
   "home.inbox.installTitle": "Install request: {type}",

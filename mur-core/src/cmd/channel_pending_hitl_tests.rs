@@ -141,7 +141,9 @@ fn unresolved_gate_included_resolved_gate_excluded() {
     home.ask(&b, "hitl-closed");
     home.answer(&b, "hitl-closed");
 
-    let gates = pending_hitl_gates(home.path()).unwrap();
+    let found = pending_hitl_gates(home.path()).unwrap();
+    assert!(found.unreadable_channels.is_empty());
+    let gates = found.gates;
     assert_eq!(gates.len(), 1);
     assert_eq!(gates[0].hitl_id, "hitl-open");
     assert_eq!(gates[0].channel_id, a);
@@ -178,7 +180,10 @@ fn an_unreadable_channel_is_warned_not_silently_skipped() {
 
     let (gates, logged) =
         mur_test_log::capture(tracing::Level::WARN, || pending_hitl_gates(home.path()));
-    let gates = gates.unwrap();
+    let PendingHitlGates {
+        gates,
+        unreadable_channels,
+    } = gates.unwrap();
 
     assert_eq!(
         gates.len(),
@@ -187,6 +192,11 @@ fn an_unreadable_channel_is_warned_not_silently_skipped() {
     );
     assert_eq!(gates[0].hitl_id, "hitl-open");
 
+    assert_eq!(
+        unreadable_channels,
+        std::slice::from_ref(&bad),
+        "the caller must be told which channel it knows nothing about"
+    );
     assert!(
         logged.contains(&bad),
         "the unreadable channel must be named in a warning, not silently skipped: {logged}"
@@ -239,7 +249,7 @@ fn a_request_the_router_did_not_sign_is_not_listed() {
     let ch = home.channel();
     home.ask_unsigned(&ch, "forged");
     assert!(home.gates_in(&ch).is_empty());
-    assert!(pending_hitl_gates(home.path()).unwrap().is_empty());
+    assert!(pending_hitl_gates(home.path()).unwrap().gates.is_empty());
 }
 
 #[test]
@@ -319,6 +329,7 @@ fn every_listed_gate_is_answerable_and_every_hidden_one_is_not() {
     let events = home.svc.load_events(&ch).unwrap();
     let listed: std::collections::HashSet<String> = pending_hitl_gates(home.path())
         .unwrap()
+        .gates
         .into_iter()
         .map(|g| g.hitl_id)
         .collect();

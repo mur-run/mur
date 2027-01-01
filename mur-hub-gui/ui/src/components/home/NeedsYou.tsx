@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../../i18n";
 import type { InboxItem } from "./inbox";
 import type {
@@ -11,6 +10,7 @@ import type {
 import { InboxIcon } from "./InboxIcon";
 import { isHighRisk, riskLabel } from "./risk";
 import { useMoveGuard } from "./useMoveGuard";
+import { useGateAnswer } from "./useGateAnswer";
 import { SshInboxCard } from "../ssh/SshInboxCard";
 import { BrowserInboxCard } from "../browser/BrowserInboxCard";
 import type { PendingView as BrowserPendingView } from "../browser/browserApi";
@@ -19,6 +19,8 @@ import type { PendingView } from "../ssh/sshApi";
 interface Props {
   /** Already filtered by the caller's dismissed-set (single source of truth). */
   items: InboxItem[];
+  /** Some approvals could not be read: say so, or their absence reads as "none". */
+  incomplete: boolean;
   /** Re-pull the inbox after an action resolves an item. */
   onRefresh: () => void;
   /** Dismiss an item for this session; owned by the caller so the badge stays in sync. */
@@ -29,22 +31,22 @@ interface Props {
 
 /**
  * Unified inbox — one card per pending item, dispatched by kind. Hidden
- * entirely when there is nothing to act on. `items` arrives pre-filtered by
- * the caller's dismissed-set so this list and the sidebar/Dock badge never
- * drift apart.
+ * entirely when there is nothing to act on and nothing it failed to read.
+ * `items` arrives pre-filtered by the caller's dismissed-set so this list and
+ * the sidebar/Dock badge never drift apart.
  */
-export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
+export function NeedsYou({ items, incomplete, onRefresh, onDismiss, onPeekAgent }: Props) {
   const { t } = useT();
   // An answered card leaves the list, a new one comes in, or a card changes its
   // size: the others move. A card that stayed where it is keeps working.
   const { listRef, onClickCapture } = useMoveGuard(items);
 
-  if (items.length === 0) return null;
+  if (items.length === 0 && !incomplete) return null;
 
   return (
     <section className="home-section home-needs-you" onClickCapture={onClickCapture}>
       <h2 className="home-section__title">{t("home.needsYou")}</h2>
-      <div className="home-cards" ref={listRef}>
+      {items.length > 0 && <div className="home-cards" ref={listRef}>
         {items.map((it) => {
           switch (it.kind) {
             case "hitl":
@@ -112,7 +114,9 @@ export function NeedsYou({ items, onRefresh, onDismiss, onPeekAgent }: Props) {
               return null;
           }
         })}
-      </div>
+      </div>}
+      {/* Below the cards: above, it would move them under the pointer. */}
+      {incomplete && <p className="home-card__err" role="status">{t("home.hitl.incomplete")}</p>}
     </section>
   );
 }
@@ -135,27 +139,7 @@ function HitlInboxCard({
 }) {
   const { t } = useT();
   const agent = item.agent;
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-
-  async function respond(allow: boolean) {
-    if (busy) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      await invoke("channel_hitl_respond", {
-        channelId: raw.channel_id,
-        hitlId: raw.hitl_id,
-        allow,
-        reason: null,
-      });
-      onResolved();
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const { busy, err, respond } = useGateAnswer(raw, onResolved);
 
   return (
     <div className="home-card hitl-card">
