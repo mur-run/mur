@@ -13,6 +13,7 @@ use anyhow::Result;
 use futures::Future;
 use mur_common::hitl::shown::{escape, inline};
 use mur_common::pipeline::{PipelineExpr, PipelineOutput, PipelineStatus, inject_input};
+use mur_common::workflow::Workflow;
 use tokio_util::sync::CancellationToken;
 
 /// Type alias for the result vector from `tokio::spawn` join_all in parallel execution.
@@ -129,43 +130,37 @@ impl PipelineExecutor {
         })
     }
 
-    /// Run a single workflow by name/ID.
+    /// Run the workflow called exactly `id`. Nobody is asked here, so a name
+    /// that is not found fails instead of running the closest match.
+    async fn run_single(&self, id: &str, input: Option<PipelineOutput>) -> Result<PipelineOutput> {
+        if let Some(workflow) = self.store.resolve(id)? {
+            return self.run_workflow(&workflow, input).await;
+        }
+        eprintln!("Pipeline: workflow not found: {}", inline(id));
+        Ok(PipelineOutput {
+            workflow_id: id.to_string(),
+            status: PipelineStatus::Failed,
+            output_text: Some(format!("workflow not found: {}", id)),
+            output_data: None,
+            exit_code: 1,
+            duration_ms: 0,
+            tokens_used: 0,
+        })
+    }
+
+    /// Run `workflow` itself. A caller that already showed it to someone must
+    /// use this: looking it up again by name could find a different one.
     ///
     /// - Substitutes `{{input}}` in step descriptions and commands with piped input.
     /// - Executes shell commands and captures stdout as output.
     /// - For prompt-only steps (no command), the description becomes output.
     /// - The last step's output becomes the workflow's `PipelineOutput.output_text`.
-    async fn run_single(&self, id: &str, input: Option<PipelineOutput>) -> Result<PipelineOutput> {
+    pub async fn run_workflow(
+        &self,
+        workflow: &Workflow,
+        input: Option<PipelineOutput>,
+    ) -> Result<PipelineOutput> {
         let start = Instant::now();
-
-        // Look up workflow (exact match, then keyword fallback)
-        let workflow = match self.store.get(id) {
-            Ok(w) => w,
-            Err(_) => {
-                let all = self.store.list_all()?;
-                let q = id.to_lowercase();
-                match all.into_iter().find(|w| {
-                    let text = format!("{} {} {}", w.name, w.description, w.tools.join(" "))
-                        .to_lowercase();
-                    text.contains(&q)
-                }) {
-                    Some(w) => w,
-                    None => {
-                        let duration_ms = start.elapsed().as_millis() as u64;
-                        eprintln!("Pipeline: workflow not found: {}", id);
-                        return Ok(PipelineOutput {
-                            workflow_id: id.to_string(),
-                            status: PipelineStatus::Failed,
-                            output_text: Some(format!("workflow not found: {}", id)),
-                            output_data: None,
-                            exit_code: 1,
-                            duration_ms,
-                            tokens_used: 0,
-                        });
-                    }
-                }
-            }
-        };
 
         // Extract input text for {{input}} substitution
         let input_text = input.as_ref().and_then(|p| p.output_text.as_deref());

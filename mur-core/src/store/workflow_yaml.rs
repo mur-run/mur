@@ -3,7 +3,7 @@
 //! Workflows are stored as individual YAML files in `~/.mur/workflows/`.
 //! Mirrors `YamlStore` but for the `Workflow` type.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use mur_common::workflow::Workflow;
 use std::fs;
 use std::path::PathBuf;
@@ -79,6 +79,24 @@ impl WorkflowYamlStore {
         let workflow: Workflow = serde_yaml::from_str(&content)
             .with_context(|| format!("Failed to parse workflow YAML: {}", path.display()))?;
         Ok(workflow)
+    }
+
+    /// The workflow called exactly `name`: its file name, or else the `name:`
+    /// inside one. `None` when there is none. A file that does not load, or a
+    /// `name:` that several files share, is an error rather than a guess.
+    pub fn resolve(&self, name: &str) -> Result<Option<Workflow>> {
+        if self.exists(name) {
+            return self.get(name).map(Some);
+        }
+        let mut named: Vec<_> = self.list_all()?;
+        named.retain(|w| w.name == name);
+        ensure!(
+            named.len() <= 1,
+            "{} workflow files are named `{}`; use a file name instead",
+            named.len(),
+            name.escape_debug()
+        );
+        Ok(named.pop())
     }
 
     /// Save a workflow to disk (atomic: write temp -> rename).
@@ -170,6 +188,33 @@ mod tests {
         assert_eq!(loaded.steps[0].description, "First step");
         assert_eq!(loaded.tools, vec!["bash"]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_takes_only_an_exact_name_and_refuses_to_guess() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let store = WorkflowYamlStore::new(tmp.path().to_path_buf())?;
+        let put = |file: &str, name: &str| {
+            let yaml = serde_yaml::to_string(&make_test_workflow(name)).unwrap();
+            fs::write(tmp.path().join(file), yaml).unwrap();
+        };
+        put("foo.yaml", "bar");
+        put("one.yaml", "inner");
+
+        // The file name wins, and a `name:` inside a file is found.
+        assert_eq!(store.resolve("foo")?.unwrap().name, "bar");
+        assert_eq!(store.resolve("inner")?.unwrap().name, "inner");
+        // Part of a name or a description is not a name.
+        assert!(store.resolve("inn")?.is_none());
+        assert!(store.resolve("Test workflow")?.is_none());
+
+        put("two.yaml", "inner");
+        let err = store.resolve("inner").unwrap_err().to_string();
+        assert!(err.contains("2 workflow files"), "{err}");
+        // A file that does not load is not passed over for another one.
+        fs::write(tmp.path().join("bar.yaml"), "steps: [")?;
+        assert!(store.resolve("bar").is_err());
         Ok(())
     }
 

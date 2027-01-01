@@ -154,6 +154,7 @@ async fn run_workflow_skill(
 
 /// Run a workflow — output as executable prompt for AI consumption.
 /// Accepts exact name, semantic query, or pipeline expression (w1 | w2 && w3, w4).
+/// Names in a pipeline expression must be exact.
 pub(crate) async fn cmd_workflow_run(
     query: &str,
     fail_fast: bool,
@@ -186,28 +187,14 @@ pub(crate) async fn cmd_workflow_run(
 
     let store = WorkflowYamlStore::default_store()?;
 
-    // Try exact match first
-    if let Ok(w) = store.get(query) {
-        if prompt {
-            print_workflow_prompt(&w);
-        } else {
-            let executor = crate::executor::pipeline::PipelineExecutor::new(store)
-                .with_fail_fast(fail_fast)
-                .with_yes(yes);
-            let expr = mur_common::pipeline::PipelineExpr::Single(w.name.clone());
-            let output = executor.execute(&expr, None).await?;
-            if output.exit_code != 0 {
-                std::process::exit(output.exit_code);
-            }
-        }
-        return Ok(());
-    }
-
     // Exact workflow-skill match, BEFORE the fuzzy searches below. A scheduled
     // run has no TTY, so if semantic search claimed this name first the fuzzy
-    // confirm would refuse it and the fire would be a silent no-op.
+    // confirm would refuse it and the fire would be a silent no-op. A workflow
+    // file of the same name still comes first.
     let mur_dir = crate::paths::mur_root(None);
-    if let Some(skill) = find_workflow_skill(&mur_dir, query) {
+    if !store.exists(query)
+        && let Some(skill) = find_workflow_skill(&mur_dir, query)
+    {
         if prompt {
             eprintln!("# {} — {}", skill.manifest.name, skill.manifest.description);
         } else {
@@ -216,10 +203,28 @@ pub(crate) async fn cmd_workflow_run(
         return Ok(());
     }
 
+    // An exact name never falls through to the searches below: not when it is
+    // only the `name:` inside a file, and not when its file does not load.
+    if let Some(w) = store.resolve(query)? {
+        if prompt {
+            print_workflow_prompt(&w);
+        } else {
+            let executor = crate::executor::pipeline::PipelineExecutor::new(store)
+                .with_fail_fast(fail_fast)
+                .with_yes(yes);
+            let output = executor.run_workflow(&w, None).await?;
+            if output.exit_code != 0 {
+                std::process::exit(output.exit_code);
+            }
+        }
+        return Ok(());
+    }
+
     // Semantic search
     let index_path = crate::paths::mur_root(None).join("index");
 
-    let mut best_name: Option<String> = None;
+    // The workflow itself, not its name: what is confirmed is what runs.
+    let mut best = None;
     // Track HOW we resolved a non-exact match, so we can confirm before executing.
     let mut match_via = "match";
     let mut match_score: Option<f32> = None;
@@ -241,8 +246,9 @@ pub(crate) async fn cmd_workflow_run(
                 })?;
             if let Some(r) = results.first()
                 && r.similarity > 0.6
+                && let Some(w) = store.resolve(&r.name)?
             {
-                best_name = Some(r.name.clone());
+                best = Some(w);
                 match_via = "semantic search";
                 match_score = Some(r.similarity);
             }
@@ -250,31 +256,29 @@ pub(crate) async fn cmd_workflow_run(
     }
 
     // Fallback: keyword search
-    if best_name.is_none() {
+    if best.is_none() {
         let all = store.list_all()?;
         let q = query.to_lowercase();
-        if let Some(w) = all.iter().find(|w| {
+        if let Some(w) = all.into_iter().find(|w| {
             let text = format!("{} {} {}", w.name, w.description, w.tools.join(" ")).to_lowercase();
             text.contains(&q)
         }) {
-            best_name = Some(w.name.clone());
+            best = Some(w);
             match_via = "keyword match";
         }
     }
 
-    match best_name {
-        Some(name) => {
+    match best {
+        Some(w) => {
             if prompt {
-                let w = store.get(&name)?;
                 print_workflow_prompt(&w);
-            } else if !confirm_fuzzy_run(query, &name, match_via, match_score, yes) {
+            } else if !confirm_fuzzy_run(query, &w.name, match_via, match_score, yes) {
                 return Ok(());
             } else {
                 let executor = crate::executor::pipeline::PipelineExecutor::new(store)
                     .with_fail_fast(fail_fast)
                     .with_yes(yes);
-                let expr = mur_common::pipeline::PipelineExpr::Single(name);
-                let output = executor.execute(&expr, None).await?;
+                let output = executor.run_workflow(&w, None).await?;
                 if output.exit_code != 0 {
                     std::process::exit(output.exit_code);
                 }
