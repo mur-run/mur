@@ -248,7 +248,8 @@ fn an_approval_sent_to_the_phone_shows_what_will_run() {
     assert!(text(0).contains("Run the tests"), "{}", text(0));
     assert!(text(1).contains("can only be denied"), "{}", text(1));
 
-    respond_hitl(tmp.path(), &ch.id, "h2", true, "");
+    let err = respond_hitl(tmp.path(), &ch.id, "h2", true, "").unwrap_err();
+    assert!(format!("{err:#}").contains("can only be denied"), "{err:#}");
     let answered = |svc: &ChannelService| {
         svc.load_events(&ch.id)
             .unwrap()
@@ -257,7 +258,7 @@ fn an_approval_sent_to_the_phone_shows_what_will_run() {
             .count()
     };
     assert_eq!(answered(&svc), 0, "an allow for nothing is not recorded");
-    respond_hitl(tmp.path(), &ch.id, "h2", false, "");
+    respond_hitl(tmp.path(), &ch.id, "h2", false, "").unwrap();
     assert_eq!(answered(&svc), 1);
 }
 
