@@ -307,7 +307,8 @@ pub(super) async fn execute_step(
             // blocked; interactively it is a refusal the human just gave.
             let refused = std::io::IsTerminal::is_terminal(&std::io::stdin());
             eprintln!(
-                "  Step {sid}: needs_approval and {} — not run. Re-run interactively, or with `--yes` to auto-approve.",
+                "  Step {}: needs_approval and {} — not run. Re-run interactively, or with `--yes` to auto-approve.",
+                mur_common::hitl::shown::inline(&sid),
                 if refused { "declined" } else { "nobody to ask" }
             );
             emit(

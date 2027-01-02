@@ -2,7 +2,7 @@
 //! human — with no channel bookkeeping. Split out of `step.rs`.
 
 use super::*;
-use crate::executor::pipeline::indented;
+use crate::executor::pipeline::{indented, print_stderr, print_stdout};
 use mur_common::hitl::shown::inline;
 
 /// The command `step` runs, with its variables and piped input filled in.
@@ -30,6 +30,11 @@ pub(super) async fn execute_step_inner(
     step_index: usize,
 ) -> StepResult {
     let start = std::time::Instant::now();
+    // For the terminal only: an id left raw could hide a later approval prompt.
+    let sid = match &step.id {
+        Some(id) => inline(id),
+        None => step_index.to_string(),
+    };
 
     // ── Command-mode ──
     if let Some(cmd_string) = resolved_command(step, opts) {
@@ -37,7 +42,7 @@ pub(super) async fn execute_step_inner(
         let display_cmd = cmd_string.trim();
         eprintln!(
             "  Step {}: {} (`{}`)",
-            step.id.as_deref().unwrap_or(&step_index.to_string()),
+            sid,
             inline(&step.description),
             inline(display_cmd)
         );
@@ -53,11 +58,7 @@ pub(super) async fn execute_step_inner(
                 Some(secs) => match tokio_timeout(Duration::from_secs(secs), cmd.output()).await {
                     Ok(Ok(out)) => Some(out),
                     Ok(Err(e)) => {
-                        eprintln!(
-                            "  Step {} exec error: {}",
-                            step.id.as_deref().unwrap_or(&step_index.to_string()),
-                            e
-                        );
+                        eprintln!("  Step {} exec error: {}", sid, e);
                         return StepResult {
                             exit_code: 1,
                             output_text: format!("exec error: {e}"),
@@ -71,10 +72,7 @@ pub(super) async fn execute_step_inner(
                         };
                     }
                     Err(_) => {
-                        eprintln!(
-                            "  Step {} timed out after {secs}s",
-                            step.id.as_deref().unwrap_or(&step_index.to_string())
-                        );
+                        eprintln!("  Step {} timed out after {secs}s", sid);
                         return StepResult {
                             exit_code: -1,
                             output_text: "timeout".to_string(),
@@ -91,11 +89,7 @@ pub(super) async fn execute_step_inner(
                 None => match cmd.output().await {
                     Ok(out) => Some(out),
                     Err(e) => {
-                        eprintln!(
-                            "  Step {} exec error: {}",
-                            step.id.as_deref().unwrap_or(&step_index.to_string()),
-                            e
-                        );
+                        eprintln!("  Step {} exec error: {}", sid, e);
                         return StepResult {
                             exit_code: 1,
                             output_text: format!("exec error: {e}"),
@@ -116,12 +110,10 @@ pub(super) async fn execute_step_inner(
 
         let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
         let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-        if !stderr_str.is_empty() {
-            eprint!("{}", stderr_str);
-        }
-        if !stdout_str.is_empty() {
-            print!("{}", stdout_str);
-        }
+        // A run with a channel asks there, not on this terminal.
+        let may_ask = !opts.yes && opts.channel_id.is_none();
+        print_stderr(&stderr_str, may_ask);
+        print_stdout(&stdout_str, may_ask);
 
         let exit_code = output.status.code().unwrap_or(1);
 
@@ -148,14 +140,14 @@ pub(super) async fn execute_step_inner(
         let not_delegated = if is_undelegated(step, opts) {
             format!(
                 " [not delegated to {}: no channel]",
-                step.delegate_to.as_deref().unwrap_or_default()
+                inline(step.delegate_to.as_deref().unwrap_or_default())
             )
         } else {
             String::new()
         };
         eprintln!(
             "  Step {}: {} {}{not_delegated}",
-            step.id.as_deref().unwrap_or(&step_index.to_string()),
+            sid,
             indented(&step.description),
             step.tool
                 .as_deref()
