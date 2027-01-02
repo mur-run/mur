@@ -181,6 +181,34 @@ fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
     }
 }
 
+/// A router that cannot be reached wrote no report either, so the turn must not
+/// look like one whose report was whole. A run that asks for none has no
+/// failure to report.
+#[test]
+fn a_router_that_cannot_be_reached_is_a_failed_synthesis() {
+    let home = tempfile::tempdir().unwrap();
+    let meter = crate::cmd::fleet::oneshot_budget::OneShotBudget::new(
+        1.0,
+        1.0,
+        "r".into(),
+        Default::default(),
+        Default::default(),
+    );
+    for (done_when, unjudged) in [(format!("marker:{MARKER}"), true), (String::new(), false)] {
+        let fleet: mur_common::fleet::Fleet = serde_yaml_ng::from_str(&format!(
+            "name: dr\ngoal: g\nrouter: r\nmembers: [w]\nchannel_id: fleet-dr\nloop:\n  done_when: '{done_when}'\n"
+        ))
+        .unwrap();
+        let turn = super::guarded_steps::synthesis_turn(home.path(), "dr", &fleet, "g", "", &meter);
+        assert_eq!(
+            (turn.unjudged, turn.cut),
+            (unjudged, false),
+            "{done_when:?}"
+        );
+        assert_eq!(turn.usage.total(), 0);
+    }
+}
+
 #[test]
 fn a_stopped_run_buys_no_repair_turn() {
     let (text, _, prompts) = compose(&[UNSOURCED, SOURCED], false);

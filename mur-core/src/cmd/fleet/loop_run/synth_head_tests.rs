@@ -9,6 +9,8 @@ use mur_channel::ChannelService;
 use mur_common::channel::EventKind;
 use mur_common::fleet::{Fleet, FleetLoop, FleetStep};
 use mur_common::identity::AgentIdentity;
+#[cfg(unix)]
+use serde_json::Value;
 
 use super::*;
 use crate::channel_writer::{CONTROL_PLANE_AGENT, append_with_key, plant_identity_for, writer_key};
@@ -314,7 +316,7 @@ fn an_unreadable_control_plane_key_neither_blocks_nor_reseals_a_synthesis() {
 // ── a whole loop run, with fake agents on unix sockets ─────────────────────
 
 #[cfg(unix)]
-fn running_lock(home: &Path, name: &str, sock: &Path) {
+pub(super) fn running_lock(home: &Path, name: &str, sock: &Path) {
     let dir = home.join("agents").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -466,7 +468,8 @@ async fn a_run_that_never_lists_its_sources_stops_at_the_bound() {
     assert!(ended["remedy"].as_str().unwrap().contains("[1]"), "{ended}");
 }
 
-/// A report that is cut off every time ends the run early and says so.
+/// A report that is cut off every time ends the run early and says so. A router
+/// turn that fails in between wrote no report: the count goes on.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_run_whose_report_is_always_cut_off_stops_early() {
@@ -474,19 +477,22 @@ async fn a_run_whose_report_is_always_cut_off_stops_early() {
         eprintln!("skipping a_run_whose_report_is_always_cut_off: set MUR_TEST_SOCKETS=1");
         return;
     }
-    let h = Home::new();
-    serve_fleet(h.path(), REPORT);
+    let failed = serde_json::json!({ "state": "failed" });
     let cut = serde_json::json!({
         "state": "completed", "usage": { "truncated": true },
         "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": REPORT }] }],
     });
-    let sock = h.path().join("cut.sock");
-    serve_turns(&sock, vec![("", "", cut); 3]);
-    running_lock(h.path(), FLEET_ROUTER, &sock);
-    let limit = Some("30s".to_string());
-    let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
-    let (stop, iterations, _) = run.await.unwrap();
-    assert_eq!((stop, iterations), (LoopStop::ReportCutOff, 2));
+    for (turns, want) in [([&cut, &cut, &cut], 2), ([&cut, &failed, &cut], 3)] {
+        let h = Home::new();
+        serve_fleet(h.path(), REPORT);
+        let sock = h.path().join("cut.sock");
+        serve_turns(&sock, turns.map(|t| ("", "", t.clone())).into());
+        running_lock(h.path(), FLEET_ROUTER, &sock);
+        let limit = Some("30s".to_string());
+        let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
+        let (stop, iterations, _) = run.await.unwrap();
+        assert_eq!((stop, iterations), (LoopStop::ReportCutOff, want));
+    }
 }
 
 /// #2520: the router's turn is paid for once it returns, whether or not its
@@ -542,8 +548,8 @@ fn a_synthesis_that_cannot_be_written_still_reports_its_tokens() {
 /// A fake agent that answers one request per turn: (thinking, streamed text,
 /// the finished task).
 #[cfg(unix)]
-fn serve_turns(sock: &Path, turns: Vec<(&'static str, &'static str, serde_json::Value)>) {
-    use serde_json::{Value, json};
+pub(super) fn serve_turns(sock: &Path, turns: Vec<(&'static str, &'static str, Value)>) {
+    use serde_json::json;
     use std::io::{BufRead, BufReader, Write};
     let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
     std::thread::spawn(move || {

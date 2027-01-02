@@ -158,6 +158,11 @@ fn a_done_that_does_not_end_the_run_says_why() {
     for (reply, ledger, why) in [
         (whole("DONE: all tests passed."), None, "not alone"),
         (whole("DONE\n\nStep 2 is not."), None, "took it back"),
+        (
+            whole("<think>Maybe.\nYes.</think>\nDONE: all passed."),
+            None,
+            "verdict=DONE: all passed.",
+        ),
         (whole("DONE"), Some(&running), "still running"),
         (whole("DONE"), Some(&failed), "a tool failed"),
         (Reply::Cut("DONE".into()), None, "cut off"),
@@ -168,11 +173,79 @@ fn a_done_that_does_not_end_the_run_says_why() {
         assert!(log.contains(why) && log.contains("dr"), "{why}: {log}");
     }
     // The router asked for these itself, or its failure is already logged.
-    for reply in [whole("CONTINUE"), whole("Abandoned work"), Reply::Failed] {
+    for reply in [
+        whole("CONTINUE"),
+        whole("Abandoned work"),
+        whole("<think>DONE</think>\nCONTINUE"),
+        Reply::Failed,
+    ] {
         assert_eq!(logged(reply, None), "");
     }
     let long = logged(whole(&format!("DONE: {}", "é".repeat(5000))), None);
-    assert!(long.len() < 1000, "{}", long.len());
+    assert_eq!(long.matches('é').count(), 120 - "DONE: ".len());
+}
+
+#[test]
+fn the_log_of_a_done_not_taken_masks_secrets() {
+    let key = format!("sk-{}", "a1".repeat(20));
+    for (said, secret) in [
+        (format!("DONE: used {key}"), "sk-a1"),
+        ("DONE: password=hunter2".to_string(), "hunter2"),
+        // Only the first few characters of this one would fit in the log.
+        (format!("DONE: {} {key}", "x".repeat(100)), "sk-a1"),
+    ] {
+        let reply = Reply::Whole(said);
+        let log = capture_warnings(|| warn_if_done_not_taken("dr", &reply, None)).1;
+        assert!(log.contains("DONE: ") && !log.contains(secret), "{log}");
+    }
+    // A reply whose ending cannot be read is logged whatever it says.
+    for (said, secret) in [
+        ("password=hunter2".to_string(), "hunter2"),
+        (format!("{} {key}", "x".repeat(106)), "sk-a1"),
+    ] {
+        let reply = Reply::Unclear(said);
+        let log = capture_warnings(|| warn_if_done_not_taken("dr", &reply, None)).1;
+        assert!(
+            log.contains("cannot read") && !log.contains(secret),
+            "{log}"
+        );
+    }
+}
+
+/// The same through a real router turn: the loop itself writes the line.
+#[cfg(unix)]
+#[test]
+fn asking_the_router_logs_a_done_that_is_not_taken() {
+    use super::synth::ask_router_done;
+    use super::synth_head_tests::{running_lock, serve_turns};
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping asking_the_router_logs_a_done: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let fleet: Fleet = serde_yaml_ng::from_str(
+        "name: dr\ngoal: g\nrouter: r\nmembers: [w]\nchannel_id: fleet-dr\n",
+    )
+    .unwrap();
+    let sock = home.path().join("r.sock");
+    running_lock(home.path(), "r", &sock);
+    let turn = |text: &str| {
+        let task = serde_json::json!({
+            "state": "completed",
+            "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": text }] }],
+        });
+        ("", "", task)
+    };
+    let turns = ["DONE: all passed.", "CONTINUE", "DONE"].map(turn);
+    serve_turns(&sock, turns.into());
+    for (done, logs) in [(false, true), (false, false), (true, false)] {
+        let (got, log) = capture_warnings(|| ask_router_done(home.path(), &fleet, &[]).unwrap());
+        assert_eq!(
+            (got, log.contains("DONE: all passed.")),
+            (done, logs),
+            "{log}"
+        );
+    }
 }
 
 #[test]
@@ -184,5 +257,8 @@ fn a_report_that_stays_cut_off_is_not_recorded_as_done() {
     let state = super::super::progress::state_for_outcome(outcome_label(stop));
     assert_eq!(state, "failed");
     assert_eq!(calibration_stop_reason(stop), None);
-    assert!(stop_remedy(stop, "dr").unwrap().contains("max_tokens"));
+    let remedy = stop_remedy(stop, "dr").unwrap();
+    assert!(remedy.contains("max_tokens"), "{remedy}");
+    // There may be no report at all.
+    assert!(remedy.contains("check dr's channel for a"), "{remedy}");
 }

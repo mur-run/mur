@@ -54,8 +54,9 @@ pub(super) struct Synthesis {
     pub missing: Vec<u32>,
     /// The report itself was cut short, so the run has only part of it.
     pub cut: bool,
-    /// There is no saying whether the report was cut: the turn failed or never
-    /// ran, or it stopped for a reason this build cannot read.
+    /// A report was due, but there is no saying whether it is whole: its turn
+    /// failed or never ran, or it stopped for a reason this build cannot read.
+    /// Not set when the run asks for no report.
     pub unjudged: bool,
 }
 
@@ -455,7 +456,9 @@ const LOGGED_VERDICT_CHARS: usize = 120;
 
 /// Say why a reply that mentions DONE did not end the run. Without this the
 /// extra iteration looks like the router asked for it. A plain CONTINUE did.
-/// A failed turn was already logged by `ask_router`.
+/// A failed turn was already logged by `ask_router`. The line is the model's
+/// own text, so secrets are masked, before it is shortened: half a key no
+/// longer looks like one.
 pub(super) fn warn_if_done_not_taken(fleet: &str, reply: &Reply, ledger: Option<&TurnLedger>) {
     let (text, why) = match reply {
         Reply::Failed => return,
@@ -468,12 +471,14 @@ pub(super) fn warn_if_done_not_taken(fleet: &str, reply: &Reply, ledger: Option<
                 .unwrap_or("DONE was not alone on the first line, or the reply took it back"),
         ),
     };
-    let first = text.trim().lines().next().unwrap_or_default();
+    let first = without_thinking(text).lines().next().unwrap_or_default();
     let mentions_done = first
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word.eq_ignore_ascii_case("done"));
     if mentions_done || !matches!(reply, Reply::Whole(_)) {
-        let verdict: String = first.chars().take(LOGGED_VERDICT_CHARS).collect();
+        let masked = mur_common::redact::redact_secrets(first);
+        let masked = mur_common::redact::redact_credentials(&masked);
+        let verdict: String = masked.chars().take(LOGGED_VERDICT_CHARS).collect();
         tracing::warn!(%fleet, %verdict, why, "fleet loop: the router's reply does not end the run");
     }
 }
