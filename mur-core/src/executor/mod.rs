@@ -1,3 +1,4 @@
+mod ask;
 pub mod dag;
 #[allow(dead_code)]
 // RunCwd::from_tool_args is consumed cross-crate by mur-mcp-server, not by mur binary

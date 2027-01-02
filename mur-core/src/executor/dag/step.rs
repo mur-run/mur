@@ -295,7 +295,8 @@ pub(super) async fn execute_step(
         let approved = if opts.yes {
             true
         } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            cfg!(feature = "cli") && ask_on_terminal(&approval_prompt(&sid, step, opts))
+            cfg!(feature = "cli")
+                && crate::executor::ask::ask_on_terminal(approval_prompt(&sid, step, opts)).await
         } else {
             false
         };

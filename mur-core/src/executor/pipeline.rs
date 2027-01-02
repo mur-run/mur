@@ -251,11 +251,8 @@ impl PipelineExecutor {
                 // ignoring needs_approval — so `--yes` was a no-op on this path.)
                 if step.needs_approval && !self.yes {
                     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprint!("{}", approval_prompt(step.order, &description, &cmd));
-                        let _ = std::io::Write::flush(&mut std::io::stderr());
-                        let mut line = String::new();
-                        let _ = std::io::stdin().read_line(&mut line);
-                        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        let prompt = approval_prompt(step.order, &description, &cmd);
+                        if !super::ask::ask_on_terminal(prompt).await {
                             eprintln!("  Step {} skipped (not approved)", step.order);
                             continue;
                         }
