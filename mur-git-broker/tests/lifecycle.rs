@@ -583,3 +583,61 @@ fn a_ref_outside_the_enrolled_prefix_is_refused_before_any_row_or_repo() {
     assert!(b.store().get(&k).unwrap().is_none());
     assert_eq!(leftovers(&e), 0);
 }
+
+// ---- private repositories left behind (#3347) --------------------------------------------------
+struct PanickingReader;
+impl mur_git_broker::prefetch::RemoteReader for PanickingReader {
+    fn fetch(
+        &self,
+        r: &PrivateRepo,
+        _: &[String],
+        _: &mur_git_broker::prefetch::PrefetchBudget,
+        _: &dyn RemoteAuth,
+    ) -> Result<(), BrokerError> {
+        assert!(r.path().is_dir(), "the repo exists by now");
+        panic!("prefetch")
+    }
+}
+
+#[test]
+fn a_panic_while_preparing_removes_the_private_repo() {
+    let e = env();
+    e.enroll(policy());
+    let mut cfg = broker_config(&e, Box::new(NoCredentials));
+    cfg.reader = Box::new(|_: &str| Box::new(PanickingReader));
+    let b = mur_git_broker::broker::Broker::new(cfg).unwrap();
+    let (k, d, pack) = req(&e, "r1");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        b.submit_request(&k, &d, &pack)
+    }));
+    assert!(r.is_err(), "it panicked");
+    assert_eq!(leftovers(&e), 0, "removed without reopening the broker");
+}
+
+#[test]
+fn reopening_removes_repos_no_live_row_uses_and_keeps_the_rest() {
+    let e = env();
+    let (k, d, pack) = req(&e, "r1");
+    let h = {
+        let b = broker(&e, policy());
+        b.submit_request(&k, &d, &pack).unwrap()
+    };
+    let root = e.t.path().join("work-root");
+    // What a kill during `prepare` leaves: a frozen, read-only repo and no row.
+    let orphan = root.join("0".repeat(64));
+    PrivateRepo::create(&orphan, ObjectFormat::Sha1, &git_bin())
+        .unwrap()
+        .freeze()
+        .unwrap();
+    let foreign = root.join("not-a-request");
+    std::fs::create_dir(&foreign).unwrap();
+
+    let b = broker(&e, policy());
+    assert!(!orphan.exists());
+    assert!(foreign.exists(), "only the broker's own names are removed");
+    assert_eq!(
+        b.on_approval(&k, proof("e1", "r1", &h)).unwrap(),
+        State::Succeeded,
+        "the pending request kept its repo"
+    );
+}

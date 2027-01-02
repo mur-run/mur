@@ -485,7 +485,8 @@ impl PendingStore {
 
     /// Startup recovery. A `validated` row has no durable git state worth keeping, so it goes. A
     /// row still `executing` means the process died around the push: nobody knows whether the ref
-    /// moved, so it is `outcome_unknown` (the approval stays consumed, never retried).
+    /// moved, so it is `outcome_unknown` (the approval stays consumed, never retried). A row still
+    /// `approved` never reached the push and nothing resumes it, so it is `approval_expired`.
     pub fn recover(&self) -> Result<(), BrokerError> {
         let guard = self.lock()?;
         guard
@@ -495,6 +496,12 @@ impl PendingStore {
             .execute(
                 "UPDATE requests SET state=?1 WHERE state=?2",
                 params![State::OutcomeUnknown.as_str(), State::Executing.as_str()],
+            )
+            .map_err(storage)?;
+        guard
+            .execute(
+                "UPDATE requests SET state=?1 WHERE state=?2",
+                params![State::ApprovalExpired.as_str(), State::Approved.as_str()],
             )
             .map_err(storage)?;
         Ok(())
@@ -608,14 +615,29 @@ impl PendingStore {
 
     /// Rows waiting for a human, oldest first.
     pub fn list_pending(&self) -> Result<Vec<Row>, BrokerError> {
+        self.list_where(&format!("state='{}'", State::PendingApproval.as_str()))
+    }
+
+    /// Rows that have not ended, oldest first.
+    pub fn list_live(&self) -> Result<Vec<Row>, BrokerError> {
+        self.list_where(&format!("state IN ({LIVE_STATES})"))
+    }
+
+    /// Rows that have ended, oldest first.
+    pub fn list_ended(&self) -> Result<Vec<Row>, BrokerError> {
+        self.list_where(&format!("state NOT IN ({LIVE_STATES})"))
+    }
+
+    /// `cond` is only ever built from constants in this file.
+    fn list_where(&self, cond: &str) -> Result<Vec<Row>, BrokerError> {
         let guard = self.lock()?;
         let mut stmt = guard
             .prepare(&format!(
-                "{SELECT_ROW} WHERE state=?1 ORDER BY created_at, rowid"
+                "{SELECT_ROW} WHERE {cond} ORDER BY created_at, rowid"
             ))
             .map_err(storage)?;
         let raws = stmt
-            .query_map(params![State::PendingApproval.as_str()], read_row)
+            .query_map([], read_row)
             .map_err(storage)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(storage)?;

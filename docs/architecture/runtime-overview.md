@@ -745,7 +745,13 @@ could not be removed is served again on the next pass.
 The approval pass asks the router-signed `HitlRequest` once per row and folds
 the human's answer with `HumanApprovalVerifier`; the epoch is re-checked at
 execution, so an allow granted before a revoke or re-enroll ends
-`policy_changed` and pushes nothing. Status goes to
+`policy_changed` and pushes nothing. Each row is asked about and acted on by
+itself: one that panics before its push begins stays pending and is tried again
+on the next pass, without holding up the others. Opening the broker, at start or
+after a panic, ends what was left half-done: a row whose push had begun becomes
+`outcome_unknown`, an accepted one whose push had not becomes `approval_expired`.
+It then corrects status files that still say `pending_approval` for an ended row
+and removes directories in `work/` that no live row uses. Status goes to
 `~/.mur/git-push/status/<agent>/`. Remotes are `file://` only until the
 credential adapter lands (#1831).
 

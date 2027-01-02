@@ -69,6 +69,7 @@ impl BrokerSlot {
             return Ok(b.clone());
         }
         let b = Arc::new(open_broker(mur_home)?);
+        correct_stale_statuses(mur_home, &b);
         *g = Some(b.clone());
         Ok(b)
     }
@@ -82,7 +83,7 @@ impl BrokerSlot {
 }
 
 /// Run `f`, containing a panic to it. `None` means it panicked and `slot` was reset.
-fn contained<T>(slot: &BrokerSlot, f: impl FnOnce() -> T) -> Option<T> {
+pub(super) fn contained<T>(slot: &BrokerSlot, f: impl FnOnce() -> T) -> Option<T> {
     // Unwind safe because the broker is the only state that outlives `f`, and it is dropped here.
     let r = catch_unwind(AssertUnwindSafe(f)).ok();
     if r.is_none() {
@@ -347,6 +348,45 @@ fn decide(
     broker
         .submit_verified(req, pack)
         .map_err(|e| e.code().to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct PublishedStatus {
+    state: String,
+    action_hash: Option<String>,
+}
+
+/// Opening the broker can end a row that a panic or a kill left half-done, and only the row says
+/// so. Rewrite each status file that still calls such a request pending.
+fn correct_stale_statuses(mur_home: &Path, broker: &Broker) {
+    let ended = match broker.store().list_ended() {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "git push statuses not checked");
+            return;
+        }
+    };
+    for row in ended {
+        let (agent, id) = (&row.key.agent_id, &row.key.request_id);
+        let path = status_dir(mur_home, agent).join(format!("{id}.{STATUS_EXT}"));
+        let published = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_yaml_ng::from_str::<PublishedStatus>(&s).ok());
+        // The hash ties the file to this row: another task may have used the same request id.
+        let stale = published.is_some_and(|p| {
+            p.state == STATE_PENDING_APPROVAL && p.action_hash.as_ref() == Some(&row.action_hash)
+        });
+        if !stale {
+            continue;
+        }
+        let state = row.state.as_str();
+        match publish(mur_home, agent, id, state, None, Some(&row.action_hash)) {
+            Ok(()) => tracing::warn!(agent, request_id = %id, state, "git push status corrected"),
+            Err(e) => {
+                tracing::warn!(agent, request_id = %id, error = %e, "git push status not written")
+            }
+        }
+    }
 }
 
 /// Atomic tmp + rename into `status/<agent>/<request_id>.yaml`.

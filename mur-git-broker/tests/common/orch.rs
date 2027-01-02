@@ -184,8 +184,11 @@ impl CredentialSource for NoCredentials {
     }
 }
 pub fn broker_with_credentials(e: &Env, credentials: Box<dyn CredentialSource>) -> Broker {
+    Broker::new(broker_config(e, credentials)).unwrap()
+}
+pub fn broker_config(e: &Env, credentials: Box<dyn CredentialSource>) -> BrokerConfig {
     let n = e.fetches.clone();
-    Broker::new(BrokerConfig {
+    BrokerConfig {
         store_path: e.t.path().join("pending.sqlite"),
         work_root: e.t.path().join("work-root"),
         limits: BrokerLimits::default(),
@@ -205,8 +208,7 @@ pub fn broker_with_credentials(e: &Env, credentials: Box<dyn CredentialSource>) 
         askpass_bin: std::path::PathBuf::from("/nonexistent/askpass"),
         credentials,
         clock: e.clock.clone(),
-    })
-    .unwrap()
+    }
 }
 pub fn req(
     e: &Env,
