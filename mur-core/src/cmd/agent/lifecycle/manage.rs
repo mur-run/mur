@@ -245,6 +245,24 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
         );
     }
 
+    // Looked at before anything moves: an agent renamed without its program
+    // cannot start. Having none is fine.
+    let bin_dir = resolve_bin_dir()?;
+    let old_symlink = bin_dir.join(format!("mur_agent_{old}"));
+    let new_symlink = bin_dir.join(format!("mur_agent_{new}"));
+    let has_program = match old_symlink.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "could not look at {}, so nothing was renamed",
+                    old_symlink.display()
+                )
+            });
+        }
+    };
+
     // Update profile.yaml name + updated_at before renaming the directory
     // so the on-disk value matches the directory once the rename completes.
     let profile_path = old_home.join("profile.yaml");
@@ -315,10 +333,7 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
         );
     }
 
-    let bin_dir = resolve_bin_dir()?;
-    let old_symlink = bin_dir.join(format!("mur_agent_{old}"));
-    let new_symlink = bin_dir.join(format!("mur_agent_{new}"));
-    if old_symlink.symlink_metadata().is_ok() {
+    if has_program {
         // Moves the link itself, and on Windows the copy of the runtime that is
         // there instead of a link. Either one replaces a leftover at `new`.
         fs::rename(&old_symlink, &new_symlink).with_context(|| {
