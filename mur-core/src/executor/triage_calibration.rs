@@ -44,6 +44,7 @@ pub const GUARD_STOPS: &[&str] = &[
     "deadline",
     "iteration_ceiling",
     "output_limit",
+    "context_full",
 ];
 
 /// What triage decided, recorded at dispatch time.

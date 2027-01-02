@@ -335,7 +335,7 @@ impl TaskRunner {
                 if cut_offs < output_limit::CUT_OFF_LIMIT {
                     continue;
                 }
-                let reason = LoopStop::OutputLimit;
+                let reason = output_limit::loop_stop(&resp);
                 let msg = self
                     .graceful_exit(
                         task_id, client, &history, reason, &ledger, iteration, &progress,
@@ -346,19 +346,19 @@ impl TaskRunner {
             }
             cut_offs = 0;
 
-            // A max_tokens stop that reaches this point carries usable text
+            // A stop at a limit that reaches this point carries usable text
             // and no tool calls (both other combinations were handled above):
             // the FINAL answer itself was cut off mid-generation. Mark it
             // visibly — in the returned reply, the streamed output, and the
             // persisted history — instead of passing truncated text off as a
             // complete answer (#715).
             let mut resp = resp;
-            if resp.stop_reason.hit_limit() {
-                self.mark_max_tokens_truncation(task_id, &mut resp);
+            if let Some(marker) = resp.stop_reason.limit_marker() {
+                self.mark_limit_truncation(task_id, &mut resp, marker);
                 if let Some(s) = &sink {
                     let _ = s
                         .send(crate::llm::StreamDelta {
-                            text: crate::llm::MAX_TOKENS_TRUNCATION_MARKER.to_string(),
+                            text: marker.to_string(),
                             thinking: false,
                         })
                         .await;
@@ -469,9 +469,8 @@ impl TaskRunner {
                 }
                 ledger.iterations = iteration;
                 ledger.stop = match resp.stop_reason {
-                    StopReason::MaxTokens | StopReason::ContextFull => {
-                        crate::turn_ledger::StopKind::MaxTokens
-                    }
+                    StopReason::MaxTokens => crate::turn_ledger::StopKind::MaxTokens,
+                    StopReason::ContextFull => crate::turn_ledger::StopKind::ContextFull,
                     // Not `EndTurn`: nothing ended the turn, the stream went
                     // quiet. The ledger is a durable audit record and this is
                     // the only place that distinction survives.

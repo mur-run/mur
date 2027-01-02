@@ -265,7 +265,7 @@ models:
     max_tokens: 64000
 ```
 
-The agent is told its ceiling. When a response is cut off before it is usable, MUR asks the model to redo it in smaller pieces, and ends the turn after three in a row. A final answer that was cut off is kept and marked `[output truncated: max_tokens reached]`.
+The agent is told its ceiling. When a response is cut off before it is usable, MUR asks the model to redo it in smaller pieces, and ends the turn after three in a row. A final answer that was cut off is kept and marked `[output truncated: max_tokens reached]`. When the context window filled up first, the marker is `[output truncated: context window full]`: a larger `max_tokens` does not help there, so start a new conversation or use a model with a larger window.
 
 API keys are stored as `SecretRef`s (`env:`, `keychain:`, `file:`, `cmd:`) — never written to config in plaintext. The **MUR Hub** desktop app has a **Model Library** that connects cloud providers (key saved to the macOS Keychain), auto-detects local runtimes (Ollama / MLX / LM Studio), discovers their models via `/v1/models`, and adds them to the registry — no YAML editing required.
 

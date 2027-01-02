@@ -131,13 +131,17 @@ async fn only_an_attended_reply_carries_the_notice() {
     }
 }
 
-/// A full context window leaves the same unusable or partial reply behind.
-#[tokio::test]
-async fn a_full_context_window_is_handled_like_a_cut_off() {
-    let full = |resp: LlmResponse| LlmResponse {
+fn full(resp: LlmResponse) -> LlmResponse {
+    LlmResponse {
         stop_reason: StopReason::ContextFull,
         ..resp
-    };
+    }
+}
+
+/// A full context window is handled like a cut-off, but never called one: the
+/// model, the user and the ledger are told about the window.
+#[tokio::test]
+async fn a_full_context_window_is_reported_as_itself() {
     let script = vec![
         full(truncated_tool_call_response("t")),
         full(truncated_thinking_only_response()),
@@ -145,12 +149,20 @@ async fn a_full_context_window_is_handled_like_a_cut_off() {
     ];
     let (task, seen) = run(script, true).await;
     let last = |i: usize| text(seen[i].messages.last().unwrap()).to_string();
-    assert!(last(1).contains("middle of a tool call"), "{}", last(1));
-    assert!(last(2).contains("on thinking"), "{}", last(2));
-    let marked = format!("half{}", crate::llm::MAX_TOKENS_TRUNCATION_MARKER);
+    assert!(last(1).contains("middle of your tool call"), "{}", last(1));
+    assert!(last(2).contains("while you were thinking"), "{}", last(2));
+    for i in [1, 2] {
+        assert!(last(i).contains("context window"), "{}", last(i));
+        assert!(!last(i).contains("output limit"), "{}", last(i));
+        assert!(!last(i).contains("12345"), "{}", last(i));
+    }
+    let marked = format!("half{}", crate::llm::CONTEXT_FULL_TRUNCATION_MARKER);
     let shown = reply(&task);
     assert!(shown.contains(&marked), "{shown}");
-    assert!(shown.contains("stopped at max_tokens"), "{shown}");
+    assert!(shown.contains("stopped at context window full"), "{shown}");
+    assert!(shown.contains("because the context window"), "{shown}");
+    assert!(!shown.contains("max_tokens"), "{shown}");
+    assert!(!shown.contains("output limit"), "{shown}");
     assert_eq!(task.usage.unwrap()["truncated"], true);
 
     // The path without tools handles replies on its own.
@@ -161,4 +173,17 @@ async fn a_full_context_window_is_handled_like_a_cut_off() {
         panic!("expected Completed, got {outcome:?}");
     };
     assert!(reply(&task).contains(&marked), "{}", reply(&task));
+}
+
+#[tokio::test]
+async fn a_window_that_stays_full_stops_the_turn_with_that_reason() {
+    let cut = CUT_OFF_LIMIT as usize;
+    let mut script = vec![full(truncated_thinking_only_response()); cut];
+    script.push(end_turn_response("SUMMARY"));
+    let (task, seen) = run(script, true).await;
+    let asked = text(seen[cut].messages.last().unwrap());
+    assert!(asked.contains("context window is full"), "{asked}");
+    let shown = reply(&task);
+    assert!(shown.contains("stopped at context window full"), "{shown}");
+    assert_eq!(task.usage.unwrap()["stop_reason"], "context_full");
 }

@@ -376,6 +376,7 @@ fn every_unclean_stop_names_its_remedy() {
         StopKind::TokenBudget,
         StopKind::LoopDetected,
         StopKind::MaxTokens,
+        StopKind::ContextFull,
         StopKind::Deadline,
         StopKind::Stuck {
             last_calls: "bash".into(),
