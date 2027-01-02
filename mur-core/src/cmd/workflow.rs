@@ -6,7 +6,7 @@ use std::io::{self, Write};
 
 use crate::evolve;
 use crate::retrieve::skill_candidates::LoadedSkill;
-use crate::store::workflow_yaml::WorkflowYamlStore;
+use crate::store::workflow_yaml::{WorkflowYamlStore, is_present};
 
 mod manage;
 mod schedule;
@@ -104,7 +104,7 @@ fn find_workflow_skill(mur_dir: &std::path::Path, name: &str) -> Result<Option<L
     if found.is_none() {
         // The loader above skips a skill it cannot read. Its directory has its name.
         let path = skills.join(name).join("skill.yaml");
-        if path.symlink_metadata().is_ok() {
+        if is_present(&path) {
             let yaml = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read skill: {}", path.display()))?;
             mur_common::skill::parser::parse_canonical(&yaml)
@@ -275,13 +275,14 @@ pub(crate) async fn cmd_workflow_run(
             if let Some(r) = results.first()
                 && r.similarity > 0.6
             {
-                best = store.resolve(&r.name)?;
+                // The index holds the `name:` inside the file, not the file name.
+                best = store.named(&r.name)?;
                 if best.is_some() {
                     match_via = "semantic search";
                     match_score = Some(r.similarity);
                 } else {
                     eprintln!(
-                        "⚠ The search index is out of date: its closest match, \"{}\", is gone. \
+                        "⚠ The search index is out of date: its closest match, \"{}\", no longer loads. \
                          Matching by keyword instead. Run `mur reindex` to update it.",
                         inline(&r.name)
                     );

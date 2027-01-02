@@ -21,6 +21,27 @@ fn load_schedules() -> Result<Vec<Schedule>> {
     Ok(file.schedules)
 }
 
+/// Check that `name` is something the scheduler can actually fire: a workflow
+/// file, or else a workflow skill. `mur workflow run` looks in the same order, so
+/// a file that does not load is an error here too, even next to a good skill.
+pub(super) fn ensure_runnable(
+    store: &WorkflowYamlStore,
+    mur_dir: &std::path::Path,
+    name: &str,
+) -> Result<()> {
+    if store.exists(name) {
+        store.get(name)?;
+    } else if find_workflow_skill(mur_dir, name)?.is_none() {
+        anyhow::bail!(
+            "Workflow '{}' not found — no ~/.mur/workflows/{}.yaml, and no `category: Workflow` \
+             skill of that name with a `content.procedure`.",
+            name,
+            name
+        );
+    }
+    Ok(())
+}
+
 fn save_schedules(schedules: &[Schedule]) -> Result<()> {
     let path = schedules_path();
     if let Some(parent) = path.parent() {
@@ -112,20 +133,11 @@ pub(crate) fn cmd_schedule_set(name: &str, cron: &str) -> Result<()> {
         );
     }
 
-    // Verify the name resolves to something the scheduler can actually fire.
-    // A schedule runs `mur run <name>`, which resolves flat workflows AND
-    // exact-named workflow skills — so both are valid here.
-    let store = WorkflowYamlStore::default_store()?;
-    if store.get(name).is_err()
-        && find_workflow_skill(&crate::paths::mur_root(None), name)?.is_none()
-    {
-        anyhow::bail!(
-            "Workflow '{}' not found — no ~/.mur/workflows/{}.yaml, and no `category: Workflow` \
-             skill of that name with a `content.procedure`.",
-            name,
-            name
-        );
-    }
+    ensure_runnable(
+        &WorkflowYamlStore::default_store()?,
+        &crate::paths::mur_root(None),
+        name,
+    )?;
 
     // Determine executor: Commander if running, otherwise system cron
     let executor = mur_common::schedule_claim::auto_detect_executor();

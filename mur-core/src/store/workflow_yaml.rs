@@ -6,7 +6,25 @@
 use anyhow::{Context, Result, ensure};
 use mur_common::workflow::Workflow;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Whether something is at `path`, readable or not. A symlink to nothing and a
+/// path we may not look at both count: reading them then gives the error, where
+/// "nothing there" would let something else run instead. A path that no file can
+/// have, such as one made from a long search query, is nothing.
+pub(crate) fn is_present(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => !matches!(
+            e.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::NotADirectory
+                | ErrorKind::InvalidFilename
+                | ErrorKind::InvalidInput
+        ),
+    }
+}
 
 /// The YAML workflow store.
 #[derive(Clone)]
@@ -97,6 +115,13 @@ impl WorkflowYamlStore {
         if self.exists(name) {
             return Ok(Some((name.to_string(), self.get(name)?)));
         }
+        self.named(name)
+    }
+
+    /// The workflow whose `name:` is exactly `name`, whatever its file is
+    /// called. For a name that came from inside a file, such as one in the
+    /// search index: a file that is merely called that is a different workflow.
+    pub fn named(&self, name: &str) -> Result<Option<(String, Workflow)>> {
         let mut named = self.list_files()?;
         named.retain(|(_, w)| w.name == name);
         ensure!(
@@ -141,10 +166,9 @@ impl WorkflowYamlStore {
         }
     }
 
-    /// Check if a workflow file exists. A symlink to nothing does: it is a
-    /// workflow that cannot be read, not a name that is free.
+    /// Check if a workflow file exists, even one that cannot be read.
     pub fn exists(&self, name: &str) -> bool {
-        self.workflow_path(name).symlink_metadata().is_ok()
+        is_present(&self.workflow_path(name))
     }
 
     /// Get the file path for a workflow name.
@@ -222,6 +246,13 @@ mod tests {
         assert_eq!((file.as_str(), w.name.as_str()), ("foo", "bar"));
         let (file, w) = store.resolve("inner")?.unwrap();
         assert_eq!((file.as_str(), w.name.as_str()), ("one", "inner"));
+        // By `name:` only, a file that is called that does not count.
+        assert!(store.named("foo")?.is_none());
+        assert_eq!(store.named("bar")?.unwrap().0, "foo");
+        // A name no file can have is not found, rather than an error.
+        for odd in ["long ".repeat(200), "a\0b".into(), "one.yaml/x".into()] {
+            assert!(store.resolve(&odd)?.is_none(), "{odd:?}");
+        }
         // `one.yml` is not a second file: only `.yaml` is read.
         put("one.yml", "inner");
         assert_eq!(store.resolve("inner")?.unwrap().0, "one");

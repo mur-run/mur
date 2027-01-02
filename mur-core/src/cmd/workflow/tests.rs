@@ -171,7 +171,7 @@ fn a_fuzzy_match_prompt_names_a_file_that_differs_from_the_name() {
 }
 
 #[test]
-fn a_skill_that_cannot_be_read_is_not_a_missing_skill() {
+fn a_skill_that_does_not_parse_is_not_a_missing_skill() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     write_skill(home, "nightly", "workflow", true);
@@ -183,4 +183,40 @@ fn a_skill_that_cannot_be_read_is_not_a_missing_skill() {
     // It does not stop the others.
     assert!(find_workflow_skill(home, "nightly").unwrap().is_some());
     assert!(find_workflow_skill(home, "absent").unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skill_that_is_off_limits_is_not_a_missing_skill() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_skill(home, "nightly", "workflow", true);
+    let dir = home.join("skills/nightly");
+    let chmod = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o000);
+    let off_limits = std::fs::read_dir(&dir).is_err(); // Not for root.
+    let found = find_workflow_skill(home, "nightly");
+    chmod(0o755);
+    assert_eq!(found.is_err(), off_limits);
+}
+
+#[test]
+fn a_schedule_takes_only_what_a_run_would_take() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = WorkflowYamlStore::new(home.join("workflows")).unwrap();
+    write_skill(home, "nightly", "workflow", true);
+    ensure_runnable(&store, home, "nightly").unwrap();
+    assert!(ensure_runnable(&store, home, "absent").is_err());
+
+    // A run takes the file before the skill, so a broken file cannot be scheduled.
+    std::fs::write(home.join("workflows/nightly.yaml"), "name: [").unwrap();
+    let err = format!(
+        "{:#}",
+        ensure_runnable(&store, home, "nightly").unwrap_err()
+    );
+    assert!(err.contains("Failed to parse workflow YAML"), "{err}");
 }

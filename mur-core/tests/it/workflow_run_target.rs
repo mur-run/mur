@@ -132,15 +132,17 @@ fn an_exact_name_is_never_searched_for() {
 #[test]
 fn a_file_runs_itself_even_when_its_name_is_another_file() {
     let home = Home::new(&[("bar", "bar", "y"), ("foo", "bar", "x")]);
-    assert_eq!(home.run(&["foo"]).ran, ["foo"]);
+    let run = home.run(&["foo"]);
+    assert_eq!(run.ran, ["foo"]);
+    assert_eq!(run.code, 0);
 }
 
 #[test]
 fn a_name_that_two_files_share_is_an_error() {
     let home = Home::new(&[("one", "same", "x"), ("two", "same", "y")]);
-    for query in ["same", "one && same"] {
+    for (query, ran) in [("same", vec![]), ("one && same", vec!["one"])] {
         let run = home.run(&[query]);
-        assert!(!run.ran.contains(&"two".to_string()));
+        assert_eq!(run.ran, ran, "{query}");
         assert_ne!(run.code, 0);
         assert!(run.stderr.contains("use a file name instead: one, two"));
     }
@@ -229,19 +231,22 @@ fn a_semantic_match_runs_what_it_shows_and_says_when_it_is_gone() {
     assert!(refused.stderr.contains("\"deploy-prod\" (z.yaml)"));
     assert_eq!(home.run(&["ship it", "--yes"]).ran, ["z"]);
 
-    // The index still has `deploy-prod`. Its file is gone, and another matches.
-    std::fs::remove_file(home.mur().join("workflows/z.yaml")).unwrap();
+    // A file that is only called `deploy-prod` is not what the index matched.
     home.write(
-        "workflows/a.yaml",
+        "workflows/deploy-prod.yaml",
         "name: other\ndescription: ship it\ncontent: c\nsteps:\n\
          - order: 1\n  description: s\n  command: touch ran-a\n",
     );
+    assert_eq!(home.run(&["ship it", "--yes"]).ran, ["z"]);
+
+    // Nor once `z.yaml` is gone: it can match by its own text, and says so.
+    std::fs::remove_file(home.mur().join("workflows/z.yaml")).unwrap();
     let stale = home.run(&["ship it", "--yes"]);
     assert!(stale.stderr.contains("index is out of date"));
     assert!(
         stale
             .stderr
-            .contains("via keyword match): \"other\" (a.yaml)")
+            .contains("via keyword match): \"other\" (deploy-prod.yaml)")
     );
     assert_eq!(stale.ran, ["a"]);
 }
