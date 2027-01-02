@@ -165,5 +165,18 @@ pub(super) fn profile_for_device(pulled: &str, local: Option<&str>) -> Result<St
     Ok(serde_yaml_ng::to_string(&profile)?)
 }
 
+/// Whether `new`, which replaces `local`, lacks a login or query that `local`
+/// has in the `fetch_ref` of an add-on. Those are never uploaded.
+pub(super) fn loses_fetch_login(local: &str, new: &str) -> Result<bool> {
+    let private_refs = |body: &str| -> Result<Vec<String>> {
+        let mut profile: Value = serde_yaml_ng::from_str(body)?;
+        let refs = addon_fetch_refs(&mut profile)?.into_iter();
+        let refs = refs.map(|(_, fetch_ref)| fetch_ref.clone());
+        Ok(refs.filter(|r| without_secrets(r).is_some()).collect())
+    };
+    let kept = private_refs(new)?;
+    Ok(private_refs(local)?.iter().any(|own| !kept.contains(own)))
+}
+
 #[cfg(test)]
 mod tests;

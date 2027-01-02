@@ -119,6 +119,7 @@ async fn missing_secret_ref_is_degraded_not_fatal() {
         "tok",
         mur,
         FleetEntityType::ModelBinding,
+        mur_core::cmd::fleet_sync::Prefer::Neither,
     )
     .await
     .unwrap();
