@@ -511,6 +511,8 @@ jobs:
         run: sh scripts/check-repo-root.sh
       - name: CI edit-run mirror step (#2952)
         run: bash scripts/test-ci-mirror.sh
+      - name: CI pass job-conclusion step
+        run: bash scripts/test-ci-gate.sh
       - name: CI edit-run refresh step
         run: bash scripts/test-ci-edit-rerun.sh
       - run: cargo fmt --all -- --check
@@ -812,6 +814,60 @@ jobs:
         run: |
           echo '${{ toJson(needs) }}'
           exit 1
+
+      # `needs.*.result` can miss a failure: a Windows test job that died in
+      # `Set up job` (an action download timed out) left this gate green on
+      # #3429. So also read each job's conclusion from the API. Fails closed
+      # when the list cannot be read or a job never settles. An edit run has
+      # no jobs of its own to check; the step below covers it.
+      # scripts/test-ci-gate.sh runs this step against a fake `gh`.
+      - name: Fail on any job the API reports as failed
+        if: ${{ !(github.event.action == 'edited' && !github.event.changes.base) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SELF_NAME: 'CI pass'
+          # Not a gate, and it can still be running (see prune-rust-cache).
+          IGNORED_NAME: 'Prune superseded Rust caches'
+          # The API can lag behind `needs` by a few seconds.
+          SETTLE_TIMEOUT_SECS: '300'
+          POLL_SECS: '10'
+        run: |
+          set -euo pipefail
+          # One line per job that matters: "<status> <conclusion> <name>".
+          # A short or empty list is an error, never "nothing failed".
+          query='if (.jobs | type) != "array" then error("no job list")
+                 elif .total_count != (.jobs | length) then error("partial job list")
+                 else [.jobs[] | select(.name != $self and .name != $ignored)] end
+                 | if length == 0 then error("no other job listed") else .[] end
+                 | "\(.status) \(.conclusion // "none") \(.name)"'
+          start=$SECONDS
+          while true; do
+            # `filter=latest` keeps only each job's newest attempt, so a
+            # successful re-run clears the failure it replaces.
+            if lines=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
+                | jq -r --arg self "$SELF_NAME" --arg ignored "$IGNORED_NAME" "$query"); then
+              bad=$(awk '$1 == "completed" && $2 != "success" && $2 != "skipped" && $2 != "neutral"' <<<"$lines")
+              if [ -n "$bad" ]; then
+                echo "Jobs that did not succeed:"
+                echo "$bad"
+                exit 1
+              fi
+              waiting=$(awk '$1 != "completed"' <<<"$lines")
+              if [ -z "$waiting" ]; then
+                echo "Every job succeeded or was skipped."
+                exit 0
+              fi
+            else
+              waiting='the job list could not be read'
+            fi
+            if [ $((SECONDS - start)) -ge "$SETTLE_TIMEOUT_SECS" ]; then
+              echo "Gave up after ${SETTLE_TIMEOUT_SECS}s; failing closed: $waiting"
+              exit 1
+            fi
+            sleep "$POLL_SECS"
+          done
 
       # A title/body edit skips every job above, and a skipped `CI pass` counts
       # as satisfied: the PR would show CLEAN while the real run is still
