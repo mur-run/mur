@@ -270,7 +270,8 @@ up by itself.
 
 Working on two computers? `mur sync fleet` (Pro) shares an agent's settings
 between them, while its key, permissions and MCP servers stay each computer's
-own. If an older version mixed those up, put them back:
+own. If you changed the same agent on both, each keeps its version until you
+choose one. If an older version mixed up keys or permissions, put them back:
 
 ```bash
 mur agent doctor coach --fix   # keeps a backup; connect external drives first,

@@ -2,20 +2,25 @@
 //! human — with no channel bookkeeping. Split out of `step.rs`.
 
 use super::*;
+use crate::executor::pipeline::indented;
+use mur_common::hitl::shown::inline;
 
-/// `step.command` as `sh` gets it: `{{name}}` filled in from the run's
-/// variables and `{{input}}` from the piped output.
+/// The command `step` runs, with its variables and piped input filled in.
+/// The approval prompt shows this same text, so what a person approves is what
+/// runs.
 pub(super) fn resolved_command(step: &ProcedureStep, opts: &DagExecOptions<'_>) -> Option<String> {
-    let mut command = step.command.clone()?;
+    // Variable substitution: {{var_name}} → value
+    let mut cmd = step.command.clone()?;
     for (name, value) in &opts.variables {
-        command = command.replace(&format!("{{{{{name}}}}}"), value);
+        cmd = cmd.replace(&format!("{{{{{name}}}}}"), value);
     }
+    // Piped input: {{input}}
     let input_text = opts
         .input
         .as_ref()
         .and_then(|o| o.output_text.as_deref())
         .filter(|t| !t.is_empty());
-    Some(inject_input(&command, input_text))
+    Some(inject_input(&cmd, input_text))
 }
 
 /// Core step execution: run `command` (see [`resolved_command`]) and return
@@ -35,8 +40,8 @@ pub(super) async fn execute_step_inner(
         eprintln!(
             "  Step {}: {} (`{}`)",
             step.id.as_deref().unwrap_or(&step_index.to_string()),
-            step.description,
-            display_cmd
+            inline(&step.description),
+            inline(display_cmd)
         );
 
         // Build command with optional timeout.
@@ -153,10 +158,10 @@ pub(super) async fn execute_step_inner(
         eprintln!(
             "  Step {}: {} {}{not_delegated}",
             step.id.as_deref().unwrap_or(&step_index.to_string()),
-            step.description,
+            indented(&step.description),
             step.tool
                 .as_deref()
-                .map(|t| format!("(tool: {t})"))
+                .map(|t| format!("(tool: {})", inline(t)))
                 .unwrap_or_default()
         );
         StepResult {

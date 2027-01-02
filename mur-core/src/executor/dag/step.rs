@@ -312,22 +312,16 @@ pub(super) async fn execute_step(
             };
         }
     } else if step.needs_approval {
-        // No channel: legacy TTY/--yes approval (unchanged behavior).
+        // No channel: ask on the terminal, or take `--yes`.
         let approved = if opts.yes {
             true
         } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            eprintln!("{asked}");
-            #[cfg(feature = "cli")]
-            {
-                asked.action.is_some()
-                    && dialoguer::Confirm::new()
-                        .with_prompt(format!("Step {shown_sid}: run this?"))
-                        .default(true)
-                        .interact()
-                        .unwrap_or(false)
+            if asked.action.is_none() {
+                eprintln!("  Step {shown_sid}: {asked}");
             }
-            #[cfg(not(feature = "cli"))]
-            false
+            cfg!(feature = "cli")
+                && asked.action.is_some()
+                && ask_on_terminal(&approval_prompt(&sid, step, opts))
         } else {
             false
         };

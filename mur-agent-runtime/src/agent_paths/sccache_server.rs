@@ -100,10 +100,13 @@ fn is_new_socket_name(name: &str) -> bool {
         .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Whether `command` runs one of [`BUILD_COMMAND_WORDS`] as a program.
+/// Whether `command` runs one of [`BUILD_COMMAND_WORDS`] as a program. Quotes
+/// also end a word, so that `bash -lc 'cargo build'` counts.
 pub fn wants_server(command: &str) -> bool {
     command
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '\'' | '"' | '`')
+        })
         .filter_map(|w| Path::new(w).file_name()?.to_str())
         .any(|w| BUILD_COMMAND_WORDS.contains(&w))
 }

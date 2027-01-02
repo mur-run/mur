@@ -23,6 +23,32 @@ pub(super) struct SpendPlan {
     pub projection: f64,
 }
 
+/// Name missing program dependencies and ignored settings. Never blocks the run.
+pub(super) fn warn_before_run(mur_home: &Path, fleet: &Fleet, name: &str) {
+    // Best-effort program-deps preflight — informational only, never blocks
+    // the loop. A load/aggregate error is swallowed.
+    let _ = (|| -> anyhow::Result<()> {
+        let deps = crate::cmd::deps::aggregate_fleet(mur_home, name)?;
+        let report = crate::cmd::deps::doctor::build_report(&deps, mur_home);
+        if crate::cmd::deps::doctor::missing_count(&report) > 0 {
+            eprintln!(
+                "warning: fleet '{name}' has missing program dependencies — run `mur fleet doctor {name}` for details or `mur fleet install-deps {name}` to install them."
+            );
+        }
+        Ok(())
+    })();
+
+    if fleet
+        .loop_cfg
+        .as_ref()
+        .is_some_and(|l| l.max_iterations != 0)
+    {
+        println!(
+            "  ℹ fleet.yaml loop.max_iterations is IGNORED since 2.79 — remove it (mur fleet limits {name})"
+        );
+    }
+}
+
 /// Print the run's bounds and every spend caveat, and resolve the spend plan.
 pub(super) fn spend_plan(
     mur_home: &Path,
