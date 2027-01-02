@@ -6,7 +6,7 @@ use std::io::{self, Write};
 
 use crate::evolve;
 use crate::retrieve::skill_candidates::LoadedSkill;
-use crate::store::workflow_yaml::WorkflowYamlStore;
+use crate::store::workflow_yaml::{WorkflowYamlStore, is_present};
 
 mod manage;
 mod schedule;
@@ -21,16 +21,27 @@ pub use suggest::*;
 /// What [`confirm_fuzzy_run`] shows: the match that was found, then the question.
 /// A workflow's name is text from its file, so it is escaped: it must not be able
 /// to hide itself, or to draw a different name over the one that would run.
-fn fuzzy_prompt(query: &str, resolved: &str, via: &str, score: Option<f32>) -> (String, String) {
-    let (query, resolved) = (inline(query), inline(resolved));
+///
+/// `file` is its file name. Any file can carry any `name:`, so when the two
+/// differ both are shown.
+fn fuzzy_prompt(
+    query: &str,
+    resolved: &str,
+    file: Option<&str>,
+    via: &str,
+    score: Option<f32>,
+) -> (String, String) {
+    let query = inline(query);
+    let mut target = format!("\"{}\"", inline(resolved));
+    if let Some(file) = file.filter(|f| *f != resolved) {
+        target += &format!(" ({}.yaml)", inline(file));
+    }
     let score = score
         .map(|s| format!(", {:.0}% similar", s * 100.0))
         .unwrap_or_default();
     (
-        format!(
-            "⚠ No workflow named \"{query}\". Closest match (via {via}{score}): \"{resolved}\"."
-        ),
-        format!("Run \"{resolved}\"? [y/N] "),
+        format!("⚠ No workflow named \"{query}\". Closest match (via {via}{score}): {target}."),
+        format!("Run {target}? [y/N] "),
     )
 }
 
@@ -38,18 +49,20 @@ fn fuzzy_prompt(query: &str, resolved: &str, via: &str, score: Option<f32>) -> (
 /// / skill) rather than an exact name. Prevents a typo or near-miss query from
 /// silently launching the wrong — possibly destructive — workflow. Non-interactive
 /// callers must pass `--yes`; otherwise the run is refused (returns false).
+/// The match is printed either way, so a `--yes` run says what it chose.
 fn confirm_fuzzy_run(
     query: &str,
     resolved: &str,
+    file: Option<&str>,
     via: &str,
     score: Option<f32>,
     yes: bool,
 ) -> bool {
+    let (found, question) = fuzzy_prompt(query, resolved, file, via, score);
+    eprintln!("{found}");
     if yes {
         return true;
     }
-    let (found, question) = fuzzy_prompt(query, resolved, via, score);
-    eprintln!("{found}");
     if !mur_common::presence::human_stdin() {
         eprintln!(
             "Refusing to auto-run a fuzzy-matched workflow non-interactively. \
@@ -75,15 +88,30 @@ fn confirm_fuzzy_run(
 /// scheduled is a name that will actually run. Deliberately exact-match only —
 /// the fuzzy paths in `cmd_workflow_run` need a human to confirm, which a cron
 /// or launchd fire has no way to obtain.
-fn find_workflow_skill(mur_dir: &std::path::Path, name: &str) -> Option<LoadedSkill> {
-    crate::retrieve::skill_candidates::load_skill_candidates(&mur_dir.join("skills"), mur_dir)
-        .ok()?
+///
+/// A skill of that name that cannot be read is an error: taken for a missing
+/// one, a workflow file with the same `name:` would run in its place.
+fn find_workflow_skill(mur_dir: &std::path::Path, name: &str) -> Result<Option<LoadedSkill>> {
+    let skills = mur_dir.join("skills");
+    let found = crate::retrieve::skill_candidates::load_skill_candidates(&skills, mur_dir)
+        .with_context(|| format!("Failed to read skills in {}", skills.display()))?
         .into_iter()
         .find(|s| {
             s.manifest.name == name
                 && s.manifest.category == mur_common::skill::types::Category::Workflow
                 && s.manifest.content.procedure.is_some()
-        })
+        });
+    if found.is_none() {
+        // The loader above skips a skill it cannot read. Its directory has its name.
+        let path = skills.join(name).join("skill.yaml");
+        if is_present(&path) {
+            let yaml = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read skill: {}", path.display()))?;
+            mur_common::skill::parser::parse_canonical(&yaml)
+                .with_context(|| format!("Failed to parse skill: {}", path.display()))?;
+        }
+    }
+    Ok(found)
 }
 
 /// Execute a workflow skill's DAG procedure.
@@ -154,6 +182,7 @@ async fn run_workflow_skill(
 
 /// Run a workflow — output as executable prompt for AI consumption.
 /// Accepts exact name, semantic query, or pipeline expression (w1 | w2 && w3, w4).
+/// Names in a pipeline expression must be exact.
 pub(crate) async fn cmd_workflow_run(
     query: &str,
     fail_fast: bool,
@@ -186,28 +215,14 @@ pub(crate) async fn cmd_workflow_run(
 
     let store = WorkflowYamlStore::default_store()?;
 
-    // Try exact match first
-    if let Ok(w) = store.get(query) {
-        if prompt {
-            print_workflow_prompt(&w);
-        } else {
-            let executor = crate::executor::pipeline::PipelineExecutor::new(store)
-                .with_fail_fast(fail_fast)
-                .with_yes(yes);
-            let expr = mur_common::pipeline::PipelineExpr::Single(w.name.clone());
-            let output = executor.execute(&expr, None).await?;
-            if output.exit_code != 0 {
-                std::process::exit(output.exit_code);
-            }
-        }
-        return Ok(());
-    }
-
     // Exact workflow-skill match, BEFORE the fuzzy searches below. A scheduled
     // run has no TTY, so if semantic search claimed this name first the fuzzy
-    // confirm would refuse it and the fire would be a silent no-op.
+    // confirm would refuse it and the fire would be a silent no-op. A workflow
+    // file of the same name still comes first.
     let mur_dir = crate::paths::mur_root(None);
-    if let Some(skill) = find_workflow_skill(&mur_dir, query) {
+    if !store.exists(query)
+        && let Some(skill) = find_workflow_skill(&mur_dir, query)?
+    {
         if prompt {
             eprintln!("# {} — {}", skill.manifest.name, skill.manifest.description);
         } else {
@@ -216,10 +231,28 @@ pub(crate) async fn cmd_workflow_run(
         return Ok(());
     }
 
+    // An exact name never falls through to the searches below: not when it is
+    // only the `name:` inside a file, and not when its file does not load.
+    if let Some((_, w)) = store.resolve(query)? {
+        if prompt {
+            print_workflow_prompt(&w);
+        } else {
+            let executor = crate::executor::pipeline::PipelineExecutor::new(store)
+                .with_fail_fast(fail_fast)
+                .with_yes(yes);
+            let output = executor.run_workflow(&w, None).await?;
+            if output.exit_code != 0 {
+                std::process::exit(output.exit_code);
+            }
+        }
+        return Ok(());
+    }
+
     // Semantic search
     let index_path = crate::paths::mur_root(None).join("index");
 
-    let mut best_name: Option<String> = None;
+    // The workflow itself, not its name: what is confirmed is what runs.
+    let mut best = None;
     // Track HOW we resolved a non-exact match, so we can confirm before executing.
     let mut match_via = "match";
     let mut match_score: Option<f32> = None;
@@ -242,39 +275,46 @@ pub(crate) async fn cmd_workflow_run(
             if let Some(r) = results.first()
                 && r.similarity > 0.6
             {
-                best_name = Some(r.name.clone());
-                match_via = "semantic search";
-                match_score = Some(r.similarity);
+                // The index holds the `name:` inside the file, not the file name.
+                best = store.named(&r.name)?;
+                if best.is_some() {
+                    match_via = "semantic search";
+                    match_score = Some(r.similarity);
+                } else {
+                    eprintln!(
+                        "⚠ The search index is out of date: its closest match, \"{}\", no longer loads. \
+                         Matching by keyword instead. Run `mur reindex` to update it.",
+                        inline(&r.name)
+                    );
+                }
             }
         }
     }
 
     // Fallback: keyword search
-    if best_name.is_none() {
-        let all = store.list_all()?;
+    if best.is_none() {
+        let all = store.list_files()?;
         let q = query.to_lowercase();
-        if let Some(w) = all.iter().find(|w| {
+        if let Some(w) = all.into_iter().find(|(_, w)| {
             let text = format!("{} {} {}", w.name, w.description, w.tools.join(" ")).to_lowercase();
             text.contains(&q)
         }) {
-            best_name = Some(w.name.clone());
+            best = Some(w);
             match_via = "keyword match";
         }
     }
 
-    match best_name {
-        Some(name) => {
+    match best {
+        Some((file, w)) => {
             if prompt {
-                let w = store.get(&name)?;
                 print_workflow_prompt(&w);
-            } else if !confirm_fuzzy_run(query, &name, match_via, match_score, yes) {
+            } else if !confirm_fuzzy_run(query, &w.name, Some(&file), match_via, match_score, yes) {
                 return Ok(());
             } else {
                 let executor = crate::executor::pipeline::PipelineExecutor::new(store)
                     .with_fail_fast(fail_fast)
                     .with_yes(yes);
-                let expr = mur_common::pipeline::PipelineExpr::Single(name);
-                let output = executor.execute(&expr, None).await?;
+                let output = executor.run_workflow(&w, None).await?;
                 if output.exit_code != 0 {
                     std::process::exit(output.exit_code);
                 }
@@ -299,7 +339,14 @@ pub(crate) async fn cmd_workflow_run(
                     );
                     return Ok(());
                 }
-                if !confirm_fuzzy_run(query, &matched.manifest.name, "skill match", None, yes) {
+                if !confirm_fuzzy_run(
+                    query,
+                    &matched.manifest.name,
+                    None,
+                    "skill match",
+                    None,
+                    yes,
+                ) {
                     return Ok(());
                 }
                 run_workflow_skill(&mur_dir, matched, yes, channel, channel_new).await?;
