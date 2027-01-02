@@ -319,19 +319,15 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
     let old_symlink = bin_dir.join(format!("mur_agent_{old}"));
     let new_symlink = bin_dir.join(format!("mur_agent_{new}"));
     if old_symlink.symlink_metadata().is_ok() {
-        let target =
-            fs::read_link(&old_symlink).unwrap_or_else(|_| PathBuf::from("mur-agent-runtime"));
-        fs::remove_file(&old_symlink).ok();
-        if new_symlink.symlink_metadata().is_ok() {
-            fs::remove_file(&new_symlink).ok();
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &new_symlink).with_context(|| {
-            format!("symlink {} -> {}", new_symlink.display(), target.display())
+        // Moves the link itself, and on Windows the copy of the runtime that is
+        // there instead of a link. Either one replaces a leftover at `new`.
+        fs::rename(&old_symlink, &new_symlink).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                old_symlink.display(),
+                new_symlink.display()
+            )
         })?;
-        #[cfg(windows)]
-        std::fs::copy(&target, &new_symlink)
-            .with_context(|| format!("copy {} to {}", target.display(), new_symlink.display()))?;
     }
 
     println!("Renamed '{old}' -> '{new}'");

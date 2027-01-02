@@ -182,9 +182,19 @@ pub(super) fn foreign_key(mur_dir: &Path, name: &str) -> Option<String> {
     if dir.join("identity.pub").exists() {
         return None;
     }
+    // An agent that is here already may have lost only its public key.
+    let is_new = !dir.join("profile.yaml").exists();
     let key = match AgentIdentity::load(&dir) {
         Ok(key) => Some(key.pubkey_text()),
         Err(IdentityError::NotFound) => return None,
+        // It may well be the right one, so this must not say to move it away.
+        Err(e @ (IdentityError::Denied(_) | IdentityError::Io(_))) if is_new => {
+            return Some(format!(
+                "cannot tell whose signing key is in {}: {e}. Make it readable for this user, \
+                 then sync again",
+                private_key_dir(&dir).display()
+            ));
+        }
         Err(_) => None,
     };
     let has_key = |other: &std::fs::DirEntry| {
@@ -200,8 +210,7 @@ pub(super) fn foreign_key(mur_dir: &Path, name: &str) -> Option<String> {
              {owner} {name}` and `mur agent rename {name} {owner}`, then sync again"
         ));
     }
-    // An agent that is here already may have lost only its public key.
-    (!dir.join("profile.yaml").exists()).then(|| {
+    is_new.then(|| {
         format!(
             "{} has a signing key of an agent that is not here any more. Move that directory \
              away, then sync again",
