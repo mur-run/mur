@@ -62,7 +62,8 @@ pub fn no_channel_warning(members: &[String]) -> Option<String> {
         "warning: this workflow delegates to {} but runs without a channel, so those members \
          will not be called — their steps only print. To delegate for real, re-run with \
          --channel-new (or --channel <id>).",
-        members.join(", ")
+        // Printed before the first approval prompt, which it must not restyle.
+        mur_common::hitl::shown::inline(&members.join(", "))
     ))
 }
 

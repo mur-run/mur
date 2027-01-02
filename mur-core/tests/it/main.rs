@@ -132,5 +132,7 @@ mod skill_sweep_idempotent;
 mod update_integration;
 mod verify_c3_cookbook;
 mod versioned_agent;
+#[cfg(unix)]
+mod workflow_run_terminal;
 mod workflow_sync_quiet;
 mod yaml_edit;

@@ -61,6 +61,10 @@ fn the_last_socket_entry_wins() {
 /// [`REQUEST_TIMEOUT`], so that one more call does not fit in.
 const SLACK: Duration = Duration::from_secs(3);
 
+/// Set to `1` where sccache must be there, as in CI. A skipped test passes, so
+/// without this nobody would notice that these tests stopped running.
+const REQUIRE_SCCACHE_ENV: &str = "MUR_TEST_REQUIRE_SCCACHE";
+
 /// The real sccache on a socket of its own. Stopped on drop, so a failed
 /// assertion does not leave a server behind.
 struct RealSccache {
@@ -69,10 +73,16 @@ struct RealSccache {
 }
 
 impl RealSccache {
-    /// `None` where sccache is not installed; the test is then skipped.
+    /// `None` where sccache is not installed; the test is then skipped, or
+    /// fails with [`REQUIRE_SCCACHE_ENV`].
     fn new(extra: &[(&str, &str)]) -> Option<Self> {
-        let path = std::env::var("PATH").ok()?;
+        // A PATH that cannot be read has no sccache on it. Not an early
+        // return, which would skip the check below.
+        let path = std::env::var("PATH").unwrap_or_default();
         if !std::env::split_paths(&path).any(|d| d.join("sccache").is_file()) {
+            if std::env::var(REQUIRE_SCCACHE_ENV).as_deref() == Ok("1") {
+                panic!("{REQUIRE_SCCACHE_ENV}=1 but sccache is not on PATH");
+            }
             eprintln!("sccache not on PATH; skipping");
             return None;
         }

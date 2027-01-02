@@ -154,13 +154,33 @@ fn broker_child() -> ! {
     });
 }
 
+/// Kills and reaps a real broker when the test ends, passing or not. Without
+/// it the broker outlives the test: outside Linux it only notices that its
+/// client is gone at its next idle check, seconds later.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start this test binary as the real broker. Keep the guard alive for as long
+/// as the broker is needed.
+fn start_real_broker() -> (Installed, KillOnDrop) {
+    let name = test_name(concat!(module_path!(), "::real_broker_round_trip"));
+    let mut installed = start(Ok(reexec(name, BROKER_CHILD_ENV))).unwrap();
+    let child = installed.child.get_mut().unwrap().take().unwrap();
+    (installed, KillOnDrop(child))
+}
+
 #[test]
 fn real_broker_round_trip() {
     if std::env::var_os(BROKER_CHILD_ENV).is_some() {
         broker_child();
     }
-    let name = test_name(concat!(module_path!(), "::real_broker_round_trip"));
-    let installed = start(Ok(reexec(name, BROKER_CHILD_ENV))).unwrap();
+    let (installed, _broker) = start_real_broker();
     let client = mur_pty::Client::from_fd(installed.client);
     match client.open(24, 80) {
         Ok(pair) => assert!(pair.pts.starts_with("/dev/"), "{}", pair.pts),
@@ -195,8 +215,7 @@ fn armed_children_reach_the_broker_and_others_do_not() {
         module_path!(),
         "::armed_children_reach_the_broker_and_others_do_not"
     ));
-    let broker = test_name(concat!(module_path!(), "::real_broker_round_trip"));
-    let installed = start(Ok(reexec(broker, BROKER_CHILD_ENV))).unwrap();
+    let (installed, _broker) = start_real_broker();
     let fd = installed.client.as_raw_fd();
     assert!(INSTALLED.set(installed).is_ok(), "installed twice");
     assert_eq!(client_fd(), Some(fd));

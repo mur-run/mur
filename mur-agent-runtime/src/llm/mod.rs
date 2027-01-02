@@ -311,6 +311,10 @@ pub struct LlmRequest {
     /// context) is sent as "no". See
     /// [`retrievable`].
     pub retrievable: Option<bool>,
+    /// Opaque id of the conversation this call belongs to, the same on every
+    /// turn of it. Only the Codex route sends it (see [`codex::SESSION_HEADER`]).
+    /// `None` outside a conversation.
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -71,6 +71,27 @@ fn terminal_output(text: &str) -> String {
     out
 }
 
+/// `text` as it is printed to a stream. Only a terminal that may still show an
+/// approval prompt gets it escaped: a file or a pipe gets the exact output, and
+/// so does a run that asks nothing there (`may_ask` is false).
+fn shown_output(text: &str, may_ask: bool, to_terminal: bool) -> Cow<'_, str> {
+    if to_terminal && may_ask {
+        Cow::Owned(terminal_output(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+pub(super) fn print_stdout(text: &str, may_ask: bool) {
+    let to_terminal = std::io::stdout().is_terminal();
+    print!("{}", shown_output(text, may_ask, to_terminal));
+}
+
+pub(super) fn print_stderr(text: &str, may_ask: bool) {
+    let to_terminal = std::io::stderr().is_terminal();
+    eprint!("{}", shown_output(text, may_ask, to_terminal));
+}
+
 /// Executes pipeline expressions against the workflow store.
 #[derive(Clone)]
 pub struct PipelineExecutor {
@@ -97,31 +118,6 @@ impl PipelineExecutor {
     pub fn with_yes(mut self, yes: bool) -> Self {
         self.yes = yes;
         self
-    }
-
-    /// `text` as it is printed to a stream. Only a terminal that may still show
-    /// an approval prompt gets it escaped: a file or a pipe gets the exact
-    /// output, and `--yes` asks nothing.
-    fn shown_output<'a>(&self, text: &'a str, to_terminal: bool) -> Cow<'a, str> {
-        if to_terminal && !self.yes {
-            Cow::Owned(terminal_output(text))
-        } else {
-            Cow::Borrowed(text)
-        }
-    }
-
-    fn print_stdout(&self, text: &str) {
-        print!(
-            "{}",
-            self.shown_output(text, std::io::stdout().is_terminal())
-        );
-    }
-
-    fn print_stderr(&self, text: &str) {
-        eprint!(
-            "{}",
-            self.shown_output(text, std::io::stderr().is_terminal())
-        );
     }
 
     pub fn with_fail_fast(mut self, fail_fast: bool) -> Self {
@@ -222,7 +218,7 @@ impl PipelineExecutor {
         // If no steps, output the description (with {{input}} substituted)
         if workflow.steps.is_empty() {
             let desc = inject_input(&workflow.description, input_text);
-            self.print_stdout(&format!("{desc}\n"));
+            print_stdout(&format!("{desc}\n"), !self.yes);
             let duration_ms = start.elapsed().as_millis() as u64;
             return Ok(PipelineOutput {
                 workflow_id: workflow.name.clone(),
@@ -306,8 +302,8 @@ impl PipelineExecutor {
                         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                         let stderr = String::from_utf8_lossy(&output.stderr);
 
-                        self.print_stdout(&stdout);
-                        self.print_stderr(&stderr);
+                        print_stdout(&stdout, !self.yes);
+                        print_stderr(&stderr, !self.yes);
 
                         last_exit_code = output.status.code().unwrap_or(1);
                         last_output = stdout;
@@ -343,7 +339,7 @@ impl PipelineExecutor {
                                         last_exit_code = retry.status.code().unwrap_or(1);
                                         last_output =
                                             String::from_utf8_lossy(&retry.stdout).to_string();
-                                        self.print_stdout(&last_output);
+                                        print_stdout(&last_output, !self.yes);
                                         if last_exit_code != 0 {
                                             eprintln!(
                                                 "  Step {} retry failed (exit {}), aborting",
