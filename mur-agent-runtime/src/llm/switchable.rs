@@ -119,6 +119,7 @@ mod tests {
             task_id: None,
             effort: None,
             retrievable: None,
+            conversation_id: None,
         }
     }
 
