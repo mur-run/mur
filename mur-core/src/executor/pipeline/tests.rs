@@ -644,10 +644,7 @@ async fn a_prompt_step_passes_its_text_on_unescaped() {
 
 #[test]
 fn step_output_cannot_restyle_the_approval_prompt_after_it() {
-    let tmp = TempDir::new().unwrap();
-    let ask = PipelineExecutor::new(make_store(&tmp));
-
-    let shown = ask.shown_output("ok\u{1b}[8m\rgone\u{9b}2J\u{7}", true);
+    let shown = shown_output("ok\u{1b}[8m\rgone\u{9b}2J\u{7}", true, true);
     assert!(
         !shown.chars().any(|c| c.is_control() && c != '\n'),
         "{shown:?}"
@@ -655,20 +652,18 @@ fn step_output_cannot_restyle_the_approval_prompt_after_it() {
     assert!(shown.contains("\\u{1b}[8m"), "{shown}");
     // The prompt starts on its own line, and nothing is printed for no output.
     assert!(shown.ends_with('\n'));
-    assert_eq!(ask.shown_output("", true), "");
+    assert_eq!(shown_output("", true, true), "");
     // Ordinary text is left as it is.
     let plain = "a\tb\n部署 👨‍👩‍👧 é\n";
-    assert_eq!(ask.shown_output(plain, true), plain);
-    assert_eq!(ask.shown_output("a\r\nb\r\n", true), "a\nb\n");
+    assert_eq!(shown_output(plain, true, true), plain);
+    assert_eq!(shown_output("a\r\nb\r\n", true, true), "a\nb\n");
 }
 
 #[test]
 fn step_output_is_exact_when_no_prompt_can_follow_it_there() {
-    let tmp = TempDir::new().unwrap();
     let raw = "\u{1b}[31mred\u{1b}[0m\r";
-    let ask = PipelineExecutor::new(make_store(&tmp));
-    assert_eq!(ask.shown_output(raw, false), raw);
-    assert_eq!(ask.with_yes(true).shown_output(raw, true), raw);
+    assert_eq!(shown_output(raw, true, false), raw);
+    assert_eq!(shown_output(raw, false, true), raw);
 }
 
 #[cfg(unix)]

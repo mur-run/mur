@@ -488,7 +488,7 @@ pub async fn execute_dag(
                 }
 
                 // Handle on_failure strategy.
-                let sid = step.id.as_deref().unwrap_or("?");
+                let sid = mur_common::hitl::shown::inline(step.id.as_deref().unwrap_or("?"));
                 match step.on_failure {
                     FailureAction::Abort => {
                         eprintln!(
@@ -692,7 +692,7 @@ pub async fn execute_dag(
             "\n⏸ Run stopped: {} step(s) awaiting approval ({}).\n   Approve with `mur channel approve <channel_id> <hitl_id>` (or the Hub's Needs You card), then re-run — completed steps are skipped.",
             ids.len(),
             ids.iter()
-                .map(|s| s.as_str())
+                .map(|s| mur_common::hitl::shown::inline(s))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
