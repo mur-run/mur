@@ -176,6 +176,16 @@ impl PipelineExecutor {
         })
     }
 
+    /// Run `work`, or give `None` once fail-fast has cancelled this run. Work
+    /// that has not begun by then does not begin.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            done = work => Some(done),
+        }
+    }
+
     /// Run a single workflow by name/ID.
     ///
     /// - Substitutes `{{input}}` in step descriptions and commands with piped input.
@@ -252,7 +262,11 @@ impl PipelineExecutor {
                 if step.needs_approval && !self.yes {
                     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                         let prompt = approval_prompt(step.order, &description, &cmd);
-                        if !super::ask::ask_on_terminal(prompt).await {
+                        let answer = super::ask::ask_on_terminal(prompt);
+                        let Some(approved) = self.unless_cancelled(answer).await else {
+                            return Ok(cancelled_step(&workflow.name, step.order, start));
+                        };
+                        if !approved {
                             eprintln!("  Step {} skipped (not approved)", step.order);
                             continue;
                         }
@@ -272,33 +286,20 @@ impl PipelineExecutor {
                     inline(&cmd)
                 );
 
-                let cmd_fut = tokio::process::Command::new("sh")
+                let mut command = tokio::process::Command::new("sh");
+                command
                     .arg("-c")
                     .arg(&cmd)
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output();
-
-                // Race command against cancellation token (for fail-fast)
-                let cmd_result = tokio::select! {
-                    result = cmd_fut => Some(result),
-                    _ = self.cancel.cancelled() => None,
+                    .stderr(Stdio::piped());
+                // `output()` starts the command when called, not when polled,
+                // so call it inside the race.
+                let run = async move { command.output().await };
+                let Some(cmd_result) = self.unless_cancelled(run).await else {
+                    return Ok(cancelled_step(&workflow.name, step.order, start));
                 };
 
-                if cmd_result.is_none() {
-                    eprintln!("  Step {} cancelled by fail-fast", step.order);
-                    return Ok(PipelineOutput {
-                        workflow_id: workflow.name.clone(),
-                        status: PipelineStatus::Skipped,
-                        output_text: Some("cancelled by fail-fast".into()),
-                        output_data: None,
-                        exit_code: 1,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                        tokens_used: 0,
-                    });
-                }
-
-                match cmd_result.unwrap() {
+                match cmd_result {
                     Ok(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -617,6 +618,20 @@ impl PipelineExecutor {
             duration_ms,
             tokens_used: 0,
         })
+    }
+}
+
+/// The result of a workflow that fail-fast stopped at step `order`.
+fn cancelled_step(workflow: &str, order: u32, start: Instant) -> PipelineOutput {
+    eprintln!("  Step {order} cancelled by fail-fast");
+    PipelineOutput {
+        workflow_id: workflow.to_string(),
+        status: PipelineStatus::Skipped,
+        output_text: Some("cancelled by fail-fast".into()),
+        output_data: None,
+        exit_code: 1,
+        duration_ms: start.elapsed().as_millis() as u64,
+        tokens_used: 0,
     }
 }
 
