@@ -12,10 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::hitl::authority;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use mur_channel::ChannelStore;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind, RetractPayload, RetractReason};
+use mur_common::hitl::asked::Asked;
+use mur_common::hitl::shown::{inline, is_plain_id};
 use mur_common::hitl::{HitlRequest, HitlResponse};
 
 /// How often a followed channel is re-read. Each poll is one `metadata()` call
@@ -133,8 +136,24 @@ impl Follow {
         let requested = requested_ids(&evs);
         let mut out = Vec::new();
         let cursor = self.cursor;
-        for ev in evs.iter().filter(|e| e.seq >= cursor) {
+        let is_new_request = |e: &ChannelEvent| e.seq >= cursor && e.kind == EventKind::HitlRequest;
+        let vouched = if evs.iter().any(is_new_request) {
+            authority::router_requests(home, &self.channel_id, &evs)
+        } else {
+            HashSet::new()
+        };
+        for (i, ev) in evs.iter().enumerate().filter(|(_, e)| e.seq >= cursor) {
             self.cursor = ev.seq + 1;
+            // The line offers the approve command, and that answers the
+            // router's request with this id, not whatever this one says.
+            if ev.kind == EventKind::HitlRequest && !vouched.contains(&i) {
+                out.push(format!(
+                    "⟨{}⟩ {}",
+                    self.tag(),
+                    authority::UNVERIFIED_REQUEST
+                ));
+                continue;
+            }
             // Retract spec §4.4: follow hides retracts in both modes. The
             // withdrawn line was already printed live; history readers
             // (replay, model context) are where the withdrawal takes effect.
@@ -187,9 +206,10 @@ pub fn summarize(ev: &ChannelEvent, channel_id: &str) -> String {
     summarize_in(ev, channel_id, None)
 }
 
-/// One transcript line for a followed event: who acted, then a kind-specific
-/// body. A HITL gate carries the exact approve command — that is the whole
-/// point of watching, so it must not be one indirection away.
+/// The transcript text for a followed event: who acted, then a kind-specific
+/// body. One line, except for a HITL gate: it shows all of what is asked and
+/// the exact approve command — that is the whole point of watching, so it must
+/// not be one indirection away.
 ///
 /// `requested` is the ids the log holds a request for. A response the
 /// gate ignores reads "still waiting" only when something here waits on it:
@@ -245,12 +265,15 @@ fn summarize_in(
         ),
         EventKind::Artifact => format!("artifact: {}", field(ev, &["path", "name"]).unwrap_or("?")),
         EventKind::HitlRequest => match serde_json::from_value::<HitlRequest>(ev.payload.clone()) {
-            Ok(r) => format!(
-                "⏸ approval needed: {} ({}) · !mur channel approve {channel_id} {}",
-                clip(&r.summary),
-                r.tool_name,
-                r.hitl_id
-            ),
+            Ok(r) => {
+                let asked = Asked::of(&r);
+                let mut text = format!("⏸ approval needed ({}):\n{asked}", inline(&r.tool_name));
+                // Any agent can write a request; its id must not add to a command.
+                if is_plain_id(&r.hitl_id) {
+                    text += &format!("\n!{}", asked.answer_command(channel_id, &r.hitl_id));
+                }
+                text
+            }
             Err(_) => "⏸ approval needed (unreadable request)".to_string(),
         },
         EventKind::HitlResponse => match serde_json::from_value::<HitlResponse>(ev.payload.clone())

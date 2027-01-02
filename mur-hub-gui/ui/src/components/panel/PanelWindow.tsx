@@ -10,6 +10,7 @@ import {
 } from "../../schedule";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { useT } from "../../i18n";
 import PreviewPane from "./PreviewPane";
 import StreamTail from "./StreamTail";
 import "./panel.css";
@@ -64,7 +65,8 @@ type HitlRequestView = {
   channel_id: string;
   hitl_id: string;
   agent: string;
-  summary: string;
+  action: string | null;
+  note: string | null;
   risk: string;
   ts: string;
 };
@@ -74,6 +76,7 @@ const POLL_MS = 30000;
 
 
 export function PanelWindow() {
+  const { t } = useT();
   const [sessions, setSessions] = useState<PanelSession[]>([]);
   const [pid, setPid] = useState<number | null>(null);
   const [tab, setTab] = useState<Tab>("information");
@@ -377,11 +380,14 @@ export function PanelWindow() {
                     key={`${h.channel_id}-${h.hitl_id}`}
                     className="panel-list-row panel-list-clickable"
                     onClick={() =>
-                      insert(`mur channel approve ${h.channel_id} ${h.hitl_id}`)
+                      insert(`mur channel approve ${h.channel_id} ${h.hitl_id}${h.action ? "" : " --deny"}`)
                     }
                   >
                     <span className="panel-badge panel-badge-warn">{h.risk}</span>
-                    <span className="panel-list-preview">{h.summary}</span>
+                    <span className="panel-hitl">
+                      {h.note && <span className="panel-muted">{h.note}</span>}
+                      <span>{h.action ?? t("hitl.unsaid")}</span>
+                    </span>
                   </li>
                 ))}
               </ul>

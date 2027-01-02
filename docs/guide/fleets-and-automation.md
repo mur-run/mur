@@ -310,7 +310,11 @@
   whenever you get to it — Hub's *Needs You* card or `mur channel approve` —
   and the next run continues from there, because approvals are matched on the
   action's content hash, not a per-call id. Change the action and the old
-  approval no longer covers it. A fleet can state its own policy in
+  approval no longer covers it. The request shows the exact command, with its
+  variables filled in, and that text is kept in the channel log and sent to a
+  paired phone without redaction. Don't pass a token or password through a
+  workflow variable or `{{input}}`; have the command read it from the
+  environment or a file when it runs. A fleet can state its own policy in
   `fleet.yaml`: `hitl.mode: defer | wait | deny`, and
   `hitl.auto_approve_tiers: [write]` to take standing responsibility for a
   tier — capped at `write`, because spend, destructive and privileged actions

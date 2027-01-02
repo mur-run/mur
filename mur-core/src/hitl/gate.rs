@@ -30,6 +30,8 @@ pub struct ActionRequest {
     pub tool_input: serde_json::Value,
     pub step_or_call_id: String,
     pub agent_id: String,
+    /// What allowing this does, in full. A person is shown nothing else of it,
+    /// except for a workflow step (`mur_common::hitl::asked`).
     pub summary: String,
 }
 

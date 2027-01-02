@@ -1,5 +1,7 @@
 use super::*;
 use crate::run_status::StepAttempt;
+use mur_common::hitl::asked::{Asked, STEP_COMMAND_TOOL, STEP_INTENT_TOOL};
+use mur_common::hitl::shown::inline;
 
 // ── Step execution ──────────────────────────────────────────────────────────
 
@@ -138,6 +140,9 @@ pub(super) async fn execute_step(
         k
     };
 
+    // The id is the workflow author's text: it must not redraw the terminal.
+    let shown_sid = inline(&sid);
+
     // ── Resume cursor (v3c): skip steps whose ToolResult is already recorded;
     // a step `--rerun` did not name never runs (#2954) ──
     if attempt == 0
@@ -153,10 +158,10 @@ pub(super) async fn execute_step(
                 return *failed;
             }
         };
-        eprintln!("  Step {sid}: already completed (resume) — skipping");
+        eprintln!("  Step {shown_sid}: already completed (resume) — skipping");
         // #2954: hand the recorded output on, or dependents run blind.
         if let Some(warning) = warning {
-            eprintln!("  warning: {warning}");
+            eprintln!("  warning: {}", inline(&warning));
         }
         let generation = latest.map_or(0, recorded_rerun);
         set_attempt(&current, StepAttempt::new(generation, 0, true));
@@ -170,7 +175,7 @@ pub(super) async fn execute_step(
     emit(StepEventKind::Started, TokenUsage::default(), None);
 
     if rerun > 0 {
-        eprintln!("  Step {sid}: re-running (rerun {rerun}) — earlier results kept");
+        eprintln!("  Step {shown_sid}: re-running (rerun {rerun}) — earlier results kept");
     }
 
     // ── Delegation (v3d-2): dial a specialist via `channel/delegate`; the
@@ -182,6 +187,27 @@ pub(super) async fn execute_step(
         .await;
     }
 
+    // Filled in before anyone is asked, and run as it was asked (#3318).
+    let command = resolved_command(step, opts);
+    let tool = if command.is_some() {
+        STEP_COMMAND_TOOL
+    } else {
+        STEP_INTENT_TOOL
+    };
+    // A step with neither only has its description, so that is what a person
+    // approves. The pin skips `description`; as the intent it is pinned.
+    let intent = match step.intent.as_deref() {
+        Some(i) if !i.trim().is_empty() => Some(i),
+        given if command.is_some() => given,
+        _ => Some(step.description.as_str()),
+    };
+    let input = serde_json::json!({
+        "command": command,
+        "intent": intent,
+        "description": step.description,
+    });
+    let asked = Asked::new(tool, &input, &step.description);
+
     // ── Risk-tiered HITL gate (v3c) ──
     let tier = step.risk.or(if step.needs_approval {
         Some(mur_common::hitl::RiskTier::Destructive)
@@ -189,23 +215,10 @@ pub(super) async fn execute_step(
         None
     });
     if let (Some(tier), Some(cid)) = (tier, opts.channel_id.as_deref()) {
-        // The command as it will run, not its template: the request is what a
-        // person reads, and its hash is what their answer releases.
-        let input = || {
-            serde_json::json!({
-                "command": resolved_command(step, opts),
-                "intent": step.intent,
-                "description": step.description,
-            })
-        };
         let req = crate::hitl::gate::ActionRequest {
             tier,
-            tool_name: step
-                .command
-                .clone()
-                .map(|_| "sh".into())
-                .unwrap_or_else(|| "intent".into()),
-            tool_input: input(),
+            tool_name: tool.into(),
+            tool_input: input,
             step_or_call_id: sid.clone(),
             // The gate is only reached on the LOCAL path — delegate steps return
             // above — so the asker is the router itself, not the step's agent.
@@ -237,10 +250,10 @@ pub(super) async fn execute_step(
             // any surface can answer it later. Report blocked so the run stops
             // here without burning the wait window or failing work a human
             // never got to see.
-            eprintln!(
-                "  Step {sid}: awaiting approval — {} (approve: mur channel approve {cid} <hitl_id>)",
-                decision.reason
-            );
+            let answer =
+                asked.answer_command(cid, decision.hitl_id.as_deref().unwrap_or("<hitl_id>"));
+            let text = format!("{}\n{asked}\n{answer}", decision.reason);
+            eprintln!("  Step {shown_sid}: {}", text.replace('\n', "\n    "));
             emit(StepEventKind::Blocked, TokenUsage::default(), None);
             return StepResult {
                 exit_code: 0,
@@ -255,7 +268,10 @@ pub(super) async fn execute_step(
             };
         }
         if !decision.allow {
-            eprintln!("  Step {sid}: gate denied ({})", decision.reason);
+            eprintln!(
+                "  Step {shown_sid}: gate denied ({})",
+                inline(&decision.reason)
+            );
             emit(
                 StepEventKind::Failed,
                 TokenUsage::default(),
@@ -275,9 +291,9 @@ pub(super) async fn execute_step(
         }
         // Re-verify the pin at the execute boundary (fail-closed on drift).
         let now_hash =
-            crate::hitl::pin::action_hash(&req.tool_name, &input(), cid, &sid, &req.agent_id);
+            crate::hitl::pin::action_hash(tool, &req.tool_input, cid, &sid, CONTROL_PLANE_AGENT);
         if !decision.action_hash.is_empty() && now_hash != decision.action_hash {
-            eprintln!("  Step {sid}: hitl_drift at execute boundary — refusing");
+            eprintln!("  Step {shown_sid}: hitl_drift at execute boundary — refusing");
             emit(
                 StepEventKind::Failed,
                 TokenUsage::default(),
@@ -300,7 +316,12 @@ pub(super) async fn execute_step(
         let approved = if opts.yes {
             true
         } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            cfg!(feature = "cli") && ask_on_terminal(&approval_prompt(&sid, step, opts))
+            if asked.action.is_none() {
+                eprintln!("  Step {shown_sid}: {asked}");
+            }
+            cfg!(feature = "cli")
+                && asked.action.is_some()
+                && ask_on_terminal(&approval_prompt(&sid, step, opts))
         } else {
             false
         };
@@ -312,8 +333,7 @@ pub(super) async fn execute_step(
             // blocked; interactively it is a refusal the human just gave.
             let refused = std::io::IsTerminal::is_terminal(&std::io::stdin());
             eprintln!(
-                "  Step {}: needs_approval and {} — not run. Re-run interactively, or with `--yes` to auto-approve.",
-                mur_common::hitl::shown::inline(&sid),
+                "  Step {shown_sid}: needs_approval and {} — not run. Re-run interactively, or with `--yes` to auto-approve.",
                 if refused { "declined" } else { "nobody to ask" }
             );
             emit(
@@ -356,7 +376,7 @@ pub(super) async fn execute_step(
         );
     }
 
-    let result = execute_step_inner(step, opts, step_index).await;
+    let result = execute_step_inner(step, command, opts, step_index).await;
 
     if let Some(cid) = opts.channel_id.as_deref() {
         // Use the deterministic idem_key so the resume cursor can match this row.

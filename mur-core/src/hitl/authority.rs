@@ -8,13 +8,14 @@
 //! requests they answer, are held to a stricter rule that does not depend on
 //! that variable: only the router speaks for the human.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use mur_channel::verify::human::HumanTrust;
 use mur_common::channel::{ChannelActor, ChannelEvent, EventKind};
 use mur_common::hitl::HitlRequest;
+use mur_common::hitl::asked::{Asked, UNSAID};
 use mur_common::identity::{RotationReason, decode_pubkey};
 
 /// Everything the predicates below need about one channel, loaded once per
@@ -310,17 +311,65 @@ fn fold_verdicts(
     out
 }
 
+/// Positions in `events` of the requests an answer can refer to: per
+/// `hitl_id`, the newest one the router signed, which is the one
+/// [`answerable_request`] picks. Any agent can append a request that reuses an
+/// id, so a surface that shows another one as answerable would have a person
+/// read one command and allow a different one. Positions, not `seq`: a forged
+/// line can repeat a `seq` too.
+///
+/// Time is not considered: an expired request is still what it says it is.
+/// If the channel's authority cannot be read, nothing is vouched for.
+pub fn router_requests(
+    mur_home: &Path,
+    channel_id: &str,
+    events: &[ChannelEvent],
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    if !events.iter().any(|e| e.kind == EventKind::HitlRequest) {
+        return out;
+    }
+    let ctx = match AuthorityCtx::load(mur_home, channel_id) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            tracing::warn!("cannot verify approval requests in {channel_id}: {e:#}");
+            return out;
+        }
+    };
+    let mut decided = HashSet::new();
+    for (i, e) in events.iter().enumerate().rev() {
+        if e.kind != EventKind::HitlRequest {
+            continue;
+        }
+        let Ok(r) = serde_json::from_value::<HitlRequest>(e.payload.clone()) else {
+            continue;
+        };
+        if !decided.contains(&r.hitl_id) && is_control_plane_signed(&ctx, e) {
+            decided.insert(r.hitl_id);
+            out.insert(i);
+        }
+    }
+    out
+}
+
+/// What a surface shows in place of a request [`router_requests`] leaves out.
+/// Nothing from the request itself: whoever wrote it chose those words.
+pub const UNVERIFIED_REQUEST: &str = "An approval request here was not signed by MUR, or a newer one replaced it. It cannot be answered.";
+
 /// The request `hitl_id` names, if the router asked it and it can still be
 /// answered. [`answerable_request`] decides; this loads the channel's
-/// authority and turns a refusal into the operator-facing error.
+/// authority and turns a refusal into the operator-facing error. An `allow`
+/// is refused when the request does not say what it runs (#3318).
 pub fn request_to_answer(
     mur_home: &Path,
     channel_id: &str,
     events: &[ChannelEvent],
     hitl_id: &str,
+    allow: bool,
 ) -> Result<HitlRequest> {
     let ctx = AuthorityCtx::load(mur_home, channel_id)?;
     match answerable_request(&ctx, events, hitl_id, chrono::Utc::now()) {
+        Ok((_, r)) if allow && Asked::of(&r).action.is_none() => bail!("{UNSAID}"),
         Ok((_, r)) => Ok(r),
         Err(Unanswerable::NoIssuedAt) => bail!(
             "HitlRequest {hitl_id} in channel {channel_id} has no signed issue time \

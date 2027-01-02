@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelEvent, EventKind};
+use mur_common::hitl::asked::Asked;
 use mur_common::hitl::{HitlRequest, HitlResponse, RiskTier};
 
 use crate::hitl::answer::{self, Answer, Recorded};
@@ -21,7 +22,10 @@ pub struct PendingHitlGate {
     pub channel_id: String,
     pub hitl_id: String,
     pub agent: String,
-    pub summary: String,
+    /// What allowing it does and what its author called it (see [`Asked`]).
+    /// `summary` alone is left out on purpose: it need not be the action.
+    pub action: Option<String>,
+    pub note: Option<String>,
     pub risk: RiskTier,
     pub ts: chrono::DateTime<chrono::Utc>,
 }
@@ -114,14 +118,18 @@ fn unresolved_gates_in(
                 .remove(&hitl_id)
                 .unwrap_or(Err(crate::hitl::authority::Unanswerable::NotFound))
             {
-                Ok((ts, req)) => Some(PendingHitlGate {
-                    channel_id: channel_id.to_string(),
-                    hitl_id: req.hitl_id,
-                    agent: req.agent_id,
-                    summary: req.summary,
-                    risk: req.tier,
-                    ts,
-                }),
+                Ok((ts, req)) => {
+                    let Asked { action, note } = Asked::of(&req);
+                    Some(PendingHitlGate {
+                        channel_id: channel_id.to_string(),
+                        hitl_id: req.hitl_id,
+                        agent: req.agent_id,
+                        action,
+                        note,
+                        risk: req.tier,
+                        ts,
+                    })
+                }
                 Err(why) => {
                     tracing::debug!(
                         %channel_id,
@@ -212,7 +220,7 @@ fn answer_in(home: &Path, channel_id: &str, hitl_id: &str, answer: Answer<'_>) -
     // C2: the human's own key signs the decision (router-sealed, enrolling
     // the owner on first write). `hitl::authority` accepts it only under the
     // human chain's head key on an owned channel, so no agent can forge it.
-    let recorded = answer::record(&svc, home, channel_id, hitl_id, answer, |payload| {
+    let (recorded, asked) = answer::record(&svc, home, channel_id, hitl_id, answer, |payload| {
         crate::human_writer::append_as_human(
             &svc,
             home,
@@ -226,7 +234,7 @@ fn answer_in(home: &Path, channel_id: &str, hitl_id: &str, answer: Answer<'_>) -
         Recorded::Written => "",
         Recorded::AlreadyStood => "already ",
     };
-    println!("{already}{word} {hitl_id} on channel {channel_id}");
+    println!("{already}{word} {hitl_id} on channel {channel_id}\n{asked}");
     Ok(())
 }
 

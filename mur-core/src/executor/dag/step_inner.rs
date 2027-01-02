@@ -23,9 +23,11 @@ pub(super) fn resolved_command(step: &ProcedureStep, opts: &DagExecOptions<'_>) 
     Some(inject_input(&cmd, input_text))
 }
 
-/// Core step execution: run the command, handle approval, return result.
+/// Core step execution: run `command` (see [`resolved_command`]) and return
+/// the result.
 pub(super) async fn execute_step_inner(
     step: &ProcedureStep,
+    command: Option<String>,
     opts: &DagExecOptions<'_>,
     step_index: usize,
 ) -> StepResult {
@@ -37,7 +39,7 @@ pub(super) async fn execute_step_inner(
     };
 
     // ── Command-mode ──
-    if let Some(cmd_string) = resolved_command(step, opts) {
+    if let Some(cmd_string) = command {
         // Dedent and normalize for display.
         let display_cmd = cmd_string.trim();
         eprintln!(

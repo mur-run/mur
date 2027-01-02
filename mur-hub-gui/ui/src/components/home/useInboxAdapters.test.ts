@@ -15,7 +15,8 @@ describe("hitlToItem", () => {
     channel_id: "chan-1",
     hitl_id: "hitl-1",
     agent: "quill",
-    summary: "delete file foo.txt",
+    action: "rm foo.txt",
+    note: "Clean up",
     risk: "write",
     ts: "1720000000",
   };
@@ -34,9 +35,9 @@ describe("hitlToItem", () => {
     expect(hitlToItem(valid, "zh-TW")?.title).toBe("quill：需要核准");
   });
 
-  it("falls back to the risk tier when there is no summary", () => {
-    const item = hitlToItem({ ...valid, summary: "" }, "en");
-    expect(item?.subtitle).toBe("Risk: write");
+  it("says so when the request does not name what it runs", () => {
+    const item = hitlToItem({ ...valid, action: null }, "en");
+    expect(item?.subtitle).toMatch(/can only be denied/);
   });
 
   it("returns null for a malformed record", () => {

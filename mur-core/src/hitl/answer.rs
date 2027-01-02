@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use mur_channel::ChannelService;
 use mur_common::channel::{ChannelEvent, EventKind};
-use mur_common::hitl::{HitlResponse, surface::is_human_surface};
+use mur_common::hitl::{HitlResponse, asked::Asked, surface::is_human_surface};
 
 use super::authority::{AuthorityCtx, is_human_authority, request_to_answer};
 use super::binding::Requests;
@@ -40,7 +40,8 @@ pub enum Recorded {
 }
 
 /// Answer `hitl_id` on `channel_id`. `write` appends the response payload under
-/// the caller's own authorship.
+/// the caller's own authorship. Also returns what the request asked, for the
+/// surface to show.
 pub fn record(
     svc: &ChannelService,
     home: &Path,
@@ -48,17 +49,18 @@ pub fn record(
     hitl_id: &str,
     answer: Answer<'_>,
     write: impl FnOnce(serde_json::Value) -> Result<ChannelEvent>,
-) -> Result<Recorded> {
+) -> Result<(Recorded, Asked)> {
     let _lock = lock(svc, channel_id)?;
     let events = svc.load_events(channel_id)?;
     // Only a request MUR's router asked is answered: the response echoes its
     // `action_hash`, so answering an agent-written one would approve whatever
     // bytes that agent hashed behind a harmless-looking summary.
-    let request = request_to_answer(home, channel_id, &events, hitl_id)?;
+    let request = request_to_answer(home, channel_id, &events, hitl_id, answer.allow)?;
+    let asked = Asked::of(&request);
 
     if let Some((at, first)) = standing(home, channel_id, &events, hitl_id)? {
         if first.allow == answer.allow {
-            return Ok(Recorded::AlreadyStood);
+            return Ok((Recorded::AlreadyStood, asked));
         }
         if !answer.change {
             let (word, deny) = match first.allow {
@@ -85,7 +87,7 @@ pub fn record(
         label: None,
     };
     write(serde_json::to_value(&response)?)?;
-    Ok(Recorded::Written)
+    Ok((Recorded::Written, asked))
 }
 
 /// The answer the gate would act on for `hitl_id`, by the gate's own rules. A

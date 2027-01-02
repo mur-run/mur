@@ -260,10 +260,62 @@ fn only_a_router_signed_request_is_answered() {
     .unwrap();
     let events = svc.load_events(&ch.id).unwrap();
 
-    let err = request_to_answer(tmp.path(), &ch.id, &events, "forged").unwrap_err();
+    let err = request_to_answer(tmp.path(), &ch.id, &events, "forged", true).unwrap_err();
     assert!(err.to_string().contains("not signed"), "{err}");
-    let r = request_to_answer(tmp.path(), &ch.id, &events, "h1").unwrap();
+    let r = request_to_answer(tmp.path(), &ch.id, &events, "h1", true).unwrap();
     assert_eq!(r.action_hash, "REAL", "the shadowing copy must be skipped");
-    let err = request_to_answer(tmp.path(), &ch.id, &events, "nope").unwrap_err();
+    let err = request_to_answer(tmp.path(), &ch.id, &events, "nope", true).unwrap_err();
     assert!(err.to_string().contains("no pending"), "{err}");
+}
+
+/// What a surface shows as answerable is what an answer allows, whatever else
+/// is in the log: a forged copy before or after, a replayed signed line, a
+/// request that was replaced, and one past its time (shown, but not answered).
+#[test]
+fn the_request_shown_is_the_one_an_answer_allows() {
+    let tmp = TempDir::new().unwrap();
+    let router = crate::channel_writer::plant_writer_identity(tmp.path());
+    let svc = ChannelService::open(tmp.path()).unwrap();
+    let ch = svc
+        .create_for_workflow("g", mur_channel::service::ChannelOwner::Legacy)
+        .unwrap();
+    let kind = EventKind::HitlRequest;
+    let signed = |p| {
+        let system = ChannelActor::System;
+        svc.append_signed(&ch.id, &router, 0, system, kind, p, None)
+            .unwrap()
+    };
+    let forged = |p| {
+        svc.append(&ch.id, ChannelActor::System, kind, p, None)
+            .unwrap()
+    };
+    forged(request("h1", "FORGED"));
+    signed(request("h1", "REPLACED"));
+    let replayed = signed(request("h1", "REAL"));
+    forged(request("h1", "FORGED"));
+    let mut old = request("h2", "OLD");
+    old["issued_at"] = serde_json::json!(chrono::Utc::now() - chrono::Duration::days(365));
+    signed(old);
+    let check = |events: &[ChannelEvent], log: &str| {
+        let mut shown: Vec<_> = router_requests(tmp.path(), &ch.id, events)
+            .into_iter()
+            .map(|i| {
+                events[i].payload["action_hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        shown.sort();
+        assert_eq!(shown, ["OLD", "REAL"], "{log}");
+        let r = request_to_answer(tmp.path(), &ch.id, events, "h1", true).unwrap();
+        assert_eq!(r.action_hash, "REAL", "{log}");
+        assert!(request_to_answer(tmp.path(), &ch.id, events, "h2", true).is_err());
+    };
+    // Before the replay is added: it would be the newest "h1", and settle that
+    // id before either forged copy is looked at.
+    let mut events = svc.load_events(&ch.id).unwrap();
+    check(&events, "a forged copy is the newest");
+    events.push(replayed);
+    check(&events, "a signed line is replayed");
 }
