@@ -124,6 +124,33 @@ fn a_pull_gives_no_new_key_to_an_agent_that_lost_its_private_one() {
     assert_eq!(fs::read_to_string(public).unwrap(), "zLocal");
 }
 
+/// It may be the right key, so the way out is not to move it away.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_key_is_reported_as_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mur = tempdir().unwrap();
+    let keys = mur.path().join("keys/scout");
+    let file = keys.join("identity.key");
+    fs::create_dir_all(&keys).unwrap();
+    fs::write(&file, [7; 32]).unwrap();
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (path, usual) in [(&file, 0o600), (&keys, 0o700)] {
+        chmod(path, 0o000);
+        let report = pull(mur.path(), "a", profile("a", "", 0, "/x", "new"));
+        chmod(path, usual);
+
+        assert_eq!((report.written, report.keys_generated), (0, 0));
+        let said = &report.skipped[0].reason;
+        assert!(said.contains("Make it readable"), "{said}");
+        assert!(!said.contains("away"), "{said}");
+        assert!(!mur.path().join("agents/scout/profile.yaml").exists());
+    }
+    assert_eq!(fs::read(&file).unwrap(), [7; 32]);
+}
+
 #[test]
 fn absolute_paths_are_recognised_from_every_os() {
     for path in ["/Volumes/x", r"C:\Users\x", "d:/x", r"\\server\share"] {
