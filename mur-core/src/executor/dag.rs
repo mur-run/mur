@@ -661,6 +661,9 @@ mod attempt_status_tests;
 #[cfg(test)]
 #[path = "dag/cancel_refused_retry_tests.rs"]
 mod cancel_refused_retry_tests;
+#[cfg(all(test, unix))]
+#[path = "dag/channel_approval_tests.rs"]
+mod channel_approval_tests;
 #[cfg(test)]
 #[path = "dag/dep_spill_tests.rs"]
 mod dep_spill_tests;
