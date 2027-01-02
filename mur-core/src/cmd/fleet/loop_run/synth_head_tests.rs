@@ -17,6 +17,8 @@ use crate::cmd::channel_integrity::check;
 #[cfg(unix)]
 #[path = "synth_head_router_turns_tests.rs"]
 mod router_turns;
+#[cfg(unix)]
+pub(super) use router_turns::serve_turns;
 
 const MARKER: &str = "RESEARCH_DONE";
 /// A router reply long enough to count as a report (see `synth::DEFAULT_MIN_SYNTHESIS_CHARS`).
@@ -318,7 +320,7 @@ fn an_unreadable_control_plane_key_neither_blocks_nor_reseals_a_synthesis() {
 // ── a whole loop run, with fake agents on unix sockets ─────────────────────
 
 #[cfg(unix)]
-fn running_lock(home: &Path, name: &str, sock: &Path) {
+pub(super) fn running_lock(home: &Path, name: &str, sock: &Path) {
     let dir = home.join("agents").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(

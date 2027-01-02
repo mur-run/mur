@@ -6,7 +6,10 @@ use super::*;
 
 /// A fake agent that answers one request per turn: (thinking, streamed text,
 /// the finished task).
-fn serve_turns(sock: &Path, turns: Vec<(&'static str, &'static str, serde_json::Value)>) {
+pub(in crate::cmd::fleet::loop_run) fn serve_turns(
+    sock: &Path,
+    turns: Vec<(&'static str, &'static str, serde_json::Value)>,
+) {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
     let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
@@ -208,24 +211,28 @@ fn only_a_whole_reply_is_the_routers_verdict() {
     }
 }
 
-/// A report that is cut off every time ends the run early and says so.
+/// A report that is cut off every time ends the run early and says so. A router
+/// turn that fails in between wrote no report: the count goes on.
 #[tokio::test]
 async fn a_run_whose_report_is_always_cut_off_stops_early() {
     if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
         eprintln!("skipping a_run_whose_report_is_always_cut_off: set MUR_TEST_SOCKETS=1");
         return;
     }
-    let h = Home::new();
-    serve_fleet(h.path(), REPORT);
+    let failed = serde_json::json!({ "state": "failed" });
     let cut = serde_json::json!({
         "state": "completed", "usage": { "truncated": true },
         "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": REPORT }] }],
     });
-    let sock = h.path().join("cut.sock");
-    serve_turns(&sock, vec![("", "", cut); 3]);
-    running_lock(h.path(), FLEET_ROUTER, &sock);
-    let limit = Some("30s".to_string());
-    let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
-    let (stop, iterations, _) = run.await.unwrap();
-    assert_eq!((stop, iterations), (LoopStop::ReportCutOff, 2));
+    for (turns, want) in [([&cut, &cut, &cut], 2), ([&cut, &failed, &cut], 3)] {
+        let h = Home::new();
+        serve_fleet(h.path(), REPORT);
+        let sock = h.path().join("cut.sock");
+        serve_turns(&sock, turns.map(|t| ("", "", t.clone())).into());
+        running_lock(h.path(), FLEET_ROUTER, &sock);
+        let limit = Some("30s".to_string());
+        let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
+        let (stop, iterations, _) = run.await.unwrap();
+        assert_eq!((stop, iterations), (LoopStop::ReportCutOff, want));
+    }
 }

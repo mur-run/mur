@@ -29,6 +29,7 @@ mod agent_muragent_install_roundtrip;
 mod agent_perm;
 mod agent_prompt;
 mod agent_rekey_cli;
+mod agent_rename;
 mod agent_send;
 mod agent_skill;
 mod agent_start_without_symlink;
