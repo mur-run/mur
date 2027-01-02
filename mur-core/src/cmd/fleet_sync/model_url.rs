@@ -36,6 +36,12 @@ pub(super) fn keep_local(pulled: Option<String>, local: Option<&str>) -> Option<
     }
 }
 
+/// Whether `new`, which replaces `own`, lacks a login or query of `own`. Those
+/// are never uploaded, so no other device has them.
+pub(super) fn loses_login(own: Option<&str>, new: Option<&str>) -> bool {
+    new != own && own.is_some_and(|url| shareable(url).as_deref() != Some(url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::*;

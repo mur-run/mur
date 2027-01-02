@@ -129,6 +129,10 @@ impl LlmClient for EndpointNamed {
         self.inner.output_ceiling()
     }
 
+    fn history_budget(&self) -> Option<u64> {
+        self.inner.history_budget()
+    }
+
     async fn generate(
         &self,
         req: crate::llm::LlmRequest,

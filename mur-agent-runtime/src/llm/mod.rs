@@ -673,6 +673,12 @@ pub trait LlmClient: Send + Sync {
         None
     }
 
+    /// The most stored history to send this model, in tokens. `None` when
+    /// nothing is known about it; the conversation store's budget then holds.
+    fn history_budget(&self) -> Option<u64> {
+        None
+    }
+
     /// Generate a reply, sending each chunk to `sink` as it arrives, and return
     /// the assembled response. The default implementation is non-streaming: it
     /// runs `generate` and emits the whole answer once, so providers without

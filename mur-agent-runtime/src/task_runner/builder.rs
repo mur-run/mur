@@ -387,18 +387,19 @@ impl TaskRunner {
     }
 
     /// Persist multi-turn memory under `dir` so conversations survive a restart
-    /// (issue #1199), and size stored history against `context_window` rather
-    /// than a turn count (issue #1200). `None` window keeps the default budget.
+    /// (issue #1199), and size stored history by `budget_tokens`
+    /// ([`history_budget`](super::history_budget)) rather than a turn count
+    /// (issue #1200). `None` keeps the default budget.
     pub fn with_conversation_memory(
         self,
         dir: std::path::PathBuf,
-        context_window: Option<u64>,
+        budget_tokens: Option<u64>,
     ) -> Self {
         {
             let mut store = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
             store.dir = Some(dir);
-            if let Some(w) = context_window.filter(|w| *w > 0) {
-                store.budget_tokens = (w / CONV_BUDGET_DIVISOR).max(1);
+            if let Some(b) = budget_tokens {
+                store.budget_tokens = b.max(1);
             }
             if let Some(c) = &self.channel_conversations {
                 c.store

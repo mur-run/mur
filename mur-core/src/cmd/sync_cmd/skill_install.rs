@@ -46,10 +46,15 @@ pub(super) fn dev_skill_shadowed_by_user(dir: &std::path::Path, name: &str) -> b
     }
 }
 
-/// Install/update the MUR skill for AI tools that support skills.
-/// Writes canonical copies to ~/.mur/skills/ and symlinks from tool dirs.
-/// Returns true if any skill was written.
-pub(crate) fn ensure_mur_skill(home: &std::path::Path, mur_root: &std::path::Path) -> Result<bool> {
+/// Whether the next `mur sync` replaces the skill `name` with the copy this
+/// build ships. The publisher does not tell: skills written here can name MUR.
+pub(crate) fn reinstalls_skill(mur_root: &std::path::Path, name: &str) -> bool {
+    shipped_skills().is_ok_and(|all| all.iter().any(|(shipped, _)| *shipped == name))
+        && !dev_skill_shadowed_by_user(&mur_root.join("skills").join(name), name)
+}
+
+/// Every skill this build installs, with its canonical YAML.
+fn shipped_skills() -> Result<Vec<(&'static str, String)>> {
     // `mur-browser/SKILL.md` (repo root, versioned like source — see
     // docs/superpowers/specs/2026-09-25-browser-skill-hub-design.md D1/D2) is
     // authored as markdown with Anthropic frontmatter, not canonical YAML like
@@ -261,7 +266,17 @@ pub(crate) fn ensure_mur_skill(home: &std::path::Path, mur_root: &std::path::Pat
             include_str!("../../skills/mur_skill_authoring.yaml"),
         ),
     ];
+    Ok(skills
+        .iter()
+        .map(|(n, yaml)| (*n, yaml.to_string()))
+        .collect())
+}
 
+/// Install/update the MUR skill for AI tools that support skills.
+/// Writes canonical copies to ~/.mur/skills/ and symlinks from tool dirs.
+/// Returns true if any skill was written.
+pub(crate) fn ensure_mur_skill(home: &std::path::Path, mur_root: &std::path::Path) -> Result<bool> {
+    let skills = &shipped_skills()?;
     let mur_skills_dir = mur_root.join("skills");
 
     // Clean up deprecated/renamed skills

@@ -255,10 +255,40 @@ pub fn cmd_rename(old: &str, new: &str) -> Result<()> {
     profile.name = new.to_string();
     profile.updated_at = chrono::Utc::now().to_rfc3339();
     let new_yaml = serde_yaml_ng::to_string(&profile).context("serialize profile.yaml")?;
-    write_atomic(&profile_path, new_yaml.as_bytes())?;
 
-    fs::rename(&old_home, &new_home)
-        .with_context(|| format!("rename {} -> {}", old_home.display(), new_home.display()))?;
+    // The signing key is outside the home and found by name. It goes first, so
+    // that a refusal leaves everything as it is.
+    let key_moved =
+        mur_common::identity::rename_private_key(&old_home, &new_home).with_context(|| {
+            format!("could not move the signing key of '{old}', so nothing was renamed")
+        })?;
+    let renamed = write_atomic(&profile_path, new_yaml.as_bytes()).and_then(|()| {
+        fs::rename(&old_home, &new_home)
+            .with_context(|| format!("rename {} -> {}", old_home.display(), new_home.display()))
+    });
+    if let Err(e) = renamed {
+        // Or it could not start: the profile names another agent, and has no key.
+        let mut failed = Vec::new();
+        if let Err(undo) = write_atomic(&profile_path, yaml.as_bytes()) {
+            failed.push(format!("{}: {undo:#}", profile_path.display()));
+        }
+        if key_moved {
+            // Not `rename_private_key`, which looks for the public key in `new_home`.
+            let [from, to] =
+                [&new_home, &old_home].map(|h| mur_common::identity::private_key_dir(h));
+            if let Err(undo) = fs::rename(&from, &to) {
+                failed.push(format!("{} -> {}: {undo}", from.display(), to.display()));
+            }
+        }
+        if failed.is_empty() {
+            return Err(e);
+        }
+        return Err(e.context(format!(
+            "'{old}' is only partly renamed, and undoing that failed too ({}). Run `mur agent \
+             rename {old} {new}` again to finish it",
+            failed.join("; ")
+        )));
+    }
     if let Err(e) = mur_common::entitlements_pin::rename_pin(&mur_home, old, new) {
         eprintln!(
             "warning: could not move entitlement pin ({e}); run `mur agent perm reseal {new}`"

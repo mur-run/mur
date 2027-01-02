@@ -65,6 +65,7 @@ pub(super) async fn finish_run(
     svc: &mur_channel::ChannelService,
     progress: &Mutex<RunProgress>,
     loop_beat: Option<Heartbeat>,
+    reentry: Option<super::resume::Reentry>,
     triage_enabled: bool,
     start: &clock::Stopwatch,
     stop: LoopStop,
@@ -72,6 +73,28 @@ pub(super) async fn finish_run(
     spent: f64,
     unsourced: &[u32],
 ) {
+    // A guard can end a committed resume before reentry.take(). Only then
+    // is the paused iteration still ours to close. A second pause keeps it.
+    if stop != LoopStop::Paused
+        && let Some(work) = reentry
+    {
+        let id = format!("{}-{iteration}", lock_progress(progress).run_id);
+        if let Some(mut job) = work.job {
+            job.status = JobStatus::Canceled;
+            job.finished_at = Some(chrono::Utc::now().to_rfc3339());
+            job.error = Some(format!("{} before resuming iteration", outcome_label(stop)));
+            super::cancel_recovery::save_outcome(mur_home, name, &job);
+        }
+        // Like end_paused_run, close the iteration even for a standing goal.
+        // Status and reconciliation look up the iteration's own channel events.
+        emit_stop_event(svc, mur_home, fleet, stop, iteration, spent, &id, unsourced);
+        if let Err(error) = crate::run_status::store::update_in_fleet(mur_home, name, &id, |r| {
+            r.state = loop_terminal_state(stop)
+        }) {
+            tracing::warn!(run_id = %id, %error, "fleet iteration: terminal state not recorded");
+        }
+    }
+
     // Stamp the terminal state onto the progress file — kept as the last-run
     // record (overwritten by the next run). Best-effort.
     let run_id = {

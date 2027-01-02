@@ -641,3 +641,47 @@ async fn a_prompt_step_passes_its_text_on_unescaped() {
         .unwrap();
     assert_eq!(out.output_text.as_deref(), Some(desc));
 }
+
+#[test]
+fn step_output_cannot_restyle_the_approval_prompt_after_it() {
+    let tmp = TempDir::new().unwrap();
+    let ask = PipelineExecutor::new(make_store(&tmp));
+
+    let shown = ask.shown_output("ok\u{1b}[8m\rgone\u{9b}2J\u{7}", true);
+    assert!(
+        !shown.chars().any(|c| c.is_control() && c != '\n'),
+        "{shown:?}"
+    );
+    assert!(shown.contains("\\u{1b}[8m"), "{shown}");
+    // The prompt starts on its own line, and nothing is printed for no output.
+    assert!(shown.ends_with('\n'));
+    assert_eq!(ask.shown_output("", true), "");
+    // Ordinary text is left as it is.
+    let plain = "a\tb\n部署 👨‍👩‍👧 é\n";
+    assert_eq!(ask.shown_output(plain, true), plain);
+    assert_eq!(ask.shown_output("a\r\nb\r\n", true), "a\nb\n");
+}
+
+#[test]
+fn step_output_is_exact_when_no_prompt_can_follow_it_there() {
+    let tmp = TempDir::new().unwrap();
+    let raw = "\u{1b}[31mred\u{1b}[0m\r";
+    let ask = PipelineExecutor::new(make_store(&tmp));
+    assert_eq!(ask.shown_output(raw, false), raw);
+    assert_eq!(ask.with_yes(true).shown_output(raw, true), raw);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_workflow_gets_step_output_unescaped() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp);
+    let step = shell_step(1, "Color", r"printf '\033[31mred'");
+    store.save(&make_workflow("color", vec![step])).unwrap();
+
+    let output = PipelineExecutor::new(store)
+        .execute(&PipelineExpr::Single("color".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(output.output_text.as_deref(), Some("\u{1b}[31mred"));
+}

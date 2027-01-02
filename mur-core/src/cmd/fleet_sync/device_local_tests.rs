@@ -110,6 +110,20 @@ fn new_agent_gets_its_own_key_and_no_foreign_paths() {
     assert!(read.unwrap().is_empty());
 }
 
+/// Others know the agent by that public key, so a sync must not replace it.
+#[test]
+fn a_pull_gives_no_new_key_to_an_agent_that_lost_its_private_one() {
+    let mur = tempdir().unwrap();
+    let path = seed(mur.path(), &profile("a", "zLocal", 1, "/x", "old"));
+    let public = path.with_file_name("identity.pub");
+    fs::write(&public, "zLocal").unwrap();
+
+    let report = pull(mur.path(), "a", profile("a", "", 0, "/x", "new"));
+
+    assert_eq!((report.written, report.keys_generated), (1, 0));
+    assert_eq!(fs::read_to_string(public).unwrap(), "zLocal");
+}
+
 #[test]
 fn absolute_paths_are_recognised_from_every_os() {
     for path in ["/Volumes/x", r"C:\Users\x", "d:/x", r"\\server\share"] {

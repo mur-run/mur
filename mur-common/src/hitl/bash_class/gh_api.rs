@@ -75,8 +75,9 @@ fn long_flag_reads<'a>(arg: &'a str, args: &mut impl Iterator<Item = &'a str>) -
         Some((name, value)) => (name, Some(value)),
         None => (arg, None),
     };
+    // `--paginate=false` too: no value of a switch changes what is sent.
     if SWITCHES.contains(&name) {
-        return attached.is_none();
+        return true;
     }
     VALUED.contains(&name)
         && attached

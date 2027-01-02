@@ -5,6 +5,8 @@
 //! Pipe passes output_text forward. Sequential gates on exit_code.
 //! Parallel spawns all branches concurrently via tokio::spawn.
 
+use std::borrow::Cow;
+use std::io::IsTerminal;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Instant;
@@ -49,6 +51,26 @@ fn indented(s: &str) -> String {
     escape(s).replace('\n', "\n    ")
 }
 
+/// What a step's output looks like on a terminal where an approval prompt may
+/// follow. Control characters are escaped, because one left raw (conceal, an
+/// unfinished OSC string, a scroll region) would still apply to that prompt.
+/// It ends its line, so the prompt starts on a line of its own.
+fn terminal_output(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let mut out = String::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 /// Executes pipeline expressions against the workflow store.
 #[derive(Clone)]
 pub struct PipelineExecutor {
@@ -75,6 +97,31 @@ impl PipelineExecutor {
     pub fn with_yes(mut self, yes: bool) -> Self {
         self.yes = yes;
         self
+    }
+
+    /// `text` as it is printed to a stream. Only a terminal that may still show
+    /// an approval prompt gets it escaped: a file or a pipe gets the exact
+    /// output, and `--yes` asks nothing.
+    fn shown_output<'a>(&self, text: &'a str, to_terminal: bool) -> Cow<'a, str> {
+        if to_terminal && !self.yes {
+            Cow::Owned(terminal_output(text))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
+    fn print_stdout(&self, text: &str) {
+        print!(
+            "{}",
+            self.shown_output(text, std::io::stdout().is_terminal())
+        );
+    }
+
+    fn print_stderr(&self, text: &str) {
+        eprint!(
+            "{}",
+            self.shown_output(text, std::io::stderr().is_terminal())
+        );
     }
 
     pub fn with_fail_fast(mut self, fail_fast: bool) -> Self {
@@ -175,7 +222,7 @@ impl PipelineExecutor {
         // If no steps, output the description (with {{input}} substituted)
         if workflow.steps.is_empty() {
             let desc = inject_input(&workflow.description, input_text);
-            println!("{}", desc);
+            self.print_stdout(&format!("{desc}\n"));
             let duration_ms = start.elapsed().as_millis() as u64;
             return Ok(PipelineOutput {
                 workflow_id: workflow.name.clone(),
@@ -259,12 +306,8 @@ impl PipelineExecutor {
                         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                         let stderr = String::from_utf8_lossy(&output.stderr);
 
-                        if !stdout.is_empty() {
-                            print!("{}", stdout);
-                        }
-                        if !stderr.is_empty() {
-                            eprint!("{}", stderr);
-                        }
+                        self.print_stdout(&stdout);
+                        self.print_stderr(&stderr);
 
                         last_exit_code = output.status.code().unwrap_or(1);
                         last_output = stdout;
@@ -300,9 +343,7 @@ impl PipelineExecutor {
                                         last_exit_code = retry.status.code().unwrap_or(1);
                                         last_output =
                                             String::from_utf8_lossy(&retry.stdout).to_string();
-                                        if !last_output.is_empty() {
-                                            print!("{}", last_output);
-                                        }
+                                        self.print_stdout(&last_output);
                                         if last_exit_code != 0 {
                                             eprintln!(
                                                 "  Step {} retry failed (exit {}), aborting",

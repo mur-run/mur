@@ -59,8 +59,8 @@ const WARNING_RATIO: f64 = 0.8;
 /// projection, the `/memories` usage meter, and runtime validation all count
 /// this string, so they cannot disagree.
 ///
-/// The format mirrors the production note builder in
-/// `mur-agent-runtime/src/skills/injector.rs` (`- {name}: {body}`, trimmed),
+/// The format mirrors the production note builder, `full_line` in
+/// `mur-agent-runtime/src/skills/injector/memory.rs` (`- {name}: {body}`, trimmed),
 /// so the tokens counted here are the tokens actually spent. Changing the
 /// injector's format without changing this function would reintroduce the
 /// class of bug where a memory is budgeted as one size and injected as

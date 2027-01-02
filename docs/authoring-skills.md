@@ -132,6 +132,11 @@ declare a `session_start` trigger, sorts them by trust and then by priority
 Because the abstract recurs on every turn, keep it to **1–3 sentences**. Skills
 that overflow the budget are silently dropped from the prompt.
 
+Priority does not protect a long abstract. `max_total_tokens` is counted in
+bytes of text, and a skill whose line does not fit in what is left is skipped
+while the shorter ones after it are still tried. A `critical` skill with a long
+abstract can therefore be dropped while a `low` one with a short abstract stays.
+
 **Layer 3 — the body.** `content.context` (or `procedure` / `command`) is the
 full body. It is injected **only when a trigger fires** for the current turn:
 

@@ -1,4 +1,4 @@
-//! What `mur sync --quiet` still says about workflows it did not upload.
+//! What `mur sync --quiet` still says about what it did not sync.
 //!
 //! Unix only: a sync also installs skills under the user's home, and Windows
 //! ignores the `HOME` override that keeps this off the real one.
@@ -181,4 +181,38 @@ async fn a_refused_upload_is_named_and_leaves_the_file_alone() {
         std::fs::read_to_string(d.file("edited.yaml")).unwrap(),
         mine
     );
+}
+
+/// Nothing syncs until the user acts on it, so this is said even when quiet.
+#[test]
+fn a_git_sync_that_stopped_says_why() {
+    let home = tempfile::tempdir().unwrap();
+    let mur = home.path().join(".mur");
+    std::fs::create_dir(&mur).unwrap();
+    let mut config = mur_common::config::Config::default();
+    config.sync.method = "git".into();
+    config.sync.git_remote = Some(home.path().join("r.git").to_string_lossy().into());
+    // Nothing listens there, which keeps the reindex off a running Ollama.
+    config.embedding.ollama_endpoint = Some("http://127.0.0.1:9".into());
+    std::fs::write(
+        mur.join("config.yaml"),
+        serde_yaml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&mur)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    std::fs::write(mur.join(".git/MERGE_HEAD"), "").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mur"))
+        .args(["sync", "--quiet"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("MUR_HOME", &mur)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("is not finished"), "{said}");
 }

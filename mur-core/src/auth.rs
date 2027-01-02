@@ -365,6 +365,7 @@ pub async fn fetch_effective_plan(base: &str, token: &str) -> anyhow::Result<Str
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}/api/v1/core/auth/me", base))
+        .timeout(std::time::Duration::from_secs(10))
         .bearer_auth(token)
         .send()
         .await?

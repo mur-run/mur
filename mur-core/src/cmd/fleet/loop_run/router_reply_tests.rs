@@ -217,7 +217,7 @@ fn the_log_of_a_done_not_taken_masks_secrets() {
 #[test]
 fn asking_the_router_logs_a_done_that_is_not_taken() {
     use super::synth::ask_router_done;
-    use super::synth_head_tests::{running_lock, serve_turns};
+    use super::synth_head_tests::{router_turns::serve_turns, running_lock};
     if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
         eprintln!("skipping asking_the_router_logs_a_done: set MUR_TEST_SOCKETS=1");
         return;
