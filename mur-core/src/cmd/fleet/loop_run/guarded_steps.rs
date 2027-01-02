@@ -301,7 +301,7 @@ pub(super) fn synthesis_turn(
             // No reply came back, so there is no usage to bill.
             tracing::warn!(fleet = %name, %error, "fleet loop: the synthesis turn failed");
             Synthesis {
-                failed: true,
+                unjudged: true,
                 ..Default::default()
             }
         }),
@@ -348,8 +348,8 @@ pub(super) struct RejectedReports {
     unsourced: u32,
     /// The citations the last of them gives no source for.
     pub(super) missing: Vec<u32>,
-    /// Those cut short since the last one that was not. A turn that failed
-    /// wrote no report, so it neither adds to this nor clears it.
+    /// Those cut short since the last one that was not. One that cannot
+    /// be judged neither adds to this nor clears it.
     cut_in_a_row: u32,
 }
 
@@ -362,7 +362,7 @@ pub(super) fn gives_up_on_report(
     if gives_up_on_sources(fleet, &synthesis.missing, reports) {
         return Some(LoopStop::Unsourced);
     }
-    if synthesis.failed {
+    if synthesis.unjudged {
         return None;
     }
     if !synthesis.cut {
@@ -374,17 +374,18 @@ pub(super) fn gives_up_on_report(
         return None;
     }
     println!(
-        "fleet '{}': {} reports in a row were cut off; keeping the last one",
+        "fleet '{}': {} reports in a row were cut off; stopping",
         fleet.name, reports.cut_in_a_row
     );
     Some(LoopStop::ReportCutOff)
 }
 
-/// What to do about a run that ended `report-cut-off`. The reply on the
-/// channel ends with the runtime's own reason for the cut.
+/// What to do about a run that ended `report-cut-off`. A cut-off reply may be
+/// empty or fail to be recorded, and not every one ends with the reason, so
+/// this promises none of that.
 pub(super) fn cut_off_remedy(fleet: &str) -> String {
     format!(
-        "the router's report was cut off {MAX_CUT_REPORTS} times in a row — the end of the last one on {fleet}'s channel says why; if it was the model's output limit, ask for a shorter report or raise max_tokens on the router's model in models.yaml"
+        "the router's report was cut off {MAX_CUT_REPORTS} times in a row — check {fleet}'s channel for a partial report, which may end with the reason; if it was the model's output limit, ask for a shorter report or raise max_tokens on the router's model in models.yaml"
     )
 }
 

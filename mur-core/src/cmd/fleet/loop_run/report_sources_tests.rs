@@ -114,7 +114,8 @@ fn a_failed_or_empty_repair_keeps_the_first_report_and_its_bill() {
 /// A turn that failed or was cancelled left no report and one that was cut
 /// short left part of one, so neither may carry the marker, however low the
 /// fleet sets the length it asks for and even if the model wrote it. As a
-/// repair, both keep the first report. Every turn is billed.
+/// repair, both keep the first report. Nor may one that stopped for an unknown
+/// reason, which is not counted as cut off either. Every turn is billed.
 #[test]
 fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
     let usage = || TokenUsage {
@@ -125,12 +126,15 @@ fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
     let whole = |text: &str| Reply::Whole(text.to_string());
     let cut = |text: &str| Reply::Cut(text.to_string());
     let signed = format!("{SOURCED}\n{MARKER}");
+    let unclear = || Reply::Unclear(signed.clone());
     // (the turns' replies, the recorded text, its missing sources, the bill)
     let cases = [
         (vec![Reply::Failed], "", vec![], 11),
         (vec![cut("")], "", vec![], 11),
         (vec![cut(SOURCED)], SOURCED, vec![], 11),
         (vec![cut(&signed)], SOURCED, vec![], 11),
+        (vec![unclear()], SOURCED, vec![], 11),
+        (vec![whole(UNSOURCED), unclear()], UNSOURCED, vec![1, 2], 22),
         // Not worth a second turn: the whole report has to be written again.
         (vec![cut(UNSOURCED)], UNSOURCED, vec![], 11),
         (
@@ -148,8 +152,11 @@ fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
     ];
     for (turns, report, missing, tokens) in cases {
         let what = format!("{turns:?}");
-        // A failed repair still leaves the first report to judge.
-        let failed = matches!(turns[0], Reply::Failed);
+        let judged = match &turns[0] {
+            Reply::Cut(_) => (true, false),
+            Reply::Unclear(_) | Reply::Failed => (false, true),
+            Reply::Whole(_) => (false, false),
+        };
         let billed = std::cell::Cell::new(0);
         let mut turns = turns.into_iter();
         let (text, synthesis) = compose_report(
@@ -163,7 +170,7 @@ fn a_failed_or_cut_off_turn_does_not_converge_and_is_still_billed() {
         )
         .unwrap();
         assert!(!converges(&text), "{what}");
-        assert_eq!(synthesis.failed, failed, "{what}");
+        assert_eq!((synthesis.cut, synthesis.unjudged), judged, "{what}");
         assert_eq!(
             (text.as_str(), synthesis.missing),
             (report, missing),
@@ -187,13 +194,17 @@ fn a_router_that_cannot_be_reached_is_a_failed_synthesis() {
         Default::default(),
         Default::default(),
     );
-    for (done_when, failed) in [(format!("marker:{MARKER}"), true), (String::new(), false)] {
+    for (done_when, unjudged) in [(format!("marker:{MARKER}"), true), (String::new(), false)] {
         let fleet: mur_common::fleet::Fleet = serde_yaml_ng::from_str(&format!(
             "name: dr\ngoal: g\nrouter: r\nmembers: [w]\nchannel_id: fleet-dr\nloop:\n  done_when: '{done_when}'\n"
         ))
         .unwrap();
         let turn = super::guarded_steps::synthesis_turn(home.path(), "dr", &fleet, "g", "", &meter);
-        assert_eq!((turn.failed, turn.cut), (failed, false), "{done_when:?}");
+        assert_eq!(
+            (turn.unjudged, turn.cut),
+            (unjudged, false),
+            "{done_when:?}"
+        );
         assert_eq!(turn.usage.total(), 0);
     }
 }
