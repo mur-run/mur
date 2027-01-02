@@ -206,7 +206,8 @@ fn only_a_whole_reply_is_the_routers_verdict() {
     let turns = cases.iter().cloned();
     serve_turns(&sock, turns.map(|(a, b, task, _)| (a, b, task)).collect());
     for case in cases {
-        let done = synth::ask_router_done(h.path(), &fleet(Some(FLEET_ROUTER)), &[]).unwrap();
+        let done =
+            synth::ask_router_done(h.path(), &fleet(Some(FLEET_ROUTER)), &[], &|_| {}).unwrap();
         assert_eq!(done, case.3, "{case:?}");
     }
 }
@@ -234,5 +235,54 @@ async fn a_run_whose_report_is_always_cut_off_stops_early() {
         let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
         let (stop, iterations, _) = run.await.unwrap();
         assert_eq!((stop, iterations), (LoopStop::ReportCutOff, want));
+    }
+}
+
+/// Asking the router whether the goal is met is a paid turn, whatever it
+/// answers. It counts toward the run's spend and toward its cap.
+#[tokio::test]
+async fn the_done_check_is_billed_and_held_to_the_cap() {
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping the_done_check_is_billed: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let turn = |state: &str, text: &str| {
+        let task = serde_json::json!({
+            "state": state,
+            "usage": { "input_tokens": TURN_TOKENS, "output_tokens": TURN_TOKENS },
+            "messages": [{ "role": "agent", "parts": [{ "kind": "text", "text": text }] }],
+        });
+        ("", "", task)
+    };
+    // (the turns the cap pays for, how the run ends, its iterations). Every
+    // iteration is one member turn and one check.
+    for (cap, stop, iterations) in [
+        (None, LoopStop::Converged, 3),
+        (Some(3), LoopStop::Budget, 1),
+    ] {
+        let h = Home::new();
+        let mut judged = fleet(Some(FLEET_ROUTER));
+        judged.loop_cfg.as_mut().unwrap().done_when = String::new();
+        crate::cmd::fleet::store::save_fleet(h.path(), &judged).unwrap();
+        serve_fleet(h.path(), REPORT);
+        let sock = h.path().join("check.sock");
+        let turns = [
+            turn("completed", "CONTINUE"),
+            turn("failed", ""),
+            turn("completed", "DONE"),
+        ];
+        serve_turns(&sock, turns.into());
+        running_lock(h.path(), FLEET_ROUTER, &sock);
+        let (price_per_1k, _) = fleet_price_per_1k(h.path());
+        let one_turn = iteration_cost_usd(2 * TURN_TOKENS, price_per_1k);
+        let limit = Some("30s".to_string());
+        let cap = cap.map(|turns: u32| f64::from(turns) * one_turn);
+        let run = run_guarded(h.path(), "dev", None, limit, cap, None, None, None);
+        let (ended, ran, spent) = run.await.unwrap();
+        assert_eq!((ended, ran), (stop, iterations), "cap {cap:?}");
+        let want = f64::from(2 * iterations) * one_turn;
+        assert!((spent - want).abs() < 1e-9, "spent {spent}, want {want}");
+        let (progress, _) = crate::cmd::fleet::progress::load(h.path(), "dev").unwrap();
+        assert!((progress.spend_usd - want).abs() < 1e-9, "{progress:?}");
     }
 }

@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use super::guarded_steps::{
     JobExit, RejectedReports, commander_gate, finish_run, gives_up_on_report, goal_reached,
-    settle_iteration_exit, synthesis_turn,
+    save_spend, settle_iteration_exit, synthesis_turn,
 };
 use super::meter::{iteration_cost, settle_iteration};
 use super::pause::refuse_pause;
@@ -702,7 +702,10 @@ async fn run_guarded_inner(
             &mut last_progress,
         )?;
 
-        let converged = goal_reached(mur_home, &fleet, &events, start_seq, own_goal);
+        let converged = goal_reached(mur_home, &fleet, &events, start_seq, own_goal, &meter);
+        // The router ask is a paid turn of this iteration, settled above.
+        spent += iteration_cost(&meter, &mut metered);
+        save_spend(mur_home, name, &progress, spent);
         // #2036: a stop requested while this iteration ran wins over
         // convergence — otherwise a stop during the final iteration is lost
         // and the run is recorded `done`. Checked after the router ask too,

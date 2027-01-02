@@ -173,7 +173,8 @@ fn asking_the_router_logs_a_done_that_is_not_taken() {
     let turns = ["DONE: all passed.", "CONTINUE", "DONE"].map(turn);
     serve_turns(&sock, turns.into());
     for (done, logs) in [(false, true), (false, false), (true, false)] {
-        let (got, log) = capture_warnings(|| ask_router_done(home.path(), &fleet, &[]).unwrap());
+        let (got, log) =
+            capture_warnings(|| ask_router_done(home.path(), &fleet, &[], &|_| {}).unwrap());
         assert_eq!(
             (got, log.contains("DONE: all passed.")),
             (done, logs),
