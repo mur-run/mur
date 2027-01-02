@@ -36,10 +36,16 @@ async fn off_the_runtime(question: impl FnOnce() -> bool + Send + 'static) -> bo
     let (answer, answered) = tokio::sync::oneshot::channel();
     let asking = std::thread::Builder::new()
         .name("approval".into())
-        .spawn(move || {
-            let _ = answer.send(question());
-        });
+        .spawn(move || answer_if_wanted(answer, question));
     asking.is_ok() && answered.await.unwrap_or(false)
+}
+
+/// The step may be cancelled before its question thread gets to run. Then
+/// there is nothing left to ask.
+fn answer_if_wanted(answer: tokio::sync::oneshot::Sender<bool>, question: impl FnOnce() -> bool) {
+    if !answer.is_closed() {
+        let _ = answer.send(question());
+    }
 }
 
 /// Terminal input from now on. Drops what the terminal holds but nobody has
@@ -86,7 +92,11 @@ fn ask<R: BufRead>(
     }
     let mut line = String::new();
     match input().and_then(|mut input| input.read_line(&mut line)) {
-        Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        // Without its newline the line is not finished: end of input, or a
+        // terminal whose reads time out.
+        Ok(_) => {
+            line.ends_with('\n') && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        }
         Err(e) => {
             eprintln!("  Cannot read an answer from the terminal: {e}");
             false
@@ -105,7 +115,7 @@ mod tests {
         for yes in ["y\n", "Y\n", " yes \n"] {
             assert!(answer(yes.as_bytes()), "{yes:?}");
         }
-        for no in ["\n", "", "n\n", "sure\n"] {
+        for no in ["\n", "", "n\n", "sure\n", "y", "yes"] {
             assert!(!answer(no.as_bytes()), "{no:?}");
         }
         // Input that cannot be read as text is not a yes either.
@@ -140,6 +150,13 @@ mod tests {
         let start = Instant::now();
         drop(runtime);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn approval_cancelled_before_it_shows_is_not_asked() {
+        let (answer, step) = tokio::sync::oneshot::channel();
+        drop(step);
+        answer_if_wanted(answer, || panic!("asked for a cancelled step"));
     }
 
     #[tokio::test]
