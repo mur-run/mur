@@ -191,6 +191,7 @@ impl TaskRunner {
                 intent,
                 task_id: Some(task_id.to_string()),
                 retrievable: self.turn_retrievable(task_id, &tool_defs),
+                conversation_id: Some(self.conversation_id(task_id)),
                 ..Default::default()
             };
             // Bounded retry for a transient empty-stream hiccup: an

@@ -202,6 +202,30 @@ async fn keyed_client_still_sends_bearer() {
     m.assert_async().await;
 }
 
+/// A conversation id is for the Codex route; a keyed provider never hears it.
+#[tokio::test]
+async fn keyed_client_never_sends_the_conversation() {
+    let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+    let server = httpmock::MockServer::start_async().await;
+    let m = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST).matches(|r| {
+                !r.headers.iter().flatten().any(|(k, v)| {
+                    k.eq_ignore_ascii_case(crate::llm::codex::SESSION_HEADER) || v == "conv-1"
+                })
+            });
+            then.status(200).json_body(ok_completion());
+        })
+        .await;
+    let client = OpenAiClient::new(server.base_url(), "test-key".into(), "gpt-test".into());
+    let req = LlmRequest {
+        conversation_id: Some("conv-1".into()),
+        ..hello()
+    };
+    client.generate(req).await.unwrap();
+    m.assert_async().await;
+}
+
 /// #1287: `OpenAiClient::new` is what `from_env` delegates to, and
 /// `mur agent companion preview` calls `from_env`
 /// (`mur-core/src/cmd/agent_companion/preview.rs`). The 60 s TOTAL timeout that

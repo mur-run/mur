@@ -28,6 +28,7 @@ pub use builder::DrainOutcome;
 mod background_spool;
 pub mod consult_scope;
 mod conversation;
+mod conversation_id;
 pub(crate) mod denial_ledger;
 pub(crate) mod deny_hint;
 mod helpers;
@@ -263,6 +264,7 @@ pub struct TaskRunner {
     /// Recent tasks' state, `contextId` and last-change time (bounded by
     /// `MAX_REGISTRY_ENTRIES`).
     registry: Arc<task_registry::TaskRegistry>,
+    conversation_roots: conversation_id::ConversationRoots,
     cancel_signals: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     telemetry: Option<mpsc::Sender<Event>>,
     /// Provider id stamped on `Event::LlmCall` (`gen_ai.provider.name`).

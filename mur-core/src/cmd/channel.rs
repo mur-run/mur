@@ -1,4 +1,4 @@
-//! `mur channel approve <channel_id> <hitl_id> [--deny] [--reason ...]` — append
+//! `mur channel approve <channel_id> <hitl_id> [--deny] [--reason ...] [--change]` — append
 //! a HitlResponse to a channel, releasing a gate that is waiting (v3c). This is
 //! the CLI/headless responder; Hub/iOS approval UIs are additive follow-ons.
 
@@ -9,6 +9,7 @@ use mur_channel::ChannelService;
 use mur_common::channel::{ChannelEvent, EventKind};
 use mur_common::hitl::{HitlRequest, HitlResponse, RiskTier};
 
+use crate::hitl::answer::{self, Answer, Recorded};
 use crate::hitl::authority::{AuthorityCtx, answerable_requests};
 
 /// One unresolved HITL gate, surfaced to a UI (Hub Home inbox, mobile, etc).
@@ -135,13 +136,23 @@ fn unresolved_gates_in(
         .collect()
 }
 
-pub fn approve(channel_id: &str, hitl_id: &str, deny: bool, reason: Option<String>) -> Result<()> {
-    approve_as(
-        mur_common::hitl::surface::CLI_SURFACE,
+pub fn approve(
+    channel_id: &str,
+    hitl_id: &str,
+    deny: bool,
+    reason: Option<String>,
+    change: bool,
+) -> Result<()> {
+    answer_in(
+        &crate::paths::mur_root(None),
         channel_id,
         hitl_id,
-        deny,
-        reason,
+        Answer {
+            surface: mur_common::hitl::surface::CLI_SURFACE,
+            allow: !deny,
+            reason: reason.unwrap_or_default(),
+            change,
+        },
     )
 }
 
@@ -166,7 +177,7 @@ pub fn approve_as(
     )
 }
 
-/// The body of `approve`, with `mur_home` passed in so a test can drive the
+/// The body of `approve_as`, with `mur_home` passed in so a test can drive the
 /// real command against a temp root instead of the user's own — the same
 /// seam `backfill_purpose` already uses.
 pub(crate) fn approve_in(
@@ -177,57 +188,45 @@ pub(crate) fn approve_in(
     deny: bool,
     reason: Option<String>,
 ) -> Result<()> {
+    answer_in(
+        home,
+        channel_id,
+        hitl_id,
+        Answer {
+            surface,
+            allow: !deny,
+            reason: reason.unwrap_or_default(),
+            change: false,
+        },
+    )
+}
+
+fn answer_in(home: &Path, channel_id: &str, hitl_id: &str, answer: Answer<'_>) -> Result<()> {
     anyhow::ensure!(
-        mur_common::hitl::surface::is_human_surface(surface),
-        "refusing to record a HITL answer under non-human surface {surface:?}"
+        mur_common::hitl::surface::is_human_surface(answer.surface),
+        "refusing to record a HITL answer under non-human surface {:?}",
+        answer.surface
     );
     let svc = ChannelService::open(home)?;
-
-    // Find the matching HitlRequest to echo its action_hash (so the gate's
-    // re-verify passes). Refuse if there is no such pending request.
-    //
-    // The id selects the request, never the other way round: this was
-    // `find_map(parse).filter(|r| r.hitl_id == hitl_id)`, where the `filter`
-    // is `Option::filter` and so ran on the ONE request `find_map` had
-    // already settled on — the newest parseable one. Naming any older
-    // pending request reported "no pending HitlRequest". One channel can
-    // carry several at once: the monitor drain walks a whole action list in
-    // a single pass and parks one request per gated verb on the derived
-    // `monitor-<id>` channel, and `mur monitor show` then prints an approve
-    // command for each. Predicate inside the iterator, so the search
-    // continues past a non-match.
-    let evs = svc.load_events(channel_id)?;
-    // Only a request MUR's router asked is answered: the response echoes its
-    // `action_hash`, so answering an agent-written one would approve whatever
-    // bytes that agent hashed behind a harmless-looking summary.
-    let request: HitlRequest =
-        crate::hitl::authority::request_to_answer(home, channel_id, &evs, hitl_id)?;
-
-    let resp = HitlResponse {
-        reviewer_verdict: None,
-        hitl_id: request.hitl_id,
-        action_hash: request.action_hash,
-        allow: !deny,
-        reason: reason.unwrap_or_default(),
-        surface: surface.into(),
-        issued_at: Some(chrono::Utc::now()),
-        label: None,
-    };
+    let word = if answer.allow { "approved" } else { "denied" };
     // C2: the human's own key signs the decision (router-sealed, enrolling
     // the owner on first write). `hitl::authority` accepts it only under the
     // human chain's head key on an owned channel, so no agent can forge it.
-    crate::human_writer::append_as_human(
-        &svc,
-        home,
-        channel_id,
-        EventKind::HitlResponse,
-        serde_json::to_value(&resp)?,
-        None,
-    )?;
-    println!(
-        "{} {hitl_id} on channel {channel_id}",
-        if deny { "denied" } else { "approved" }
-    );
+    let recorded = answer::record(&svc, home, channel_id, hitl_id, answer, |payload| {
+        crate::human_writer::append_as_human(
+            &svc,
+            home,
+            channel_id,
+            EventKind::HitlResponse,
+            payload,
+            None,
+        )
+    })?;
+    let already = match recorded {
+        Recorded::Written => "",
+        Recorded::AlreadyStood => "already ",
+    };
+    println!("{already}{word} {hitl_id} on channel {channel_id}");
     Ok(())
 }
 
