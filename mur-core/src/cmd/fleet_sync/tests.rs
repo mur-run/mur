@@ -118,31 +118,131 @@ fn build_fleet_skill_changes_skips_unchanged() {
     );
     let changes = build_fleet_skill_changes(dir.path(), &manifest).unwrap();
     assert!(changes.is_empty());
+
+    manifest.get_mut("my-skill").unwrap().held = true;
+    let offered = build_fleet_skill_changes(dir.path(), &manifest).unwrap();
+    assert_eq!(offered.len(), 1, "for --force-local, which settles it");
 }
 
-#[test]
-fn apply_fleet_skill_pull_writes_yaml_and_appends_events() {
-    use mur_common::sync_types::{FleetEntity, SkillFleetPayload};
-    let dir = tempdir().unwrap();
-    let payload = SkillFleetPayload {
+/// A skill `foo` with one event, as a pull returns it.
+fn pulled_skill() -> FleetEntity {
+    let payload = mur_common::sync_types::SkillFleetPayload {
         manifest_yaml: "name: foo\nversion: 1.0.0\n".into(),
         events_jsonl:
             "{\"kind\":\"retrieval\",\"ts\":\"2026-05-30T00:00:00Z\",\"device_id\":\"d\"}\n".into(),
         content_sha256: "abc".into(),
         stats_json: String::new(),
     };
-    let ent = FleetEntity {
+    FleetEntity {
         logical_id: "foo".into(),
         content_hash: "abc".into(),
         version: 1,
         deleted: false,
         payload: Some(serde_json::to_string(&payload).unwrap()),
-    };
-    let mut report = ApplyReport::default();
-    apply_fleet_skill_pull(dir.path(), &[ent], &mut report).unwrap();
+    }
+}
+
+#[test]
+fn apply_pull_writes_a_skill_and_appends_events() {
+    let dir = tempdir().unwrap();
+    let report = apply_fleet_pull(dir.path(), FleetEntityType::Skill, &[pulled_skill()]).unwrap();
     assert_eq!(report.written, 1);
     assert!(dir.path().join("skills/foo/skill.yaml").exists());
     assert!(dir.path().join("skills/foo/events.jsonl").exists());
+}
+
+#[test]
+fn a_skill_whose_events_cannot_be_merged_stays_as_it_is() {
+    let mur = tempdir().unwrap();
+    let dir = mur.path().join("skills/foo");
+    fs::create_dir_all(&dir).unwrap();
+    let files = [
+        ("skill.yaml", "name: foo\n"),
+        ("events.jsonl", "{ damaged\n"),
+    ];
+    for (file, text) in files {
+        fs::write(dir.join(file), text).unwrap();
+    }
+    let report = apply_fleet_pull(mur.path(), FleetEntityType::Skill, &[pulled_skill()]).unwrap();
+    assert_eq!((report.written, report.skipped.len()), (0, 1));
+    let reason = &report.skipped[0].reason;
+    assert!(reason.contains("events.jsonl"), "{reason}");
+    for (file, text) in files {
+        assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), text);
+    }
+}
+
+/// It takes the connection and says nothing. The sync holds a lock meanwhile.
+#[tokio::test]
+async fn a_server_that_never_answers_does_not_block_a_sync() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let mur = tempdir().unwrap();
+    let dir = mur.path().join("agents/x");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("profile.yaml"), "id: id-x\nname: x\n").unwrap();
+    let etype = FleetEntityType::AgentProfile;
+    let both = async {
+        let pull = fleet_pull(&url, "tok", mur.path(), etype, Prefer::Neither).await;
+        let push = fleet_push(&url, "tok", mur.path(), etype, false).await;
+        [pull.is_err(), push.is_err()]
+    };
+    let failed = tokio::time::timeout(REQUEST_TIMEOUT * 20, both).await;
+    assert_eq!(failed.expect("it still waits"), [true, true]);
+}
+
+/// One that lost a file must not look like one that never synced. Nor may it do so
+/// after a plain sync that fails, so nothing is written yet.
+#[test]
+fn a_device_that_lost_its_state_is_not_a_new_one() {
+    let etype = FleetEntityType::AgentProfile;
+    for (version, manifest, may_force) in [
+        (None, None, true),
+        (Some("0"), None, true),
+        (Some("3"), None, false),
+        (Some("?"), None, false),
+        (Some("3"), Some("{ damaged"), false),
+        (None, Some("{ damaged"), false),
+        (Some("?"), Some("{}"), true),
+        (Some("3"), Some("{}"), true),
+    ] {
+        let mur = tempdir().unwrap();
+        let paths = [
+            version_path(mur.path(), etype),
+            manifest_path(mur.path(), etype),
+        ];
+        for (path, text) in paths.iter().zip([version, manifest]) {
+            if let Some(text) = text {
+                fs::write(path, text).unwrap();
+            }
+        }
+        let case = format!("version {version:?}, manifest {manifest:?}");
+        let (_, from) = load_state(mur.path(), etype, false).unwrap();
+        assert_eq!(from == 3, version == Some("3") && may_force, "{case}");
+        assert_eq!(
+            load_state(mur.path(), etype, true).is_ok(),
+            may_force,
+            "{case}"
+        );
+        let left = paths.map(|path| fs::read_to_string(path).ok());
+        assert_eq!(
+            left.each_ref().map(Option::as_deref),
+            [version, manifest],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_name_is_read_as_yaml() {
+    for (line, name) in [
+        ("x", "x"),
+        ("'123'", "123"),
+        ("123", "123"),
+        ("x # mine", "x"),
+    ] {
+        assert_eq!(profile_slug(&format!("id: a\nname: {line}\n")), name);
+    }
 }
 
 #[test]

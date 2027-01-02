@@ -1,8 +1,9 @@
-//! The display-only step observer the fleet loop hands the DAG executor:
-//! it mutates the shared progress record and prints one log line per step
+//! The run's display-only progress record: how it starts, each iteration's
+//! planned steps, and the step observer the fleet loop hands the DAG executor.
+//! The observer mutates the shared record and prints one log line per step
 //! event. Best-effort throughout: the closure never panics (poison-safe lock)
-//! and never affects execution. Moved out of `guarded.rs` unchanged to keep
-//! that file under the 800-line limit.
+//! and never affects execution. Split out of `guarded.rs` to keep that file
+//! under the 800-line limit.
 
 use super::super::oneshot_budget::OneShotBudget;
 use super::*;
@@ -87,4 +88,68 @@ pub(super) fn step_observer(
         }
         g.save(&step_home, &step_fleet);
     })
+}
+
+/// The progress record a run starts with (deep-research UX): one best-effort
+/// JSON the run output + `mur deep-research` panel render from. Every write is
+/// best-effort — a failure must never fail, slow, or change the loop (see
+/// `RunProgress::save`).
+pub(super) fn run_progress(
+    mur_home: &Path,
+    fleet: &Fleet,
+    run_id: &str,
+    iteration: u32,
+    budget_usd: Option<f64>,
+    spend_usd: f64,
+    billable: bool,
+) -> RunProgress {
+    RunProgress {
+        schema_version: 1,
+        run_id: run_id.to_string(),
+        question: fleet.goal.clone(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: None,
+        outcome: None,
+        iteration,
+        model: fleet
+            .members
+            .first()
+            .and_then(|m| mur_common::agent::AgentProfile::load(mur_home, m).ok())
+            .and_then(|p| p.model_ref),
+        budget_usd,
+        spend_usd,
+        billable: Some(billable),
+        steps: vec![],
+        artifact_path: None,
+        error: None,
+        paused_at: None,
+    }
+}
+
+/// Record an iteration's planned steps as Pending (makes "N pending" real),
+/// replacing the prior iteration's so counts reflect the run now.
+pub(super) fn record_planned_steps(
+    progress: &Mutex<RunProgress>,
+    mur_home: &Path,
+    name: &str,
+    iteration: u32,
+    steps: &[mur_common::skill::manifest::ProcedureStep],
+) {
+    let mut g = lock_progress(progress);
+    g.iteration = iteration;
+    g.steps = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| StepProgress {
+            id: s.id.clone().unwrap_or_else(|| i.to_string()),
+            worker: s.delegate_to.clone(),
+            phase: classify_phase(&s.description),
+            desc: s.description.chars().take(120).collect(),
+            state: StepState::Pending,
+            cost_usd: None,
+            started_at: None,
+            ended_at: None,
+        })
+        .collect();
+    g.save(mur_home, name);
 }

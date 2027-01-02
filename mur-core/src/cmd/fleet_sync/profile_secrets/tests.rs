@@ -1,4 +1,5 @@
 use super::super::*;
+use super::profile_for_device;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
@@ -23,7 +24,7 @@ fn seed_scout(mur: &Path, body: &str) -> PathBuf {
 
 fn pulled_scout(body: String) -> FleetEntity {
     FleetEntity {
-        logical_id: "agent-scout".into(),
+        logical_id: profile_logical_id(&body).unwrap_or_default(),
         content_hash: "h".into(),
         version: 2,
         deleted: false,
@@ -273,7 +274,7 @@ fn profile_pull_it_cannot_apply_leaves_the_local_file_alone() {
 
         assert_eq!(&fs::read_to_string(path).unwrap(), local);
         assert_eq!((report.written, report.skipped.len()), (0, 1));
-        assert!(!report.skipped[0].1.contains("s3cret"));
+        assert!(!report.skipped[0].reason.contains("s3cret"));
     }
 }
 
@@ -361,7 +362,11 @@ fn a_skipped_profile_is_held_until_a_pull_applies_it() {
     let mut manifest = FleetManifest::new();
     assert_eq!(pull_since(&manifest, stored), stored);
 
-    let skipped = [("held".to_string(), "why".to_string())];
+    let skipped = [Skipped {
+        id: "held".into(),
+        hold: Hold::Failed,
+        reason: "why".into(),
+    }];
     update_held(&mut manifest, &all, &skipped);
     assert_eq!(pull_since(&manifest, stored), 0);
 
@@ -374,7 +379,12 @@ fn a_skipped_profile_is_held_until_a_pull_applies_it() {
     assert_eq!(offered.len(), 1);
 
     let mut changes = vec![change("held"), change("applied")];
-    drop_held(&mut changes, &manifest);
+    drop_held(
+        FleetEntityType::AgentProfile,
+        &mut changes,
+        &manifest,
+        false,
+    );
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].logical_id, "applied");
 

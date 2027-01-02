@@ -18,7 +18,7 @@ const MAX_SENT: usize = 8;
 /// Stands for the `.synced` hash of a workflow that was never synced.
 const NEVER_SYNCED: &str = "-";
 
-fn sent_path(workflows_dir: &Path, name: &str) -> PathBuf {
+pub(super) fn sent_path(workflows_dir: &Path, name: &str) -> PathBuf {
     workflows_dir.join(format!("{name}.synced-sent"))
 }
 

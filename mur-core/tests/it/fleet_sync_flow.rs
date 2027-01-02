@@ -1,10 +1,13 @@
 //! `mur sync fleet` against a server that answers like mur-server does.
 
+use mur_common::model::{ModelEntry, ModelRegistry};
 use mur_common::sync_types::{FleetEntity, FleetEntityType, FleetPushRequest, SkillFleetPayload};
-use mur_core::cmd::fleet_sync::{fleet_pull, fleet_push};
+use mur_core::cmd::fleet_sync::{Prefer, fleet_pull, fleet_push};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
+
+mod conflicts;
 
 /// The entities of one type. Mirrors `FleetService` and `FleetStore`: `version`
 /// is 0 on a conflict, `entities` is null when nothing is newer, and an empty
@@ -56,6 +59,9 @@ impl Respond for Store {
     }
 }
 
+/// Records what a device has synced of its agents.
+const MANIFEST: &str = ".fleet_manifest_agent_profile.json";
+
 struct Device(tempfile::TempDir, String, FleetEntityType);
 
 impl Device {
@@ -72,7 +78,10 @@ impl Device {
         self.try_push(false).await.unwrap()
     }
     async fn pull(&self) {
-        fleet_pull(&self.1, "tok", self.home(), self.2)
+        self.pull_with(Prefer::Neither).await;
+    }
+    async fn pull_with(&self, prefer: Prefer) {
+        fleet_pull(&self.1, "tok", self.home(), self.2, prefer)
             .await
             .unwrap();
     }
@@ -80,6 +89,12 @@ impl Device {
         let dir = self.home().join("agents").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("profile.yaml"), profile(name, text)).unwrap();
+    }
+    /// An agent `name` with this id. `edit` gives it one made of its name.
+    fn make(&self, name: &str, id: &str, note: &str) {
+        self.edit(name, "");
+        let path = self.home().join("agents").join(name).join("profile.yaml");
+        std::fs::write(path, format!("id: {id}\nname: {name}\nnote: {note}\n")).unwrap();
     }
     /// The settings devices share. A profile that a pull created also names a
     /// key, which must be the one of this device.
@@ -102,6 +117,91 @@ impl Device {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("skill.yaml"), yaml).unwrap();
         std::fs::write(dir.join("events.jsonl"), events).unwrap();
+    }
+    fn write_model(&self, base_url: &str) {
+        let entry = ModelEntry {
+            base_url: Some(base_url.into()),
+            ..Default::default()
+        };
+        let mut reg = ModelRegistry::default();
+        reg.models.insert("m".into(), entry);
+        reg.save_to(&self.home().join("models.yaml")).unwrap();
+    }
+    fn model_url(&self) -> Option<String> {
+        let reg = ModelRegistry::load_from(&self.home().join("models.yaml")).unwrap();
+        reg.models["m"].base_url.clone()
+    }
+    /// Set the address of a model or, on a device with agents, of an add-on.
+    fn set_address(&self, url: &str) {
+        match self.2 {
+            FleetEntityType::ModelBinding => self.write_model(url),
+            _ => self.edit("x", &format!("n\naddons: [{{id: t, fetch_ref: '{url}'}}]")),
+        }
+    }
+    /// The file that holds that address.
+    fn address_file(&self) -> String {
+        let file = match self.2 {
+            FleetEntityType::ModelBinding => "models.yaml",
+            _ => "agents/x/profile.yaml",
+        };
+        std::fs::read_to_string(self.home().join(file)).unwrap()
+    }
+    /// As `mur agent rename` does it: the id and the key stay.
+    fn rename(&self, from: &str, to: &str) {
+        let agents = self.home().join("agents");
+        mur_common::identity::rename_private_key(&agents.join(from), &agents.join(to)).unwrap();
+        let path = agents.join(from).join("profile.yaml");
+        let body = std::fs::read_to_string(&path).unwrap();
+        let body = body.replace(&format!("name: {from}\n"), &format!("name: {to}\n"));
+        std::fs::write(path, body).unwrap();
+        std::fs::rename(agents.join(from), agents.join(to)).unwrap();
+    }
+    /// Leave only `left` of what this device recorded, or not even the file.
+    fn lose_manifest(&self, left: Option<&str>) {
+        let path = self.home().join(MANIFEST);
+        match left {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+    /// The ids of the agents that are in conflict.
+    fn held(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.home().join(MANIFEST)).unwrap();
+        let manifest: mur_core::cmd::fleet_sync::FleetManifest =
+            serde_json::from_str(&text).unwrap();
+        let held = manifest.into_iter().filter(|(_, m)| m.held);
+        held.map(|(id, _)| id).collect()
+    }
+    /// What `--force-remote` saved.
+    fn copies(&self) -> Vec<String> {
+        let Ok(dir) = std::fs::read_dir(self.home().join("sync-conflicts")) else {
+            return Vec::new();
+        };
+        dir.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect()
+    }
+    /// `mur sync fleet <args>` as a signed-in user.
+    fn command(&self, args: &[&str]) -> tokio::process::Command {
+        let tokens = serde_json::json!({"access_token": "t", "refresh_token": "r",
+            "token_type": "Bearer", "expires_in": 3600, "user_id": "me"});
+        std::fs::write(self.home().join("auth.json"), tokens.to_string()).unwrap();
+        let mut mur = tokio::process::Command::new(env!("CARGO_BIN_EXE_mur"));
+        mur.args(["sync", "fleet"])
+            .args(args)
+            .current_dir(self.home())
+            .env("HOME", self.home())
+            .env("MUR_HOME", self.home())
+            .env("MUR_SERVER_URL", &self.1)
+            // A proxy must not come between `mur` and the mock server.
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        mur
+    }
+    /// Whether that succeeds, and what it says.
+    async fn run(&self, args: &[&str]) -> (bool, String) {
+        let out = self.command(args).output().await.unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said)
     }
 }
 
@@ -189,18 +289,18 @@ async fn a_push_never_overwrites_an_edit_made_on_both_devices() {
     assert_eq!(b.push().await, None);
 }
 
+/// It used to count as one without models, and the push as done.
 #[tokio::test]
-async fn a_pull_settles_a_held_edit_with_the_servers_version() {
-    let (_server, _store, a, b) = two_devices().await;
-    a.edit("x", "from a");
-    a.push().await;
-    b.edit("x", "from b");
-    assert_eq!(b.push().await, None);
-    assert_eq!(b.read("x"), profile("x", "from b"));
-
-    b.pull().await;
-    assert_eq!(b.read("x"), profile("x", "from a"));
-    assert_eq!(b.push().await, None);
+async fn an_unreadable_registry_is_an_error_for_a_push() {
+    let (server, _store) = serve().await;
+    let b = Device::new(&server, FleetEntityType::ModelBinding);
+    std::fs::write(
+        b.home().join("models.yaml"),
+        "models: [this is: not a map\n",
+    )
+    .unwrap();
+    let error = b.try_push(false).await.unwrap_err();
+    assert!(error.to_string().contains("models.yaml"), "{error}");
 }
 
 #[tokio::test]
@@ -246,7 +346,8 @@ async fn a_second_conflict_is_an_error_and_records_nothing() {
 
     assert!(b.try_push(false).await.is_err());
 
-    assert!(!b.home().join(".fleet_manifest_agent_profile.json").exists());
+    let recorded = std::fs::read_to_string(b.home().join(MANIFEST)).unwrap();
+    assert_eq!(recorded, "{}");
     assert_eq!(b.read("x"), profile("x", "from b"));
 }
 

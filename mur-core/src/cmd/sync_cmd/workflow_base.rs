@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Hex digits in a SHA-256. The server answers 400 to any other length.
 const SHA256_HEX_LEN: usize = 64;
 
-fn base_path(workflows_dir: &Path, name: &str) -> PathBuf {
+pub(super) fn base_path(workflows_dir: &Path, name: &str) -> PathBuf {
     workflows_dir.join(format!("{name}.synced-base"))
 }
 

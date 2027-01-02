@@ -1,5 +1,8 @@
 use crate::hitl::dest::classify_bash;
 
+/// These tests are about the read proof only. A command that is not proved a
+/// read gets its tier from the deny-lists, and that may be `Write`, which does
+/// not ask.
 fn reads(cmd: &str) -> bool {
     classify_bash(cmd).is_some()
 }
@@ -20,7 +23,7 @@ fn a_program_that_prints_is_a_read() {
 }
 
 #[test]
-fn a_program_that_runs_or_writes_asks() {
+fn a_program_that_runs_or_writes_is_not_a_read() {
     for c in [
         r#"awk 'BEGIN{print "id" | "sh"}'"#,
         r#"awk 'BEGIN{"id" | getline x; print x}'"#,
@@ -37,12 +40,12 @@ fn a_program_that_runs_or_writes_asks() {
         r#"gawk 'BEGIN{f="system"; @f("id")}'"#,
         r#"gawk 'BEGIN{s="/inet/tcp/0/h/80"; print s}'"#,
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(!reads(c), "not a read: {c}");
     }
 }
 
 #[test]
-fn a_program_nobody_showed_asks() {
+fn a_program_nobody_showed_is_not_a_read() {
     for c in [
         "awk -f prog.awk f",
         "gawk -i inplace '{print}' f",
@@ -53,6 +56,6 @@ fn a_program_nobody_showed_asks() {
         "awk \"/$P/\" f",
         r#"for p in 'x/{print | "sudo id"}/y'; do awk "/$p/" f; done"#,
     ] {
-        assert!(!reads(c), "must ask: {c}");
+        assert!(!reads(c), "not a read: {c}");
     }
 }

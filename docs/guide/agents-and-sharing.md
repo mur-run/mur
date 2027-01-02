@@ -72,6 +72,16 @@ cut is named rather than silently dropped.
   it is plain `ws://`, so use it on a network you trust, and through the relay it
   is TLS that ends at mur-server, which can read it. `mur agent devices` lists
   paired phones; `mur agent unpair` removes one and ends the session it has open.
+- **Two computers** — `mur sync fleet` (Pro) downloads and then uploads your
+  agents, models and skills. A download never replaces a change you have not
+  uploaded. If the server has a different version too, both stay where they are,
+  the command says so and fails, so a script notices. `mur sync fleet
+  --force-local` then keeps yours, and `mur sync fleet --force-remote` takes the
+  server's and saves a copy of yours in `~/.mur/sync-conflicts/`. Both apply to
+  every conflict at once. If you rename an agent on one computer, the other asks
+  you to rename it there too, and neither flag replaces it until then. The skills
+  MUR installs itself are the exception: a sync replaces them, so keep your own
+  changes in a skill with another name.
 - **Watch together** — agents open videos in VLC, explain the current scene,
   analyze whole videos with timestamps, and (opt-in) comment on scene changes —
   on a local model that accepts pictures. Choose it with

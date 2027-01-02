@@ -111,6 +111,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     SyncAction::Fleet {
                         direction,
                         force_local,
+                        force_remote,
                     } => {
                         let direction = direction.unwrap_or(crate::cli::FleetSyncDir::Both);
                         let device_sync_dir = match direction {
@@ -124,7 +125,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                                 cmd::sync_cmd::DeviceSyncDirection::Both
                             }
                         };
-                        cmd::fleet_sync::fleet_sync_cmd(device_sync_dir, force_local).await?
+                        cmd::fleet_sync::fleet_sync_cmd(device_sync_dir, force_local, force_remote)
+                            .await?
                     }
                 }
             } else {

@@ -611,7 +611,9 @@ pub async fn build_provider_runner(
             limits,
             profile.inner.effort,
             Some(agent_home.join("conversations")),
-            entry.context_window,
+            Some(crate::task_runner::history_budget::history_budget(
+                &entry, &mur_home,
+            )),
             profile.inner.name.clone(),
             Some(decision_store.clone()),
             Some(secrets.clone()),

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use mur_common::hitl::shown::inline;
 use mur_common::knowledge::KnowledgeBase;
 use mur_common::knowledge::*;
 use std::io::{self, Write};
@@ -17,6 +18,22 @@ pub(crate) use manage::*;
 pub(crate) use schedule::*;
 pub use suggest::*;
 
+/// What [`confirm_fuzzy_run`] shows: the match that was found, then the question.
+/// A workflow's name is text from its file, so it is escaped: it must not be able
+/// to hide itself, or to draw a different name over the one that would run.
+fn fuzzy_prompt(query: &str, resolved: &str, via: &str, score: Option<f32>) -> (String, String) {
+    let (query, resolved) = (inline(query), inline(resolved));
+    let score = score
+        .map(|s| format!(", {:.0}% similar", s * 100.0))
+        .unwrap_or_default();
+    (
+        format!(
+            "⚠ No workflow named \"{query}\". Closest match (via {via}{score}): \"{resolved}\"."
+        ),
+        format!("Run \"{resolved}\"? [y/N] "),
+    )
+}
+
 /// Confirm before executing a workflow resolved by fuzzy match (semantic / keyword
 /// / skill) rather than an exact name. Prevents a typo or near-miss query from
 /// silently launching the wrong — possibly destructive — workflow. Non-interactive
@@ -31,12 +48,8 @@ fn confirm_fuzzy_run(
     if yes {
         return true;
     }
-    let score_str = score
-        .map(|s| format!(", {:.0}% similar", s * 100.0))
-        .unwrap_or_default();
-    eprintln!(
-        "⚠ No workflow named \"{query}\". Closest match (via {via}{score_str}): \"{resolved}\"."
-    );
+    let (found, question) = fuzzy_prompt(query, resolved, via, score);
+    eprintln!("{found}");
     if !mur_common::presence::human_stdin() {
         eprintln!(
             "Refusing to auto-run a fuzzy-matched workflow non-interactively. \
@@ -44,7 +57,7 @@ fn confirm_fuzzy_run(
         );
         return false;
     }
-    eprint!("Run \"{resolved}\"? [y/N] ");
+    eprint!("{question}");
     let _ = io::stderr().flush();
     let mut line = String::new();
     let _ = io::stdin().read_line(&mut line);

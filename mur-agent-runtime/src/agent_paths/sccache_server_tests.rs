@@ -15,6 +15,10 @@ fn build_commands_want_the_server() {
         "RUSTC_WRAPPER= /usr/local/bin/cargo test",
         "(cargo clippy)|tail -2",
         "sccache --show-stats",
+        "bash -lc 'cargo build'",
+        "sh -c \"cargo test\"",
+        "v=`cargo --version`",
+        "\"$HOME/.cargo/bin/cargo\" build",
     ] {
         assert!(wants_server(c), "{c}");
     }
@@ -22,7 +26,14 @@ fn build_commands_want_the_server() {
 
 #[test]
 fn other_commands_do_not() {
-    for c in ["ls -la", "git log -1", "echo cargo-ish", "cat Cargo.toml"] {
+    for c in [
+        "ls -la",
+        "git log -1",
+        "echo cargo-ish",
+        "cat Cargo.toml",
+        "echo 'cargo-ish'",
+        "cat \"Cargo.toml\"",
+    ] {
         assert!(!wants_server(c), "{c}");
     }
 }
