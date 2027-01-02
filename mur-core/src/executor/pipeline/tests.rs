@@ -680,3 +680,25 @@ async fn the_next_workflow_gets_step_output_unescaped() {
         .unwrap();
     assert_eq!(output.output_text.as_deref(), Some("\u{1b}[31mred"));
 }
+
+/// Fail-fast must not wait for an answer to an approval question, and must not
+/// start a command once the run is cancelled.
+#[tokio::test]
+async fn fail_fast_ends_open_work_and_starts_no_more() {
+    let tmp = TempDir::new().unwrap();
+    let executor = PipelineExecutor::new(make_store(&tmp));
+    assert_eq!(executor.unless_cancelled(async { 1 }).await, Some(1));
+
+    let unanswered = executor.unless_cancelled(std::future::pending::<bool>());
+    let other_branch_fails = async { executor.cancel.cancel() };
+    let both = async { tokio::join!(unanswered, other_branch_fails) };
+    let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+        .await
+        .expect("still waiting for an answer");
+    assert_eq!(answer, None);
+
+    let mut started = false;
+    let late = executor.unless_cancelled(async { started = true }).await;
+    assert_eq!(late, None);
+    assert!(!started);
+}

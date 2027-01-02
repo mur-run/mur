@@ -143,7 +143,8 @@ unicode-width = "0.1"
 # Unix-only like the crate itself (it is an empty lib on Windows).
 [target.'cfg(unix)'.dependencies]
 # fd-relative, no-follow walks for setup writes under agent-writable dirs.
-rustix = { version = "1.1", features = ["fs"] }
+# `termios` drops typed-ahead input before an approval question.
+rustix = { version = "1.1", features = ["fs", "termios"] }
 mur-git-broker = { path = "../mur-git-broker" }
 # PTY broker client and in-process openpty for `mur pty`.
 mur-pty = { path = "../mur-pty" }
@@ -152,6 +153,14 @@ mur-pty = { path = "../mur-pty" }
 vt100 = "0.15"
 # The parser vt100 is built on; answers the queries vt100 0.15 drops.
 vte = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# Drops typed-ahead console input before an approval question.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Waits for input to reach a test terminal.
+rustix = { version = "1.1", features = ["event"] }
 
 [features]
 default = ["cli", "server", "sources"]

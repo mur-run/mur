@@ -7201,6 +7201,7 @@ dependencies = [
  "vt100",
  "vte",
  "walkdir",
+ "windows-sys 0.59.0",
  "wiremock",
  "zip",
 ]
