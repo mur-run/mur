@@ -10,6 +10,7 @@
 //! `Workflow` objects and `|`/`&&`/`,` pipeline composition — this module
 //! is for skill-based DAG workflows only.
 
+mod approval;
 mod delegate;
 mod dep_spill;
 mod graph;
@@ -21,6 +22,7 @@ mod step_inner;
 mod stop;
 
 use crate::channel_writer::CONTROL_PLANE_AGENT;
+use approval::*;
 use dep_spill::*;
 pub(crate) use graph::validate_steps;
 use graph::*;
