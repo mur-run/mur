@@ -189,11 +189,15 @@ pub(super) async fn execute_step(
         None
     });
     if let (Some(tier), Some(cid)) = (tier, opts.channel_id.as_deref()) {
-        let input = serde_json::json!({
-            "command": step.command,
-            "intent": step.intent,
-            "description": step.description,
-        });
+        // The command as it will run, not its template: the request is what a
+        // person reads, and its hash is what their answer releases.
+        let input = || {
+            serde_json::json!({
+                "command": resolved_command(step, opts),
+                "intent": step.intent,
+                "description": step.description,
+            })
+        };
         let req = crate::hitl::gate::ActionRequest {
             tier,
             tool_name: step
@@ -201,7 +205,7 @@ pub(super) async fn execute_step(
                 .clone()
                 .map(|_| "sh".into())
                 .unwrap_or_else(|| "intent".into()),
-            tool_input: input.clone(),
+            tool_input: input(),
             step_or_call_id: sid.clone(),
             // The gate is only reached on the LOCAL path — delegate steps return
             // above — so the asker is the router itself, not the step's agent.
@@ -270,7 +274,8 @@ pub(super) async fn execute_step(
             };
         }
         // Re-verify the pin at the execute boundary (fail-closed on drift).
-        let now_hash = crate::hitl::pin::action_hash("sh", &input, cid, &sid, "mur");
+        let now_hash =
+            crate::hitl::pin::action_hash(&req.tool_name, &input(), cid, &sid, &req.agent_id);
         if !decision.action_hash.is_empty() && now_hash != decision.action_hash {
             eprintln!("  Step {sid}: hitl_drift at execute boundary — refusing");
             emit(
