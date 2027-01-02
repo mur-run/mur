@@ -190,8 +190,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 hitl_id,
                 deny,
                 reason,
+                change,
             } => {
-                cmd::channel::approve(&channel_id, &hitl_id, deny, reason)?;
+                cmd::channel::approve(&channel_id, &hitl_id, deny, reason, change)?;
             }
             ChannelAction::Verify { channel_id } => {
                 let home = cmd::agent::resolve_mur_home()?;

@@ -34,7 +34,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::phone::{Session, read_call, reject};
+use crate::phone::{Session, hitl_reply, read_call, reject};
 
 // Ports, bind address, token paths, and the default agent live in
 // `mur_core::mobile` so the daemon and the `mur agent pair` CLI agree.
@@ -182,16 +182,9 @@ async fn handle_socket(mut socket: WebSocket, state: MobileState) {
                 // the gate-releasing write only fires for a frame we proved came
                 // from the paired device — never unsigned.
                 Ok(PhoneRequest::AnswerHitl(params)) => {
-                    if let Some((channel_id, hitl_id)) =
-                        mur_core::mobile::respond_hitl_from_params(home, &params)
-                    {
-                        let ack = ServerFrame::Event {
-                            name: "hitl.ack".to_string(),
-                            payload: json!({ "hitl_id": hitl_id, "channel_id": channel_id }),
-                        };
-                        if !deliver(&mut socket, home, &mut session, &ack).await {
-                            break;
-                        }
+                    let reply = hitl_reply(home, &params);
+                    if !deliver(&mut socket, home, &mut session, &reply).await {
+                        break;
                     }
                 }
                 Ok(PhoneRequest::Say { text, channel_id }) => {

@@ -196,6 +196,10 @@ pub enum ChannelAction {
         /// Optional reason recorded in the HitlResponse
         #[arg(long)]
         reason: Option<String>,
+        /// Replace an earlier answer that says the opposite. Does not undo an
+        /// action that already ran
+        #[arg(long)]
+        change: bool,
     },
     /// Check a channel's log against its signed head (read-only). Exits 0 when
     /// intact, 2 when damaged, 1 when the check could not run.
