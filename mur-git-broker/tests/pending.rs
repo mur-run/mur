@@ -301,13 +301,14 @@ fn deletes_touch_validated_rows_and_nothing_else() {
     s.discard_validated(&validated).unwrap();
     assert!(s.get(&validated).unwrap().is_none());
 
-    // recover: same boundary, and running it again changes nothing.
+    // recover: same boundary, and running it again changes nothing. The approved row is kept but
+    // ended: nothing resumes it.
     let validated2 = mk("v2", &[]);
     s.recover().unwrap();
     assert!(s.get(&validated2).unwrap().is_none());
     s.recover().unwrap();
     assert_eq!(s.get(&pending).unwrap().unwrap().state, PendingApproval);
-    assert_eq!(s.get(&approved).unwrap().unwrap().state, Approved);
+    assert_eq!(s.get(&approved).unwrap().unwrap().state, ApprovalExpired);
     assert_eq!(s.get(&denied).unwrap().unwrap().state, Denied);
 }
 

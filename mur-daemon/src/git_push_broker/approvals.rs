@@ -12,6 +12,11 @@
 //! Nothing here ages a row out. A request with no answer stays pending across passes, and a
 //! decision the broker cannot act on yet (unreadable enrollments) leaves the row pending and the
 //! approval unspent, so the next pass tries again.
+//!
+//! Each row is asked about and acted on by itself, so an error or a panic on one does not keep the
+//! others waiting. A row that panicked before its approval was accepted is still pending and is
+//! tried again. One that panicked later is ended when the broker reopens, and its status file with
+//! it: `approval_expired` if the push had not begun, `outcome_unknown` if it had.
 
 use std::path::Path;
 
@@ -26,10 +31,12 @@ use mur_common::hitl::{HitlRequest, RiskTier};
 use mur_core::channel_writer::{CONTROL_PLANE_AGENT, append_as_writer};
 use mur_core::hitl::authority::{AuthorityCtx, is_control_plane_signed};
 use mur_git_broker::action::ActionDocument;
+use mur_git_broker::broker::Broker;
+use mur_git_broker::error::BrokerError;
 use mur_git_broker::pending::{RequestKey, Row, State};
 
-use super::HumanApprovalVerifier;
-use super::intake::{BrokerSlot, PENDING_DB, publish};
+use super::intake::{BrokerSlot, PENDING_DB, contained, publish};
+use super::{Folded, HumanApprovalVerifier};
 
 /// The one channel the broker's approval requests live on. A fixed id, so the CLI, the Hub and the
 /// phone all find the same list, and a restart does not strand an open question.
@@ -39,8 +46,23 @@ const TOOL_NAME: &str = "git_push";
 const NO_TIMEOUT_MS: u64 = 0;
 const IDEMPOTENCY_PREFIX: &str = "git-push-request:";
 
+/// The two per-row steps of a pass; a parameter so tests can make either one panic.
+struct Steps {
+    question: fn(&Row) -> anyhow::Result<HitlRequest>,
+    act: fn(&Broker, &Folded, bool) -> Result<(), BrokerError>,
+}
+
+const STEPS: Steps = Steps {
+    question: request_for,
+    act,
+};
+
 /// One approval pass. A no-op while `git_push.enabled` is off or before any row was ever stored.
 pub fn approval_pass(mur_home: &Path, slot: &BrokerSlot) {
+    pass_steps(mur_home, slot, &STEPS);
+}
+
+fn pass_steps(mur_home: &Path, slot: &BrokerSlot, steps: &Steps) {
     if !Config::load_or_default(&mur_home.join("config.yaml"))
         .git_push
         .enabled
@@ -68,7 +90,7 @@ pub fn approval_pass(mur_home: &Path, slot: &BrokerSlot) {
     if rows.is_empty() {
         return;
     }
-    let events = match open_requests(mur_home, &rows) {
+    let events = match open_requests(mur_home, slot, &rows, steps) {
         Ok(ev) => ev,
         Err(e) => {
             tracing::warn!(error = %e, "git push approvals: channel unavailable");
@@ -81,45 +103,78 @@ pub fn approval_pass(mur_home: &Path, slot: &BrokerSlot) {
         .collect();
     let verifier = HumanApprovalVerifier::new(mur_home, BROKER_CHANNEL_ID);
     for (folded, allow) in verifier.decide(&events, &pending) {
+        if contained(slot, || settle(mur_home, slot, &folded, allow, steps)).is_some() {
+            continue;
+        }
         let key = &folded.key;
-        let outcome = if allow {
-            broker.on_approval(key, folded.proof.clone()).map(|_| ())
-        } else {
-            broker.on_denial(key)
-        };
-        let code = outcome.as_ref().err().map(|e| e.code());
-        match &outcome {
-            Ok(()) => {
-                tracing::info!(agent = %key.agent_id, request_id = %key.request_id, allow, "git push decision applied")
-            }
-            Err(e) => {
-                tracing::warn!(agent = %key.agent_id, request_id = %key.request_id, allow, code = e.code(), "git push decision not applied")
-            }
-        }
-        // The row is the truth about where the request ended up, whatever the call returned.
-        let Ok(Some(row)) = broker.store().get(key) else {
-            continue;
-        };
-        if row.state == State::PendingApproval {
-            // Not acted on yet (for example the records were unreadable); say nothing new.
-            continue;
-        }
-        if let Err(e) = publish(
-            mur_home,
-            &key.agent_id,
-            &key.request_id,
-            row.state.as_str(),
-            code,
-            Some(&row.action_hash),
-        ) {
-            tracing::warn!(agent = %key.agent_id, request_id = %key.request_id, error = %e, "git push status not written");
+        tracing::error!(agent = %key.agent_id, request_id = %key.request_id, allow, "applying a git push decision panicked");
+        // Reopen now: that ends a row whose approval was accepted and corrects its status file.
+        if let Err(e) = slot.get(mur_home) {
+            tracing::warn!(error = %e, "git push approvals: broker unavailable");
         }
     }
 }
 
-/// Make sure the channel exists and every row has its request on it. Returns the channel's events,
-/// including the requests just written.
-fn open_requests(mur_home: &Path, rows: &[Row]) -> anyhow::Result<Vec<ChannelEvent>> {
+fn act(broker: &Broker, folded: &Folded, allow: bool) -> Result<(), BrokerError> {
+    if allow {
+        broker
+            .on_approval(&folded.key, folded.proof.clone())
+            .map(|_| ())
+    } else {
+        broker.on_denial(&folded.key)
+    }
+}
+
+/// Apply one human decision and publish where the row ended up.
+fn settle(mur_home: &Path, slot: &BrokerSlot, folded: &Folded, allow: bool, steps: &Steps) {
+    let key = &folded.key;
+    // Taken per row: a panic on an earlier one replaced the broker.
+    let broker = match slot.get(mur_home) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "git push approvals: broker unavailable");
+            return;
+        }
+    };
+    let outcome = (steps.act)(&broker, folded, allow);
+    let code = outcome.as_ref().err().map(|e| e.code());
+    match &outcome {
+        Ok(()) => {
+            tracing::info!(agent = %key.agent_id, request_id = %key.request_id, allow, "git push decision applied")
+        }
+        Err(e) => {
+            tracing::warn!(agent = %key.agent_id, request_id = %key.request_id, allow, code = e.code(), "git push decision not applied")
+        }
+    }
+    // The row is the truth about where the request ended up, whatever the call returned.
+    let Ok(Some(row)) = broker.store().get(key) else {
+        return;
+    };
+    if row.state == State::PendingApproval {
+        // Not acted on yet (for example the records were unreadable); say nothing new.
+        return;
+    }
+    if let Err(e) = publish(
+        mur_home,
+        &key.agent_id,
+        &key.request_id,
+        row.state.as_str(),
+        code,
+        Some(&row.action_hash),
+    ) {
+        tracing::warn!(agent = %key.agent_id, request_id = %key.request_id, error = %e, "git push status not written");
+    }
+}
+
+/// Make sure the channel exists and ask about every row that has no request on it yet. Returns the
+/// channel's events, including the requests just written. A row that cannot be asked about is
+/// logged and tried again on the next pass.
+fn open_requests(
+    mur_home: &Path,
+    slot: &BrokerSlot,
+    rows: &[Row],
+    steps: &Steps,
+) -> anyhow::Result<Vec<ChannelEvent>> {
     let svc = ChannelService::open(mur_home)?;
     if !svc.exists(BROKER_CHANNEL_ID) {
         create_channel(&svc)?;
@@ -130,29 +185,41 @@ fn open_requests(mur_home: &Path, rows: &[Row]) -> anyhow::Result<Vec<ChannelEve
         if has_request(&events, id) {
             continue;
         }
-        let ev = append_as_writer(
-            &svc,
-            mur_home,
-            BROKER_CHANNEL_ID,
-            mur_core::channel_writer::Authorship::system(),
-            EventKind::HitlRequest,
-            serde_json::to_value(request_for(row)?)?,
-            Some(format!("{IDEMPOTENCY_PREFIX}{id}")),
-        )?;
-        if !AuthorityCtx::load(mur_home, BROKER_CHANNEL_ID)
-            .is_ok_and(|ctx| is_control_plane_signed(&ctx, &ev))
-        {
-            // Written, but no human answer can bind to it: the gate only counts router-signed
-            // requests. Say so now rather than leave a question nobody can settle.
-            tracing::warn!(
-                request_id = %id,
-                router = CONTROL_PLANE_AGENT,
-                "git push approval request is not router-signed; it cannot be approved until the router identity exists"
-            );
+        match contained(slot, || ask(mur_home, row, steps)) {
+            Some(Ok(ev)) => events.push(ev),
+            Some(Err(e)) => {
+                tracing::warn!(request_id = %id, error = %e, "git push approval not requested")
+            }
+            None => tracing::error!(request_id = %id, "requesting a git push approval panicked"),
         }
-        events.push(ev);
     }
     Ok(events)
+}
+
+/// Write one row's request. Opens the channel itself, so nothing outlives a panic in here.
+fn ask(mur_home: &Path, row: &Row, steps: &Steps) -> anyhow::Result<ChannelEvent> {
+    let id = &row.key.request_id;
+    let ev = append_as_writer(
+        &ChannelService::open(mur_home)?,
+        mur_home,
+        BROKER_CHANNEL_ID,
+        mur_core::channel_writer::Authorship::system(),
+        EventKind::HitlRequest,
+        serde_json::to_value((steps.question)(row)?)?,
+        Some(format!("{IDEMPOTENCY_PREFIX}{id}")),
+    )?;
+    if !AuthorityCtx::load(mur_home, BROKER_CHANNEL_ID)
+        .is_ok_and(|ctx| is_control_plane_signed(&ctx, &ev))
+    {
+        // Written, but no human answer can bind to it: the gate only counts router-signed
+        // requests. Say so now rather than leave a question nobody can settle.
+        tracing::warn!(
+            request_id = %id,
+            router = CONTROL_PLANE_AGENT,
+            "git push approval request is not router-signed; it cannot be approved until the router identity exists"
+        );
+    }
+    Ok(ev)
 }
 
 fn has_request(events: &[ChannelEvent], hitl_id: &str) -> bool {
@@ -210,3 +277,7 @@ fn create_channel(svc: &ChannelService) -> anyhow::Result<()> {
     svc.index().upsert(&ch)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "approvals_tests.rs"]
+mod tests;

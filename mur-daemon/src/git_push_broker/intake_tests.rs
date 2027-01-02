@@ -55,7 +55,7 @@ fn decide_panics_on_poison(
     agent: &str,
     req: &RequestFile,
     pack: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<Held, String> {
     assert!(req.request_id != POISON, "poison");
     decide(home, cfg, slot, agent, req, pack)
 }
@@ -131,7 +131,7 @@ fn decide_panics_holding_the_store(
     _: &str,
     _: &RequestFile,
     _: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<Held, String> {
     slot.get(home)
         .unwrap()
         .store()

@@ -737,6 +737,9 @@ whose (agent, repo, remote) is enrolled in `~/.mur/git-push/enrollments.yaml`
 goes to `Broker::submit_request`, stamped with the epoch and repo identity the
 *current* records carry (re-read per request, never cached). Anything else is
 refused with `agent_not_allowlisted | not_enrolled | enrollment_unavailable`.
+A retry (same task, id and content) of a request the broker already holds is answered
+first, with that row's current state: it starts nothing, and an ended id stays
+ended, so pushing again needs a new `request_id`.
 A request whose handling panics is removed, not retried, and the broker is
 reopened. If the panic came while deciding a verified request, the status is
 `internal_error`; a panic before that leaves no status. Removing the file and
@@ -745,7 +748,13 @@ could not be removed is served again on the next pass.
 The approval pass asks the router-signed `HitlRequest` once per row and folds
 the human's answer with `HumanApprovalVerifier`; the epoch is re-checked at
 execution, so an allow granted before a revoke or re-enroll ends
-`policy_changed` and pushes nothing. Status goes to
+`policy_changed` and pushes nothing. Each row is asked about and acted on by
+itself: one that panics before its approval is accepted stays pending and is tried again
+on the next pass, without holding up the others. Opening the broker, at start or
+after a panic, ends what was left half-done: a row whose push had begun becomes
+`outcome_unknown`, an accepted one whose push had not becomes `approval_expired`.
+It then corrects status files that still say `pending_approval` for an ended row
+and removes directories in `work/` that no live row uses. Status goes to
 `~/.mur/git-push/status/<agent>/`. Remotes are `file://` only until the
 credential adapter lands (#1831).
 

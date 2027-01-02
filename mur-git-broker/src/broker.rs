@@ -15,7 +15,7 @@ use crate::{
     credential_source::CredentialSource,
     error::BrokerError,
     import::{ParserSpawn, import_pack},
-    pending::{PendingStore, RequestKey, State, Submitted},
+    pending::{PendingStore, RequestKey, Row, State, Submitted},
     policy::BrokerLimits,
     prefetch::{PrefetchGate, RemoteReader, run_prefetch},
     push::{RemoteAuth, push},
@@ -40,6 +40,7 @@ pub fn audit_ended(state: State) -> String {
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -79,7 +80,22 @@ pub struct Broker {
     gate: PrefetchGate,
     notifications: Mutex<Vec<String>>,
     #[cfg(any(test, feature = "test-support"))]
-    push_observer: Option<PushObserver>,
+    push_observer: std::sync::OnceLock<PushObserver>,
+}
+
+/// Length of a work directory's name: a hex SHA-256 (see `Broker::dir_for`).
+const WORK_DIR_NAME_LEN: usize = 64;
+
+/// Removes a request's private repository if the work on it panics. An `Err` is cleaned up by the
+/// caller; the row is settled by `PendingStore::recover` when the broker is reopened.
+struct CleanupOnPanic<'a>(&'a Broker, &'a RequestKey);
+
+impl Drop for CleanupOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cleanup(self.1);
+        }
+    }
 }
 
 fn storage(e: impl std::fmt::Display) -> BrokerError {
@@ -88,26 +104,55 @@ fn storage(e: impl std::fmt::Display) -> BrokerError {
 
 impl Broker {
     /// Opens the store and settles whatever a previous process left half-done (see
-    /// `PendingStore::recover`).
+    /// `PendingStore::recover`), including repositories in `work_root` that no live row uses.
     pub fn new(cfg: BrokerConfig) -> Result<Broker, BrokerError> {
         fs::create_dir_all(&cfg.work_root).map_err(storage)?;
         let store = PendingStore::open(&cfg.store_path)?;
         store.recover()?;
         let gate = PrefetchGate::new(cfg.limits.max_concurrent_prefetch);
-        Ok(Broker {
+        let broker = Broker {
             cfg,
             store,
             gate,
             notifications: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-support"))]
-            push_observer: None,
-        })
+            push_observer: std::sync::OnceLock::new(),
+        };
+        // Best effort: a directory that cannot be swept must not keep the broker from opening.
+        let _ = broker.sweep_work_root();
+        Ok(broker)
     }
 
-    /// Test seam: observe the auth handed to the push after approval.
+    /// Remove every private repository that no live row refers to. Only directories named the way
+    /// `dir_for` names them are touched, and removal is best effort: one that stays is tried
+    /// again the next time the broker opens.
+    fn sweep_work_root(&self) -> Result<(), BrokerError> {
+        let live: HashSet<PathBuf> = self
+            .store
+            .list_live()?
+            .iter()
+            .map(|r| self.dir_for(&r.key))
+            .collect();
+        for entry in fs::read_dir(&self.cfg.work_root)
+            .map_err(storage)?
+            .flatten()
+        {
+            let name = entry.file_name();
+            let ours = name.to_str().is_some_and(|n| {
+                n.len() == WORK_DIR_NAME_LEN && n.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            let path = entry.path();
+            if ours && entry.file_type().is_ok_and(|t| t.is_dir()) && !live.contains(&path) {
+                self.remove_work_dir(&path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Test seam: observe the auth handed to the push after approval. Settable once per broker.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn observe_push_auth(&mut self, f: PushObserver) {
-        self.push_observer = Some(f);
+    pub fn observe_push_auth(&self, f: PushObserver) {
+        let _ = self.push_observer.set(f);
     }
 
     pub fn store(&self) -> &PendingStore {
@@ -131,11 +176,14 @@ impl Broker {
     }
 
     fn cleanup(&self, key: &RequestKey) {
-        let dir = self.dir_for(key);
-        if let Ok(repo) = PrivateRepo::open(&dir, &self.cfg.git_bin) {
+        self.remove_work_dir(&self.dir_for(key));
+    }
+
+    fn remove_work_dir(&self, dir: &Path) {
+        if let Ok(repo) = PrivateRepo::open(dir, &self.cfg.git_bin) {
             repo.destroy();
         }
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(dir);
     }
 }
 
@@ -161,6 +209,7 @@ impl Broker {
         if let Submitted::Existing(_) = self.store.submit(key, doc, &hash, now, &self.cfg.limits)? {
             return Ok(hash);
         }
+        let _on_panic = CleanupOnPanic(self, key);
         match self.prepare(key, doc, pack, &bound) {
             Ok(digest) => {
                 self.store.to_pending(key, &digest)?;
@@ -199,6 +248,27 @@ impl Broker {
             request_id: req.request_id.clone(),
         };
         self.submit_request(&key, &doc, pack)
+    }
+
+    /// The row an earlier submission of this same request left, whatever state it is in now.
+    /// Compared on what the agent asked for, not on the records, so a retry finds its row also
+    /// after a revoke or re-enroll. `None` if the id is new or was used for something else.
+    pub fn find_submitted(&self, req: &RequestFile) -> Result<Option<Row>, BrokerError> {
+        let key = RequestKey {
+            agent_id: req.agent.clone(),
+            task_id: req.task_id.clone(),
+            request_id: req.request_id.clone(),
+        };
+        let Some(row) = self.store.get(&key)? else {
+            return Ok(None);
+        };
+        let doc: ActionDocument = serde_json::from_str(&row.doc_json).map_err(storage)?;
+        let same = doc.repo_id == req.repo_id
+            && doc.remote_id == req.remote_id
+            && matches!(doc.updates.as_slice(), [u] if u.r#ref == req.r#ref
+                && u.old_sha == req.old_sha
+                && u.new_sha == req.new_sha);
+        Ok(same.then_some(row))
     }
 
     /// Everything that touches remote or agent bytes. Returns the frozen control digest.
@@ -361,7 +431,7 @@ impl Broker {
             None => &*self.cfg.auth,
         };
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(observe) = &self.push_observer {
+        if let Some(observe) = self.push_observer.get() {
             observe(auth);
         }
         push(
