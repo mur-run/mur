@@ -249,8 +249,14 @@ mod tests {
         // By `name:` only, a file that is called that does not count.
         assert!(store.named("foo")?.is_none());
         assert_eq!(store.named("bar")?.unwrap().0, "foo");
-        // A name no file can have is not found, rather than an error.
-        for odd in ["long ".repeat(200), "a\0b".into(), "one.yaml/x".into()] {
+        // A name no file can have is not found, rather than an error. Windows
+        // refuses a `?`, which a search query may well contain.
+        for odd in [
+            "long ".repeat(200),
+            "a\0b".into(),
+            "one.yaml/x".into(),
+            "why?".into(),
+        ] {
             assert!(store.resolve(&odd)?.is_none(), "{odd:?}");
         }
         // `one.yml` is not a second file: only `.yaml` is read.
