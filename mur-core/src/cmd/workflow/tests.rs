@@ -83,17 +83,29 @@ fn find_workflow_skill_matches_exact_runnable_only() {
     write_skill(home, "not-a-workflow", "context", true);
 
     // A runnable workflow skill resolves.
-    assert!(find_workflow_skill(home, "nightly-scan").is_some());
+    assert!(find_workflow_skill(home, "nightly-scan").unwrap().is_some());
     // category:Workflow without a procedure has nothing to execute.
-    assert!(find_workflow_skill(home, "no-procedure").is_none());
+    assert!(find_workflow_skill(home, "no-procedure").unwrap().is_none());
     // Other categories are not workflows.
-    assert!(find_workflow_skill(home, "not-a-workflow").is_none());
+    assert!(
+        find_workflow_skill(home, "not-a-workflow")
+            .unwrap()
+            .is_none()
+    );
     // Exact only — a schedule fires without a TTY, and a fuzzy match
     // would be refused at run time, making the schedule a silent no-op.
-    assert!(find_workflow_skill(home, "nightly").is_none());
-    assert!(find_workflow_skill(home, "nightly-scan-extra").is_none());
+    assert!(find_workflow_skill(home, "nightly").unwrap().is_none());
+    assert!(
+        find_workflow_skill(home, "nightly-scan-extra")
+            .unwrap()
+            .is_none()
+    );
     // Missing skills dir is not an error.
-    assert!(find_workflow_skill(tmp.path().join("nope").as_path(), "x").is_none());
+    assert!(
+        find_workflow_skill(tmp.path().join("nope").as_path(), "x")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -118,7 +130,13 @@ fn create_draft_workflow_persists_draft() {
 #[test]
 fn a_fuzzy_match_prompt_cannot_hide_the_workflow_name() {
     let name = "wipe\r\u{1b}[2K\u{1b}[8m\nRun \"tests\"? \u{202e}";
-    let (found, question) = fuzzy_prompt("test\u{1b}[8m", name, "semantic search", Some(0.71));
+    let (found, question) = fuzzy_prompt(
+        "test\u{1b}[8m",
+        name,
+        Some(name),
+        "semantic search",
+        Some(0.71),
+    );
     for text in [&found, &question] {
         assert!(!text.chars().any(char::is_control), "{text:?}");
         assert!(!text.contains('\u{202e}'), "{text:?}");
@@ -128,10 +146,41 @@ fn a_fuzzy_match_prompt_cannot_hide_the_workflow_name() {
 
 #[test]
 fn a_fuzzy_match_prompt_shows_an_ordinary_name_as_is() {
-    let (found, question) = fuzzy_prompt("部署", "部署 staging", "semantic search", Some(0.71));
+    let (found, question) = fuzzy_prompt(
+        "部署",
+        "部署 staging",
+        Some("部署 staging"),
+        "semantic search",
+        Some(0.71),
+    );
     assert_eq!(
         found,
         "⚠ No workflow named \"部署\". Closest match (via semantic search, 71% similar): \"部署 staging\"."
     );
     assert_eq!(question, "Run \"部署 staging\"? [y/N] ");
+}
+
+#[test]
+fn a_fuzzy_match_prompt_names_a_file_that_differs_from_the_name() {
+    // Two files can both say `name: deploy`, so the name alone is not enough.
+    let (found, question) = fuzzy_prompt("dep", "deploy", Some("foo\r"), "keyword match", None);
+    for text in [&found, &question] {
+        assert!(text.contains("\"deploy\" (foo"), "{text:?}");
+        assert!(!text.contains('\r'), "{text:?}");
+    }
+}
+
+#[test]
+fn a_skill_that_cannot_be_read_is_not_a_missing_skill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    write_skill(home, "nightly", "workflow", true);
+    write_skill(home, "broken", "workflow", true);
+    std::fs::write(home.join("skills/broken/skill.yaml"), "name: [").unwrap();
+
+    let err = format!("{:#}", find_workflow_skill(home, "broken").unwrap_err());
+    assert!(err.contains("skill.yaml"), "{err}");
+    // It does not stop the others.
+    assert!(find_workflow_skill(home, "nightly").unwrap().is_some());
+    assert!(find_workflow_skill(home, "absent").unwrap().is_none());
 }

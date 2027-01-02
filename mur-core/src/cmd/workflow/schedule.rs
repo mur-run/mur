@@ -117,7 +117,7 @@ pub(crate) fn cmd_schedule_set(name: &str, cron: &str) -> Result<()> {
     // exact-named workflow skills — so both are valid here.
     let store = WorkflowYamlStore::default_store()?;
     if store.get(name).is_err()
-        && find_workflow_skill(&crate::paths::mur_root(None), name).is_none()
+        && find_workflow_skill(&crate::paths::mur_root(None), name)?.is_none()
     {
         anyhow::bail!(
             "Workflow '{}' not found — no ~/.mur/workflows/{}.yaml, and no `category: Workflow` \

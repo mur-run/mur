@@ -133,7 +133,7 @@ impl PipelineExecutor {
     /// Run the workflow called exactly `id`. Nobody is asked here, so a name
     /// that is not found fails instead of running the closest match.
     async fn run_single(&self, id: &str, input: Option<PipelineOutput>) -> Result<PipelineOutput> {
-        if let Some(workflow) = self.store.resolve(id)? {
+        if let Some((_, workflow)) = self.store.resolve(id)? {
             return self.run_workflow(&workflow, input).await;
         }
         eprintln!("Pipeline: workflow not found: {}", inline(id));
