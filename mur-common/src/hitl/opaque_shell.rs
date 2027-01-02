@@ -18,6 +18,8 @@
 //! - A *literal* interpreter body (`python3 -c 'print(1)'`) and interpreter
 //!   heredocs are NOT matched: the #1832 history scan puts those at ~5% of all
 //!   Write calls, which would turn the default into a prompt storm.
+//!   That holds when the body starts another program too (#3398): the inner
+//!   command is rated by its words, see `tool_tier::inner_program_tests`.
 //! - Quote-aware. A shell word inside a quoted argument (`grep "| sh" f`,
 //!   `pgrep -f "bash -c $X"`) is data, not a command, and must not prompt.
 //!   Heredoc bodies are data too and are skipped.
