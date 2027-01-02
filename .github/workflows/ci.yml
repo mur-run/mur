@@ -350,6 +350,46 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
           MUR_TEST_SOCKETS: "1"
+      - name: Install pinned sccache (Unix)
+        # For the next step only, and after the workspace build: ggml's CMake
+        # uses any sccache it finds on PATH as its compiler launcher. So this
+        # does not write to GITHUB_PATH. Bump the version and both sha256s
+        # together; 0.18 is the first version without the make stall (#3353).
+        if: runner.os != 'Windows'
+        env:
+          SCCACHE_VERSION: "0.23.0"
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) t=x86_64-unknown-linux-musl
+                   sha=14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb ;;
+            macOS) t=aarch64-apple-darwin
+                   sha=7fb58b9f629842d2922912ba81ef27b06c41f32e2b5b44db389b4a98da55753b ;;
+          esac
+          tgz="$RUNNER_TEMP/sccache.tar.gz"
+          # Same retry flags as the ast-grep download (#2322).
+          curl -fsSL --connect-timeout 20 \
+            --retry 6 --retry-delay 10 --retry-max-time 300 \
+            --retry-all-errors --retry-connrefused \
+            -o "$tgz" \
+            "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/sccache-v$SCCACHE_VERSION-$t.tar.gz"
+          echo "$sha  $tgz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/sccache-bin"
+          tar -xzf "$tgz" -C "$RUNNER_TEMP/sccache-bin" --strip-components=1
+          "$RUNNER_TEMP/sccache-bin/sccache" --version
+      - name: sccache server tests against a real sccache (Unix)
+        # Without sccache these tests return early and pass, which is what they
+        # do in the workspace run above. MUR_TEST_REQUIRE_SCCACHE makes a
+        # missing one fail here. `--workspace` + filterset for the same
+        # feature-unification reason as the socket step.
+        if: runner.os != 'Windows'
+        run: >-
+          PATH="$RUNNER_TEMP/sccache-bin:$PATH"
+          cargo nextest run --workspace --locked --profile ci
+          -E 'package(mur-agent-runtime) & kind(lib) & test(/^agent_paths::sccache_server::/)'
+        env:
+          RUST_MIN_STACK: "16777216"
+          MUR_TEST_REQUIRE_SCCACHE: "1"
       - name: mur-core under MUR_CHANNEL_REQUIRE_SIG (Linux)
         # Production can set MUR_CHANNEL_REQUIRE_SIG, which refuses any channel
         # write without a readable writer key (#2143). The workspace run above
