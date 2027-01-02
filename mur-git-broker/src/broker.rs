@@ -15,7 +15,7 @@ use crate::{
     credential_source::CredentialSource,
     error::BrokerError,
     import::{ParserSpawn, import_pack},
-    pending::{PendingStore, RequestKey, State, Submitted},
+    pending::{PendingStore, RequestKey, Row, State, Submitted},
     policy::BrokerLimits,
     prefetch::{PrefetchGate, RemoteReader, run_prefetch},
     push::{RemoteAuth, push},
@@ -80,7 +80,7 @@ pub struct Broker {
     gate: PrefetchGate,
     notifications: Mutex<Vec<String>>,
     #[cfg(any(test, feature = "test-support"))]
-    push_observer: Option<PushObserver>,
+    push_observer: std::sync::OnceLock<PushObserver>,
 }
 
 /// Length of a work directory's name: a hex SHA-256 (see `Broker::dir_for`).
@@ -116,7 +116,7 @@ impl Broker {
             gate,
             notifications: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-support"))]
-            push_observer: None,
+            push_observer: std::sync::OnceLock::new(),
         };
         // Best effort: a directory that cannot be swept must not keep the broker from opening.
         let _ = broker.sweep_work_root();
@@ -149,10 +149,10 @@ impl Broker {
         Ok(())
     }
 
-    /// Test seam: observe the auth handed to the push after approval.
+    /// Test seam: observe the auth handed to the push after approval. Settable once per broker.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn observe_push_auth(&mut self, f: PushObserver) {
-        self.push_observer = Some(f);
+    pub fn observe_push_auth(&self, f: PushObserver) {
+        let _ = self.push_observer.set(f);
     }
 
     pub fn store(&self) -> &PendingStore {
@@ -248,6 +248,27 @@ impl Broker {
             request_id: req.request_id.clone(),
         };
         self.submit_request(&key, &doc, pack)
+    }
+
+    /// The row an earlier submission of this same request left, whatever state it is in now.
+    /// Compared on what the agent asked for, not on the records, so a retry finds its row also
+    /// after a revoke or re-enroll. `None` if the id is new or was used for something else.
+    pub fn find_submitted(&self, req: &RequestFile) -> Result<Option<Row>, BrokerError> {
+        let key = RequestKey {
+            agent_id: req.agent.clone(),
+            task_id: req.task_id.clone(),
+            request_id: req.request_id.clone(),
+        };
+        let Some(row) = self.store.get(&key)? else {
+            return Ok(None);
+        };
+        let doc: ActionDocument = serde_json::from_str(&row.doc_json).map_err(storage)?;
+        let same = doc.repo_id == req.repo_id
+            && doc.remote_id == req.remote_id
+            && matches!(doc.updates.as_slice(), [u] if u.r#ref == req.r#ref
+                && u.old_sha == req.old_sha
+                && u.new_sha == req.new_sha);
+        Ok(same.then_some(row))
     }
 
     /// Everything that touches remote or agent bytes. Returns the frozen control digest.
@@ -410,7 +431,7 @@ impl Broker {
             None => &*self.cfg.auth,
         };
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(observe) = &self.push_observer {
+        if let Some(observe) = self.push_observer.get() {
             observe(auth);
         }
         push(

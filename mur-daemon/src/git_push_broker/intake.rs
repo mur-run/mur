@@ -10,6 +10,9 @@
 //! the next request without a restart. Unreadable records refuse the request
 //! (`enrollment_unavailable`); they never read as "nothing enrolled" for work
 //! that is already pending.
+//!
+//! A retry of a request the broker already holds is answered with that row's state, before any
+//! of those checks: it starts nothing, and it must not hide how the request ended.
 
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,6 +29,7 @@ use mur_git_broker::broker::{Broker, BrokerConfig};
 use mur_git_broker::credential_source::FileCredentials;
 use mur_git_broker::error::BrokerError;
 use mur_git_broker::import::RlimitSpawn;
+use mur_git_broker::pending::State;
 use mur_git_broker::policy::BrokerLimits;
 use mur_git_broker::prefetch::GitFetchReader;
 use mur_git_broker::push::NoAuth;
@@ -45,7 +49,6 @@ const STATE_REJECTED: &str = "rejected";
 const STATUS_EXT: &str = "yaml";
 const TMP_EXT: &str = "tmp";
 const AGENTS_DIR: &str = "agents";
-const STATE_PENDING_APPROVAL: &str = "pending_approval";
 /// Broker-private state, under [`private_dir`].
 pub(super) const PENDING_DB: &str = "pending.sqlite";
 const WORK_DIR: &str = "work";
@@ -199,7 +202,13 @@ pub fn sweep_with(mur_home: &Path, slot: &BrokerSlot) {
 
 type Verify = fn(&Path, &str, &[u8; 32]) -> Result<RequestFile, RequestFileError>;
 type Decide =
-    fn(&Path, &Config, &BrokerSlot, &str, &RequestFile, Option<&Path>) -> Result<String, String>;
+    fn(&Path, &Config, &BrokerSlot, &str, &RequestFile, Option<&Path>) -> Result<Held, String>;
+
+/// A request the broker holds, and where it stands.
+struct Held {
+    state: State,
+    action_hash: String,
+}
 
 /// The two steps of serving a request; a parameter so tests can make either one panic.
 struct Steps {
@@ -288,16 +297,14 @@ fn intake_one(
     drop(consumed);
     let Some((result, req)) = outcome else { return };
     let published = match &result {
-        Ok(hash) => {
-            tracing::info!(agent, request_id = %req.request_id, "git push request pending approval");
-            publish(
-                mur_home,
-                agent,
-                &req.request_id,
-                STATE_PENDING_APPROVAL,
-                None,
-                Some(hash),
-            )
+        Ok(held) => {
+            let (id, state) = (&req.request_id, held.state.as_str());
+            tracing::info!(agent, request_id = %id, state, "git push request held");
+            // Already said, perhaps with a code only the one who ended the row knew: keep it.
+            if published_status(mur_home, agent, id).is_some_and(|p| p.says(held)) {
+                return;
+            }
+            publish(mur_home, agent, id, state, None, Some(&held.action_hash))
         }
         Err(code) => {
             tracing::info!(agent, request_id = %req.request_id, code, "git push request rejected");
@@ -316,7 +323,7 @@ fn intake_one(
     }
 }
 
-/// `Ok(action_hash)` once the broker holds the request pending; otherwise the code to publish.
+/// `Ok` once the broker holds the request, new or from before; otherwise the code to publish.
 fn decide(
     mur_home: &Path,
     cfg: &Config,
@@ -324,7 +331,20 @@ fn decide(
     agent: &str,
     req: &RequestFile,
     pack: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<Held, String> {
+    // No store means nothing was ever submitted, so there is no reason to open the broker.
+    if private_dir(mur_home).join(PENDING_DB).exists() {
+        let earlier = slot
+            .get(mur_home)
+            .and_then(|b| b.find_submitted(req))
+            .map_err(|e| e.code().to_string())?;
+        if let Some(row) = earlier {
+            return Ok(Held {
+                state: row.state,
+                action_hash: row.action_hash,
+            });
+        }
+    }
     if !cfg.git_push.agents.iter().any(|a| a == agent) {
         return Err(CODE_NOT_ALLOWLISTED.into());
     }
@@ -347,6 +367,10 @@ fn decide(
     let broker = slot.get(mur_home).map_err(|e| e.code().to_string())?;
     broker
         .submit_verified(req, pack)
+        .map(|action_hash| Held {
+            state: State::PendingApproval,
+            action_hash,
+        })
         .map_err(|e| e.code().to_string())
 }
 
@@ -354,6 +378,19 @@ fn decide(
 struct PublishedStatus {
     state: String,
     action_hash: Option<String>,
+}
+
+impl PublishedStatus {
+    /// The hash ties the file to one row: another task may have used the same request id.
+    fn says(&self, held: &Held) -> bool {
+        self.state == held.state.as_str() && self.action_hash.as_ref() == Some(&held.action_hash)
+    }
+}
+
+fn published_status(mur_home: &Path, agent: &str, request_id: &str) -> Option<PublishedStatus> {
+    let path = status_dir(mur_home, agent).join(format!("{request_id}.{STATUS_EXT}"));
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_yaml_ng::from_str(&text).ok()
 }
 
 /// Opening the broker can end a row that a panic or a kill left half-done, and only the row says
@@ -368,15 +405,11 @@ fn correct_stale_statuses(mur_home: &Path, broker: &Broker) {
     };
     for row in ended {
         let (agent, id) = (&row.key.agent_id, &row.key.request_id);
-        let path = status_dir(mur_home, agent).join(format!("{id}.{STATUS_EXT}"));
-        let published = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_yaml_ng::from_str::<PublishedStatus>(&s).ok());
-        // The hash ties the file to this row: another task may have used the same request id.
-        let stale = published.is_some_and(|p| {
-            p.state == STATE_PENDING_APPROVAL && p.action_hash.as_ref() == Some(&row.action_hash)
-        });
-        if !stale {
+        let pending = Held {
+            state: State::PendingApproval,
+            action_hash: row.action_hash.clone(),
+        };
+        if !published_status(mur_home, agent, id).is_some_and(|p| p.says(&pending)) {
             continue;
         }
         let state = row.state.as_str();

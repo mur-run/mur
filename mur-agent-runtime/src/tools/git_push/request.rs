@@ -263,7 +263,11 @@ impl ToolExecutor for GitPushRequestTool {
 never push yourself: this packs the commits from your repo, signs the request and queues it; a \
 human approves the exact (ref, old, new) before the broker pushes. Returns `pending` at once. \
 Mint `request_id` yourself before the first call and reuse it for every retry, status query and \
-cancel — same id with different content is refused as request_conflict."
+cancel — same id with different content is refused as request_conflict. Resend \
+only within the same turn; in a later turn use git_push_status instead, since a resend there counts \
+as a different request. Once the status shows the request ended (succeeded, denied, \
+approval_expired, outcome_unknown, …) that id is spent: to push again, mint a new one. After \
+outcome_unknown, check the remote ref first; the push may have landed."
                 .into(),
             input_schema: serde_json::json!({
                 "type": "object",

@@ -99,7 +99,7 @@ fn rig(read: bool) -> Rig {
     let opened: Arc<Mutex<Vec<String>>> = Arc::default();
     let logins: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let (remote, seen) = (e.remote.to_str().unwrap().to_string(), logins.clone());
-    let mut b = Broker::new(BrokerConfig {
+    let b = Broker::new(BrokerConfig {
         store_path: e.t.path().join("pending.sqlite"),
         work_root: e.t.path().join("work-root"),
         limits: BrokerLimits::default(),

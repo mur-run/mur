@@ -620,3 +620,98 @@ fn an_unusable_credential_file_keeps_the_row_pending_and_the_approval_unspent() 
 fn state_of_row(broker: &mur_git_broker::broker::Broker) -> State {
     broker.store().get(&key("r1")).unwrap().unwrap().state
 }
+
+// ---- a retry with the same id reports the request, it never revives it ----
+
+/// The agent sends the same request again and both passes run.
+fn retry(w: &World, slot: &BrokerSlot, id: &str) {
+    drop_request(w, id, REMOTE);
+    sweep_with(w.home.path(), slot);
+    approval_pass(w.home.path(), slot);
+}
+
+#[test]
+fn a_panic_in_an_approved_push_is_never_pushed_again_and_a_retry_still_says_unknown() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let w = world();
+    let slot = BrokerSlot::default();
+    let hash = asked(&w, "r1", &slot);
+    answer(&w, "r1", &hash, true, ChannelActor::local_human());
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let seen = pushes.clone();
+    // Only this broker panics; the one opened after it would push for real.
+    slot.get(w.home.path())
+        .unwrap()
+        .observe_push_auth(Box::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            panic!("push");
+        }));
+    approval_pass(w.home.path(), &slot);
+    assert_eq!(pushes.load(Ordering::SeqCst), 1, "the push was reached");
+
+    // In the same process, then after a restart.
+    for slot in [slot, BrokerSlot::default()] {
+        for _ in 0..2 {
+            assert_eq!(state_of(&w, &slot, "r1"), State::OutcomeUnknown);
+            let s = status(&w, "r1");
+            assert!(s.contains("state: outcome_unknown"), "{s}");
+            assert_eq!(
+                git(&w.remote, &["rev-parse", BRANCH]),
+                w.old,
+                "pushed again"
+            );
+            retry(&w, &slot, "r1");
+        }
+        assert!(status(&w, "r1").contains("state: outcome_unknown"));
+    }
+}
+
+#[test]
+fn a_retry_reports_how_the_request_ended() {
+    for (allow, want) in [(true, "state: succeeded"), (false, "state: denied")] {
+        let w = world();
+        let slot = BrokerSlot::default();
+        let hash = asked(&w, "r1", &slot);
+        retry(&w, &slot, "r1");
+        let s = status(&w, "r1");
+        assert!(s.contains("state: pending_approval"), "{s}");
+
+        answer(&w, "r1", &hash, allow, ChannelActor::local_human());
+        approval_pass(w.home.path(), &slot);
+        retry(&w, &slot, "r1");
+        let s = status(&w, "r1");
+        assert!(s.contains(want), "{s}");
+    }
+}
+
+#[test]
+fn a_retry_after_a_revoke_keeps_the_outcome_and_its_code() {
+    let w = world();
+    let slot = BrokerSlot::default();
+    let hash = asked(&w, "r1", &slot);
+    std::fs::remove_file(enrollments_path(w.home.path())).unwrap();
+    answer(&w, "r1", &hash, true, ChannelActor::local_human());
+    approval_pass(w.home.path(), &slot);
+    let before = status(&w, "r1");
+    assert!(before.contains("code: policy_changed"), "{before}");
+
+    retry(&w, &slot, "r1");
+    assert_eq!(status(&w, "r1"), before);
+}
+
+#[test]
+fn an_ended_id_used_for_another_push_is_a_conflict() {
+    let mut w = world();
+    let slot = BrokerSlot::default();
+    let hash = asked(&w, "r1", &slot);
+    answer(&w, "r1", &hash, false, ChannelActor::local_human());
+    approval_pass(w.home.path(), &slot);
+
+    git(&w.work, &["commit", "-q", "--allow-empty", "-m", "newer"]);
+    w.new = git(&w.work, &["rev-parse", "HEAD"]);
+    retry(&w, &slot, "r1");
+    let s = status(&w, "r1");
+    assert!(s.contains("code: request_conflict"), "{s}");
+    assert_eq!(state_of(&w, &slot, "r1"), State::Denied);
+}

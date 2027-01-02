@@ -14,8 +14,9 @@
 //! approval unspent, so the next pass tries again.
 //!
 //! Each row is asked about and acted on by itself, so an error or a panic on one does not keep the
-//! others waiting. A row that panicked before its push began is still pending and is tried again;
-//! one that panicked later is ended when the broker reopens, and its status file with it.
+//! others waiting. A row that panicked before its approval was accepted is still pending and is
+//! tried again. One that panicked later is ended when the broker reopens, and its status file with
+//! it: `approval_expired` if the push had not begun, `outcome_unknown` if it had.
 
 use std::path::Path;
 
@@ -107,7 +108,7 @@ fn pass_steps(mur_home: &Path, slot: &BrokerSlot, steps: &Steps) {
         }
         let key = &folded.key;
         tracing::error!(agent = %key.agent_id, request_id = %key.request_id, allow, "applying a git push decision panicked");
-        // Reopen now: that ends a row whose push had begun and corrects its status file.
+        // Reopen now: that ends a row whose approval was accepted and corrects its status file.
         if let Err(e) = slot.get(mur_home) {
             tracing::warn!(error = %e, "git push approvals: broker unavailable");
         }

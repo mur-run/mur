@@ -62,7 +62,7 @@ impl ToolExecutor for GitPushStatusTool {
         id_schema(
             GIT_PUSH_STATUS,
             "Status of a git_push_request, as the broker last published it: pending_approval, \
-pushed, rejected (with a code), outcome_unknown, cancelled, … `unknown` means the broker has not \
+succeeded, rejected (with a code), outcome_unknown, cancelled, … `unknown` means the broker has not \
 published anything for this id yet.",
         )
     }
