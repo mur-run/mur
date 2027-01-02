@@ -76,7 +76,9 @@ impl RealSccache {
     /// `None` where sccache is not installed; the test is then skipped, or
     /// fails with [`REQUIRE_SCCACHE_ENV`].
     fn new(extra: &[(&str, &str)]) -> Option<Self> {
-        let path = std::env::var("PATH").ok()?;
+        // A PATH that cannot be read has no sccache on it. Not an early
+        // return, which would skip the check below.
+        let path = std::env::var("PATH").unwrap_or_default();
         if !std::env::split_paths(&path).any(|d| d.join("sccache").is_file()) {
             if std::env::var(REQUIRE_SCCACHE_ENV).as_deref() == Ok("1") {
                 panic!("{REQUIRE_SCCACHE_ENV}=1 but sccache is not on PATH");

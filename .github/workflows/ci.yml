@@ -378,10 +378,11 @@ jobs:
           tar -xzf "$tgz" -C "$RUNNER_TEMP/sccache-bin" --strip-components=1
           "$RUNNER_TEMP/sccache-bin/sccache" --version
       - name: sccache server tests against a real sccache (Unix)
-        # Without sccache these tests return early and pass, which is what they
-        # do in the workspace run above. MUR_TEST_REQUIRE_SCCACHE makes a
-        # missing one fail here. `--workspace` + filterset for the same
-        # feature-unification reason as the socket step.
+        # Without sccache the tests here that need a real one return early and
+        # pass, which is what they do in the workspace run above; the others
+        # never need it. MUR_TEST_REQUIRE_SCCACHE makes a missing one fail here.
+        # `--workspace` + filterset for the same feature-unification reason as
+        # the socket step.
         if: runner.os != 'Windows'
         run: >-
           PATH="$RUNNER_TEMP/sccache-bin:$PATH"
