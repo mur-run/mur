@@ -300,7 +300,10 @@ pub(super) fn synthesis_turn(
         .unwrap_or_else(|error| {
             // No reply came back, so there is no usage to bill.
             tracing::warn!(fleet = %name, %error, "fleet loop: the synthesis turn failed");
-            Default::default()
+            Synthesis {
+                failed: true,
+                ..Default::default()
+            }
         }),
         _ => Default::default(),
     }
@@ -345,7 +348,8 @@ pub(super) struct RejectedReports {
     unsourced: u32,
     /// The citations the last of them gives no source for.
     pub(super) missing: Vec<u32>,
-    /// Those cut short since the last one that was not.
+    /// Those cut short since the last one that was not. A turn that failed
+    /// wrote no report, so it neither adds to this nor clears it.
     cut_in_a_row: u32,
 }
 
@@ -357,6 +361,9 @@ pub(super) fn gives_up_on_report(
 ) -> Option<LoopStop> {
     if gives_up_on_sources(fleet, &synthesis.missing, reports) {
         return Some(LoopStop::Unsourced);
+    }
+    if synthesis.failed {
+        return None;
     }
     if !synthesis.cut {
         reports.cut_in_a_row = 0;
