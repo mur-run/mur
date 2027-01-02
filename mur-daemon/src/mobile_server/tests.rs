@@ -304,7 +304,6 @@ fn channel_list() -> ClientFrame {
     }
 }
 
-#[cfg(unix)]
 fn signed_call(id: &AgentIdentity, method: &str, params: Value) -> ClientFrame {
     let call = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     ClientFrame::Envelope {
