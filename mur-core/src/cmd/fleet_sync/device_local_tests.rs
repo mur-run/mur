@@ -139,6 +139,11 @@ fn an_unreadable_key_is_reported_as_one() {
     };
     for (path, usual) in [(&file, 0o600), (&keys, 0o700)] {
         chmod(path, 0o000);
+        if fs::read(&file).is_ok() {
+            chmod(path, usual);
+            eprintln!("SKIP: running as root, which can read it anyway");
+            return;
+        }
         let report = pull(mur.path(), "a", profile("a", "", 0, "/x", "new"));
         chmod(path, usual);
 
