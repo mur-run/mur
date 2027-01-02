@@ -114,10 +114,22 @@ impl OpenAiClient {
         }
     }
 
-    fn apply_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.auth {
-            OpenAiAuth::Bearer(key) => request.bearer_auth(key),
-            OpenAiAuth::None => request,
+    fn post(&self, url: &str, req: &LlmRequest) -> Result<reqwest::RequestBuilder, LlmError> {
+        let rb = self.http.post(url).map_err(LlmError::Http)?;
+        Ok(super::retrievable::tag(rb, &self.base_url, req.retrievable))
+    }
+
+    /// The credential, or on the authless Codex route the conversation id.
+    /// No keyed provider is ever sent that id.
+    fn apply_auth(
+        &self,
+        rb: reqwest::RequestBuilder,
+        conversation: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        match (&self.auth, conversation) {
+            (OpenAiAuth::Bearer(key), _) => rb.bearer_auth(key),
+            (OpenAiAuth::None, Some(id)) => rb.header(super::codex::SESSION_HEADER, id),
+            (OpenAiAuth::None, None) => rb,
         }
     }
 
@@ -440,11 +452,7 @@ impl LlmClient for OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self
-            .apply_auth(super::retrievable::tag(
-                self.http.post(&url).map_err(LlmError::Http)?,
-                &self.base_url,
-                req.retrievable,
-            ))
+            .apply_auth(self.post(&url, &req)?, req.conversation_id.as_deref())
             .json(&body)
             .send()
             .await
@@ -511,11 +519,7 @@ impl LlmClient for OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut resp = self
-            .apply_auth(super::retrievable::tag(
-                self.http.post(&url).map_err(LlmError::Http)?,
-                &self.base_url,
-                req.retrievable,
-            ))
+            .apply_auth(self.post(&url, &req)?, req.conversation_id.as_deref())
             .json(&body)
             .send()
             .await

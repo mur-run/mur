@@ -17,6 +17,10 @@ use mur_common::model::ModelEntry;
 /// The one path the gateway serves ChatGPT-subscription traffic on.
 pub const CODEX_ROUTE_PATH: &str = "/codex/v1";
 
+/// ChatGPT picks the server that holds a prompt's cache by this header, and
+/// the gateway forwards it. Without it a repeated prompt almost never hits.
+pub(crate) const SESSION_HEADER: &str = "session-id";
+
 /// Accept only `http://<localhost|loopback-ip>:<port>/codex/v1` — explicit
 /// port, no userinfo, no query or fragment. Everything else is an error that
 /// names the offending part.
@@ -187,5 +191,50 @@ mod tests {
             crate::llm::Disposition::AdvanceNow
         );
         mock.assert_async().await;
+    }
+
+    /// Both entry points send the conversation, and a call outside one sends
+    /// no header at all.
+    #[tokio::test]
+    async fn the_conversation_travels_as_the_session_header() {
+        let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
+        let server = httpmock::MockServer::start_async().await;
+        let tagged = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .header(SESSION_HEADER, "conv-1");
+                then.status(500);
+            })
+            .await;
+        let untagged = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST).matches(|r| {
+                    !r.headers
+                        .iter()
+                        .flatten()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(SESSION_HEADER))
+                });
+                then.status(500);
+            })
+            .await;
+        let client = CodexClient::with_http_client(
+            format!("{}/codex/v1", server.base_url()),
+            "gpt-5.6-sol".into(),
+            crate::sandbox::reqwest_guard::GuardedHttpClient::unrestricted(
+                crate::llm::llm_client_builder(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let req = || LlmRequest {
+            conversation_id: Some("conv-1".into()),
+            ..Default::default()
+        };
+        let _ = client.generate(req()).await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let _ = client.generate_stream(req(), tx).await;
+        tagged.assert_hits_async(2).await;
+        let _ = client.generate(LlmRequest::default()).await;
+        untagged.assert_hits_async(1).await;
     }
 }
