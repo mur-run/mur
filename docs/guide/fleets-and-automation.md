@@ -160,7 +160,8 @@
   write, a channel event, a tool call that differs from the last one), and a
   delegated member inherits the fleet's *remaining* clock, not a fresh one. A
   cost cap applies only to a metered model; a local fleet is bounded by its
-  deadline. A one-shot `mur fleet run` checks the cap against actual billable
+  deadline. In a fleet loop every router turn counts toward the cap, including
+  the one that asks whether the goal is met. A one-shot `mur fleet run` checks the cap against actual billable
   spend, including a delegated turn whose connection failed: the member is
   asked what it spent, a turn still running is cancelled and its final usage
   waited for (up to 2 minutes, or the run's remaining deadline), and a spend

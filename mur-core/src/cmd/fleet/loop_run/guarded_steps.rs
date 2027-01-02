@@ -321,22 +321,32 @@ pub(super) fn synthesis_turn(
 /// channel, not the queue, and a member reporting its own completion
 /// reads a lot like the fleet's). `Router` is the fallback: a failed ask
 /// (e.g. router down) is treated as "continue", and the cap/deadline/
-/// stuck guards still bound the loop either way.
+/// stuck guards still bound the loop either way. The ask is recorded on
+/// `meter`; the caller settles it.
 pub(super) fn goal_reached(
     mur_home: &Path,
     fleet: &Fleet,
     events: &[ChannelEvent],
     start_seq: u64,
     own_goal: bool,
+    meter: &crate::cmd::fleet::oneshot_budget::OneShotBudget,
 ) -> bool {
     match done_policy(done_when(fleet)) {
         DonePolicy::Marker(m) => channel_has_marker(events, m, start_seq),
         DonePolicy::QueueEmpty => false, // the drained-queue break is the only stop for this policy
         DonePolicy::Router => {
             let seen = run_events(events, start_seq, own_goal);
-            ask_router_done(mur_home, fleet, seen).unwrap_or(false)
+            let bill = |usage: &_| _ = meter.record_router(usage);
+            ask_router_done(mur_home, fleet, seen, &bill).unwrap_or(false)
         }
     }
+}
+
+/// Put the run's spend so far in its progress file.
+pub(super) fn save_spend(mur_home: &Path, name: &str, progress: &Mutex<RunProgress>, spent: f64) {
+    let mut g = lock_progress(progress);
+    g.spend_usd = spent;
+    g.save(mur_home, name);
 }
 
 /// The reports this run wrote that could not end it. Not checkpointed, so a

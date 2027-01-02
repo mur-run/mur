@@ -389,11 +389,13 @@ pub(super) fn record_synthesis(
 
 /// Ask the router agent whether the goal is complete. Only the reply of a turn
 /// the model finished counts, never its thinking: a router thinking aloud
-/// ("maybe continue") has not answered yet.
+/// ("maybe continue") has not answered yet. `bill` is given the turn's usage,
+/// whatever the answer: a turn that failed or was cut off is paid for too.
 pub(super) fn ask_router_done(
     mur_home: &Path,
     fleet: &Fleet,
     events: &[ChannelEvent],
+    bill: &dyn Fn(&TokenUsage),
 ) -> Result<bool> {
     let recent: String = events
         .iter()
@@ -421,7 +423,8 @@ pub(super) fn ask_router_done(
             &recent
         },
     );
-    let (reply, _, ledger) = ask_router(mur_home, fleet, &prompt)?;
+    let (reply, usage, ledger) = ask_router(mur_home, fleet, &prompt)?;
+    bill(&usage);
     let done = says_done(&reply, ledger.as_ref());
     if !done {
         warn_if_done_not_taken(&fleet.name, &reply, ledger.as_ref());
