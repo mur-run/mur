@@ -210,9 +210,10 @@ async fn keyed_client_never_sends_the_conversation() {
     let m = server
         .mock_async(|when, then| {
             when.method(httpmock::Method::POST).matches(|r| {
-                !r.headers.iter().flatten().any(|(k, v)| {
-                    k.eq_ignore_ascii_case(crate::llm::codex::SESSION_HEADER) || v == "conv-1"
-                })
+                !r.headers
+                    .iter()
+                    .flatten()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("session-id") || v == "conv-1")
             });
             then.status(200).json_body(ok_completion());
         })

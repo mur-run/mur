@@ -194,7 +194,8 @@ mod tests {
     }
 
     /// Both entry points send the conversation, and a call outside one sends
-    /// no header at all.
+    /// no header at all. The name is spelled out, not taken from
+    /// [`SESSION_HEADER`]: a typo there must fail here.
     #[tokio::test]
     async fn the_conversation_travels_as_the_session_header() {
         let _serial = crate::llm::MOCK_SERVER_LOCK.lock().await;
@@ -202,7 +203,7 @@ mod tests {
         let tagged = server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::POST)
-                    .header(SESSION_HEADER, "conv-1");
+                    .header("session-id", "conv-1");
                 then.status(500);
             })
             .await;
@@ -212,7 +213,7 @@ mod tests {
                     !r.headers
                         .iter()
                         .flatten()
-                        .any(|(k, _)| k.eq_ignore_ascii_case(SESSION_HEADER))
+                        .any(|(k, _)| k.eq_ignore_ascii_case("session-id"))
                 });
                 then.status(500);
             })

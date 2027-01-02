@@ -67,7 +67,6 @@ impl TaskRunner {
         self.record_input(&id, &spec.input);
         self.registry
             .begin(&id, spec.context_task_id.as_deref(), TaskState::Working);
-        self.begin_conversation_turn(&id, &spec);
 
         // Register a cancel signal so `tasks/cancel{id}` can abort this in-flight
         // generation. Mirrors `start_async`, but for the inline return-value path.
@@ -145,6 +144,13 @@ impl TaskRunner {
             None => (None, None),
         };
         let channel = channel.as_ref();
+        // After admission: a refused turn joins no conversation.
+        let conversation = self.conversation_ids.begin(
+            &self.agent_name,
+            &id,
+            spec.context_task_id.as_deref(),
+            channel.map(|c| c.channel_id.as_str()),
+        );
         self.adopt_cwd(&id, spec.context_task_id.as_deref(), spec.cwd.as_deref());
         // #2581: carry the conversation's open refusals into this turn.
         self.denial_ledger.begin_turn(
@@ -280,6 +286,7 @@ impl TaskRunner {
         // Per-session `/model` / `/effort`: bound to this turn alone, so
         // another window's turn on the same runner keeps its own.
         let generation = super::turn_override::scope(spec.session_override.clone(), generation);
+        let generation = conversation_id::scope(conversation, generation);
         // #2464: tools that record where a request came from (`remind`) read
         // the turn's conversation from here.
         let generation =
