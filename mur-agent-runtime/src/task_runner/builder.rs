@@ -54,7 +54,7 @@ impl TaskRunner {
         Self {
             backend,
             registry: Arc::new(task_registry::TaskRegistry::default()),
-            conversation_roots: Default::default(),
+            conversation_ids: Default::default(),
             cancel_signals: Arc::new(Mutex::new(HashMap::new())),
             telemetry: None,
             telemetry_provider: None,

@@ -66,7 +66,7 @@ impl TaskRunner {
             intent,
             task_id: Some(task_id.to_string()),
             retrievable: self.turn_retrievable(task_id, &[]),
-            conversation_id: Some(self.conversation_id(task_id)),
+            conversation_id: super::conversation_id::current(),
             ..Default::default()
         };
         let start = std::time::Instant::now();
@@ -629,7 +629,7 @@ impl TaskRunner {
             effort: Some(mur_common::llm::Effort::Low),
             tools: vec![], // tools disabled: force a textual summary
             retrievable: self.turn_retrievable(task_id, &[]),
-            conversation_id: Some(self.conversation_id(task_id)),
+            conversation_id: super::conversation_id::current(),
             ..Default::default()
         };
         let asked = std::time::Instant::now();
