@@ -6,7 +6,7 @@ use super::*;
 
 /// A fake agent that answers one request per turn: (thinking, streamed text,
 /// the finished task).
-pub(in super::super) fn serve_turns(
+pub(in crate::cmd::fleet::loop_run) fn serve_turns(
     sock: &Path,
     turns: Vec<(&'static str, &'static str, serde_json::Value)>,
 ) {

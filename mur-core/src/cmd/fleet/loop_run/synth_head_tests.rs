@@ -16,7 +16,9 @@ use crate::cmd::channel_integrity::check;
 
 #[cfg(unix)]
 #[path = "synth_head_router_turns_tests.rs"]
-pub(super) mod router_turns;
+mod router_turns;
+#[cfg(unix)]
+pub(super) use router_turns::serve_turns;
 
 const MARKER: &str = "RESEARCH_DONE";
 /// A router reply long enough to count as a report (see `synth::DEFAULT_MIN_SYNTHESIS_CHARS`).
