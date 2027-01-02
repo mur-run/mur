@@ -291,6 +291,19 @@
   `test -f README.md` on its own does not. The substitution runs with the
   variables of the line around it, and `test -v` reads an operand as a
   variable name, so the classifier cannot prove more there.
+- **A program started from inside a script's code is rated by what it does** —
+  starting one is not itself a reason to ask. In `awk`, `python3 -c`,
+  `perl -e`, `ruby -e`, `node -e` and interpreter heredocs, the classifier
+  looks for the same dangerous words it looks for on the command line:
+  `python3 -c 'import os; os.system("rm -rf x")'` asks, while the same line
+  running `id` is a plain write, so it runs under AUTO and asks under `--ask`.
+  This reads words, it does not run the code, so it misses a command that is
+  put together while running (`"r" + "m -rf x"`), read from a file or from
+  input (`awk '{system($0)}' f`), or kept in a script file
+  (`python3 x.py`, `awk -f x.awk`). It also misses a git subcommand given as
+  a separate list item: `subprocess.run(["git", "push"])` runs without asking,
+  although `git push` asks. The sandbox still limits what any of these can
+  reach. For a prompt on all of them, use `--ask`.
 - **A second opinion that can only add a prompt** — the static classifier
   rates an unknown command head as a plain write, so `python3 upload.py` runs
   under AUTO without asking. `mur agent perm intent-check <agent> <model_ref>`

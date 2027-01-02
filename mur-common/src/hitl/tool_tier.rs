@@ -572,6 +572,9 @@ mod discard_tests;
 mod find_tests;
 
 #[cfg(test)]
+mod inner_program_tests;
+
+#[cfg(test)]
 mod spelling_tests;
 
 #[cfg(test)]
