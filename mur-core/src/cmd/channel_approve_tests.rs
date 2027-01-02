@@ -250,3 +250,139 @@ fn a_request_that_does_not_say_what_it_runs_can_only_be_denied() {
     approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-blank", true, None).unwrap();
     assert!(!responses(tmp.path(), channel)[0].allow);
 }
+
+/// The gate acts on the newest answer, so a second, opposite one from a
+/// window that still shows the card would undo the first without a word.
+#[test]
+fn a_second_opposite_answer_is_refused_and_names_the_first() {
+    for (first_denies, word) in [(false, "approved"), (true, "denied")] {
+        let tmp = TempDir::new().unwrap();
+        let channel = "monitor-m1";
+        park(tmp.path(), channel, "hitl-a", "hash-a");
+        approve_in(
+            tmp.path(),
+            CLI_SURFACE,
+            channel,
+            "hitl-a",
+            first_denies,
+            None,
+        )
+        .unwrap();
+
+        let err = approve_in(
+            tmp.path(),
+            HUB_SURFACE,
+            channel,
+            "hitl-a",
+            !first_denies,
+            None,
+        )
+        .expect_err("the second answer must be refused")
+        .to_string();
+
+        assert!(err.contains(&format!("already {word}")), "{err}");
+        assert!(err.contains(CLI_SURFACE), "{err}");
+        let rs = responses(tmp.path(), channel);
+        assert_eq!(rs.len(), 1, "{rs:?}");
+        assert_eq!(rs[0].allow, !first_denies);
+    }
+}
+
+#[test]
+fn the_same_answer_again_succeeds_and_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let channel = "monitor-m1";
+    park(tmp.path(), channel, "hitl-a", "hash-a");
+    approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-a", false, None).unwrap();
+    approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-a", false, None).unwrap();
+    let rs = responses(tmp.path(), channel);
+    assert_eq!(rs.len(), 1, "{rs:?}");
+}
+
+/// Looking for an earlier answer and writing one is a single step: answers
+/// given at the same moment must not all find the request open.
+#[test]
+fn of_answers_given_at_once_only_one_is_recorded() {
+    let tmp = TempDir::new().unwrap();
+    let channel = "monitor-m1";
+    park(tmp.path(), channel, "hitl-a", "hash-a");
+    // The first human write creates the owner's key. Not what is raced here.
+    park(tmp.path(), channel, "hitl-warm", "hash-warm");
+    approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-warm", false, None).unwrap();
+
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let (start, home) = (&start, tmp.path());
+            s.spawn(move || {
+                start.wait();
+                let _ = approve_in(home, CLI_SURFACE, channel, "hitl-a", i % 2 == 0, None);
+            });
+        }
+    });
+
+    let n = responses(tmp.path(), channel)
+        .iter()
+        .filter(|r| r.hitl_id == "hitl-a")
+        .count();
+    assert_eq!(n, 1);
+}
+
+/// Any agent can append a line that claims to be the human's answer. The gate
+/// ignores it, so it must not keep the human from answering either.
+#[test]
+fn a_forged_answer_does_not_block_the_real_one() {
+    let tmp = TempDir::new().unwrap();
+    let channel = "monitor-m1";
+    park(tmp.path(), channel, "hitl-a", "hash-a");
+    let forged = HitlResponse {
+        reviewer_verdict: None,
+        hitl_id: "hitl-a".into(),
+        action_hash: "hash-a".into(),
+        allow: true,
+        reason: String::new(),
+        surface: CLI_SURFACE.into(),
+        issued_at: Some(chrono::Utc::now()),
+        label: None,
+    };
+    ChannelService::open(tmp.path())
+        .unwrap()
+        .append(
+            channel,
+            ChannelActor::local_human(),
+            EventKind::HitlResponse,
+            serde_json::to_value(&forged).unwrap(),
+            None,
+        )
+        .unwrap();
+
+    approve_in(tmp.path(), CLI_SURFACE, channel, "hitl-a", true, None).unwrap();
+    let rs = responses(tmp.path(), channel);
+    assert_eq!(rs.len(), 2, "{rs:?}");
+    assert!(!rs[1].allow);
+}
+
+/// Changing one's mind stays possible, but only when it is said.
+#[test]
+fn change_replaces_a_standing_answer() {
+    let tmp = TempDir::new().unwrap();
+    let channel = "monitor-m1";
+    park(tmp.path(), channel, "hitl-a", "hash-a");
+    approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-a", false, None).unwrap();
+    let deny = |change| {
+        let answer = Answer {
+            surface: CLI_SURFACE,
+            allow: false,
+            reason: String::new(),
+            change,
+        };
+        answer_in(tmp.path(), channel, "hitl-a", answer)
+    };
+    assert!(deny(false).is_err());
+    deny(true).unwrap();
+    assert!(!responses(tmp.path(), channel).last().unwrap().allow);
+
+    // The deny stands now, so it is the approval's turn to be refused.
+    let err = approve_in(tmp.path(), HUB_SURFACE, channel, "hitl-a", false, None).unwrap_err();
+    assert!(err.to_string().contains("already denied"), "{err}");
+}

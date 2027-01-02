@@ -672,71 +672,59 @@ pub fn persist_mobile_exchange_into(
 /// already verified the frame came from a paired device, so the channel's WRITER
 /// (the router, "mur") records a v3d-signed `HitlResponse` that the waiting v3c
 /// gate verifies before releasing — a forged response from a non-router key is
-/// rejected. Mirrors `cmd::channel::approve`, with `surface = "ios"`. Best-effort.
+/// rejected. Mirrors `cmd::channel::approve`, with `surface = "ios"`.
 pub fn respond_hitl(
     home: &std::path::Path,
     channel_id: &str,
     hitl_id: &str,
     allow: bool,
     reason: &str,
-) {
-    let res = (|| -> anyhow::Result<()> {
-        let svc = ChannelService::open(home)?;
-        // Echo the pending request's action_hash so the gate's hash check
-        // passes — and only a request the router asked (see
-        // `hitl::authority::request_to_answer`), matched by id, not merely
-        // the newest one.
-        let events = svc.load_events(channel_id)?;
-        let request =
-            crate::hitl::authority::request_to_answer(home, channel_id, &events, hitl_id, allow)?;
-        let resp = mur_common::hitl::HitlResponse {
-            reviewer_verdict: None,
-            hitl_id: request.hitl_id,
-            action_hash: request.action_hash,
-            allow,
-            reason: reason.to_string(),
-            surface: mur_common::hitl::surface::IOS_SURFACE.into(),
-            issued_at: Some(chrono::Utc::now()),
-            label: None,
-        };
+) -> anyhow::Result<()> {
+    let svc = ChannelService::open(home)?;
+    let answer = crate::hitl::answer::Answer {
+        surface: mur_common::hitl::surface::IOS_SURFACE,
+        allow,
+        reason: reason.to_string(),
+        change: false,
+    };
+    crate::hitl::answer::record(&svc, home, channel_id, hitl_id, answer, |payload| {
         crate::channel_writer::append_as_writer(
             &svc,
             home,
             channel_id,
             crate::channel_writer::Authorship::local_human(),
             EventKind::HitlResponse,
-            serde_json::to_value(&resp)?,
+            payload,
             None,
-        )?;
-        Ok(())
-    })();
-    if let Err(e) = res {
-        tracing::warn!("mobile hitl respond failed for {channel_id}: {e:#}");
-    }
+        )
+    })?;
+    Ok(())
 }
 
 /// Dispatch a signed `channel/hitl_respond` A2A request (v4c). The daemon calls
 /// this ONLY after it has verified the envelope's Ed25519 signature, so the
 /// approval is authentic. Extracts `{channel_id, hitl_id, allow, reason}` from the
 /// request params, writes the v3d-signed `HitlResponse`, and returns
-/// `(channel_id, hitl_id)` for the caller's ack — `None` if params are malformed
-/// (missing channel_id/hitl_id), in which case nothing is written.
+/// `(channel_id, hitl_id)` for the caller's ack. The error is for the phone: the
+/// params are malformed, or the answer was not recorded.
 pub fn respond_hitl_from_params(
     home: &std::path::Path,
     params: &serde_json::Value,
-) -> Option<(String, String)> {
-    let channel_id = params.get("channel_id")?.as_str()?.to_string();
-    let hitl_id = params.get("hitl_id")?.as_str()?.to_string();
+) -> Result<(String, String), String> {
+    let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str);
+    let (Some(channel_id), Some(hitl_id)) = (text("channel_id"), text("hitl_id")) else {
+        return Err("unreadable request".to_string());
+    };
     let allow = params
         .get("allow")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let reason = params
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    respond_hitl(home, &channel_id, &hitl_id, allow, reason);
-    Some((channel_id, hitl_id))
+    let reason = text("reason").unwrap_or_default();
+    respond_hitl(home, channel_id, hitl_id, allow, reason).map_err(|e| {
+        tracing::warn!("mobile hitl respond failed for {channel_id}: {e:#}");
+        format!("{e:#}")
+    })?;
+    Ok((channel_id.to_string(), hitl_id.to_string()))
 }
 
 #[cfg(test)]

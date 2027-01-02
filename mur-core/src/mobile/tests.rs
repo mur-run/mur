@@ -147,7 +147,7 @@ fn respond_hitl_writes_a_hitl_response_echoing_the_request() {
         None,
     )
     .unwrap();
-    respond_hitl(tmp.path(), &ch.id, "h1", true, "ok from phone");
+    respond_hitl(tmp.path(), &ch.id, "h1", true, "ok from phone").unwrap();
     let resp = svc
         .load_events(&ch.id)
         .unwrap()
@@ -158,8 +158,8 @@ fn respond_hitl_writes_a_hitl_response_echoing_the_request() {
     assert_eq!(resp.payload["action_hash"], "AH", "echoes the request hash");
     assert_eq!(resp.payload["allow"], true);
     assert_eq!(resp.payload["surface"], "ios");
-    // No pending request → no-op (best-effort).
-    respond_hitl(tmp.path(), &ch.id, "nope", false, "");
+    // No pending request → refused, nothing written.
+    assert!(respond_hitl(tmp.path(), &ch.id, "nope", false, "").is_err());
     assert_eq!(
         svc.load_events(&ch.id)
             .unwrap()
@@ -200,7 +200,7 @@ fn respond_hitl_resolves_an_older_stacked_gate_not_just_the_newest() {
         .unwrap();
     }
     // Approve the OLDER gate (h1) while h2 is the newest request.
-    respond_hitl(tmp.path(), &ch.id, "h1", true, "ok");
+    respond_hitl(tmp.path(), &ch.id, "h1", true, "ok").unwrap();
     let resp = svc
         .load_events(&ch.id)
         .unwrap()
@@ -349,7 +349,7 @@ fn respond_hitl_from_params_dispatches_a_well_formed_request() {
         "channel_id": ch.id, "hitl_id": "h1", "allow": true, "reason": "ok"
     });
     let out = respond_hitl_from_params(tmp.path(), &params);
-    assert_eq!(out, Some((ch.id.clone(), "h1".to_string())));
+    assert_eq!(out, Ok((ch.id.clone(), "h1".to_string())));
     assert_eq!(
         svc.load_events(&ch.id)
             .unwrap()
@@ -360,9 +360,14 @@ fn respond_hitl_from_params_dispatches_a_well_formed_request() {
         "a well-formed dispatch writes exactly one HitlResponse"
     );
 
-    // Malformed params (missing hitl_id) → None, nothing written.
+    // The opposite answer afterwards → refused, and the phone can say why.
+    let deny = serde_json::json!({ "channel_id": ch.id, "hitl_id": "h1", "allow": false });
+    let why = respond_hitl_from_params(tmp.path(), &deny).unwrap_err();
+    assert!(why.contains("already approved"), "{why}");
+
+    // Malformed params (missing hitl_id) → refused, nothing written.
     let bad = serde_json::json!({ "channel_id": ch.id, "allow": true });
-    assert_eq!(respond_hitl_from_params(tmp.path(), &bad), None);
+    assert!(respond_hitl_from_params(tmp.path(), &bad).is_err());
     assert_eq!(
         svc.load_events(&ch.id)
             .unwrap()
@@ -370,7 +375,7 @@ fn respond_hitl_from_params_dispatches_a_well_formed_request() {
             .filter(|e| e.kind == EventKind::HitlResponse)
             .count(),
         1,
-        "malformed params write nothing"
+        "refused answers write nothing"
     );
 }
 

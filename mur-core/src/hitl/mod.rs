@@ -1,4 +1,5 @@
 //! Risk-tiered, hash-pinned HITL gate for the channel executor (v3c).
+pub mod answer;
 pub mod authority;
 #[cfg(test)]
 pub(crate) mod authority_fixtures;
