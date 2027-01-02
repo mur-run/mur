@@ -81,10 +81,12 @@
   under a reply is not read as part of it, but a command that is still running,
   edits that did not reach the project, or a tool that failed or was refused in
   the router's turn also run another iteration. A
-  marker-mode synthesis that was cut off does not count; after two in a row (a
-  router turn that fails in between does not reset the count) the run
-  ends as `report-cut-off`; what was written is on the channel if it could be
-  recorded. One shorter than
+  marker-mode synthesis is judged as a report, so a failed tool behind it does
+  not matter, but one that was cut off does not count; after two in a row the
+  run ends as `report-cut-off`, and what was written is on the channel if it
+  could be recorded. A router turn in between that failed, or whose stop reason
+  this version cannot read, neither adds to that count nor resets it. One
+  shorter than
   `loop.min_synthesis_chars` (default 200; `0` disables) does not count either,
   so a run that only produced a preamble keeps going. Nor does a research
   report that cites numbers it never lists; after

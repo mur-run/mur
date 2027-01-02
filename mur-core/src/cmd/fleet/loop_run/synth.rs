@@ -463,7 +463,7 @@ pub(super) fn warn_if_done_not_taken(fleet: &str, reply: &Reply, ledger: Option<
     let (text, why) = match reply {
         Reply::Failed => return,
         Reply::Cut(text) => (text, "the reply was cut off"),
-        Reply::Unclear(text) => (text, "this version of mur cannot read how the turn ended"),
+        Reply::Unclear(text) => (text, "this version of mur cannot read the turn's ledger"),
         Reply::Whole(text) => (
             text,
             ledger

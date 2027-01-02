@@ -166,7 +166,11 @@ fn a_done_that_does_not_end_the_run_says_why() {
         (whole("DONE"), Some(&running), "still running"),
         (whole("DONE"), Some(&failed), "a tool failed"),
         (Reply::Cut("DONE".into()), None, "cut off"),
-        (Reply::Unclear("DONE".into()), None, "cannot read"),
+        (
+            Reply::Unclear("DONE".into()),
+            None,
+            "cannot read the turn's ledger",
+        ),
         (Reply::Cut(String::new()), None, "cut off"),
     ] {
         let log = logged(reply, ledger);

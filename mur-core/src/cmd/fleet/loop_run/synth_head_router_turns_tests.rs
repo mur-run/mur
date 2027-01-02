@@ -155,6 +155,8 @@ fn only_a_whole_reply_is_the_routers_verdict() {
     };
     let (_, finished) = settled(Outcome::Ok, StopKind::EndTurn);
     let (job_card, job_running) = settled(Outcome::Running("j-1".into()), StopKind::EndTurn);
+    let (_, tool_failed) = settled(Outcome::Failed("exit 1".into()), StopKind::EndTurn);
+    let (_, tool_refused) = settled(Outcome::Denied("read".into()), StopKind::EndTurn);
     let (cut_card, cut_short) = settled(Outcome::Ok, StopKind::StreamInterrupted);
     let mut unknown_stop = finished.clone();
     unknown_stop["messages"][0]["parts"][1]["data"]["stop"] = json!("added_later");
@@ -192,6 +194,8 @@ fn only_a_whole_reply_is_the_routers_verdict() {
         ("", "CONTINUE", said("DONE"), true),
         ("", "DONE", finished, true),
         ("", "DONE", job_running, false),
+        ("", "DONE", tool_failed, false),
+        ("", "DONE", tool_refused, false),
         ("", "DONE", cut_short, false),
         ("", "DONE", unknown_stop, false),
         ("", "DONE", odd_ledger, false),
@@ -237,5 +241,45 @@ async fn a_run_whose_report_is_always_cut_off_stops_early() {
         let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
         let (stop, iterations, _) = run.await.unwrap();
         assert_eq!((stop, iterations), (LoopStop::ReportCutOff, want));
+    }
+}
+
+/// A failed tool takes a DONE back, not a report: a marker run ends on a whole
+/// report whatever the rest of its ledger says, or if that cannot be read.
+#[tokio::test]
+async fn a_whole_report_ends_a_marker_run_despite_a_failed_tool() {
+    use mur_agent_runtime::turn_ledger::{Action, MIME, Outcome, TurnLedger};
+    if std::env::var("MUR_TEST_SOCKETS").as_deref() != Ok("1") {
+        eprintln!("skipping a_whole_report_ends_a_marker_run: set MUR_TEST_SOCKETS=1");
+        return;
+    }
+    let failed_tool = serde_json::json!(TurnLedger {
+        actions: vec![Action {
+            tool: "bash".into(),
+            target: "make".into(),
+            outcome: Outcome::Failed("exit 1".into()),
+            excerpt: None,
+        }],
+        ..Default::default()
+    });
+    let mut unreadable = failed_tool.clone();
+    unreadable["output_tokens"] = serde_json::json!("5");
+    for data in [failed_tool, unreadable] {
+        let h = Home::new();
+        serve_fleet(h.path(), REPORT);
+        let sock = h.path().join("report.sock");
+        let report = serde_json::json!({
+            "state": "completed",
+            "messages": [{ "role": "agent", "parts": [
+                { "kind": "text", "text": REPORT },
+                { "kind": "data", "mimeType": MIME, "data": data },
+            ]}],
+        });
+        serve_turns(&sock, vec![("", "", report)]);
+        running_lock(h.path(), FLEET_ROUTER, &sock);
+        let limit = Some("30s".to_string());
+        let run = run_guarded(h.path(), "dev", None, limit, None, None, None, None);
+        let (stop, iterations, _) = run.await.unwrap();
+        assert_eq!((stop, iterations), (LoopStop::Converged, 1), "{data}");
     }
 }
